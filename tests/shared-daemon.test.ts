@@ -424,4 +424,129 @@ describe("Shared sharded pi-durable daemon", () => {
     expect((await lateClient!.status()).pid).toBe([...pids][0]);
     lateClient!.close();
   }, 30_000);
+
+  it("distributes parallel createConversation bursts evenly across all shards without stampeding", async () => {
+    const { MemoryStorage } = await import("@earendil-works/pi-durable");
+    const offline = createOfflineModels((ctx) => fauxAssistantMessage(`ok:${lastMessageText(ctx.messages)}`));
+    const { client } = await startTestDaemon(offline, {
+      maxShards: 4,
+      shardSoftLimit: 2,
+      // Simulate async remote shard fork latency so all concurrent calls race while shards open.
+      storageFactory: async (shardId) => {
+        if (shardId > 0) await new Promise((resolve) => setTimeout(resolve, 40));
+        return new MemoryStorage();
+      },
+    });
+    const workDir = makeTempDir("pf-burst-");
+
+    const created = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        client.createConversation({
+          cwd: workDir,
+          name: `burst-${i}`,
+          kind: "agent",
+        }),
+      ),
+    );
+
+    const perShard = new Map<number, number>();
+    for (const conv of created) {
+      perShard.set(conv.shardId, (perShard.get(conv.shardId) ?? 0) + 1);
+    }
+    expect(perShard.get(0)).toBe(2);
+    expect(perShard.get(1)).toBe(2);
+    expect(perShard.get(2)).toBe(2);
+    expect(perShard.get(3)).toBe(2);
+  });
+
+  it("ignores completed one-shot agent history when balancing new conversations across shards", async () => {
+    const offline = createOfflineModels((ctx) => fauxAssistantMessage(`done:${lastMessageText(ctx.messages)}`));
+    const { server, client } = await startTestDaemon(offline, {
+      maxShards: 2,
+      shardSoftLimit: 2,
+    });
+    const workDir = makeTempDir("pf-live-count-");
+
+    // Run 4 one-shot agents to completion so historical counts exceed shardSoftLimit on both shards.
+    for (let i = 0; i < 4; i++) {
+      const conv = await client.createConversation({
+        cwd: workDir,
+        name: `finished-${i}`,
+        kind: "agent",
+      });
+      await client.submit({ conversationId: conv.id, content: `task-${i}` });
+      const settled = await server.waitForSettlement(conv.id, 10_000);
+      expect(settled.status).toBe("done");
+    }
+
+    // With 0 live conversations, two fresh conversations should reuse shard 0 instead of spilling due to history.
+    const freshA = await client.createConversation({ cwd: workDir, name: "fresh-a", kind: "agent" });
+    const freshB = await client.createConversation({ cwd: workDir, name: "fresh-b", kind: "agent" });
+    expect(freshA.shardId).toBe(0);
+    expect(freshB.shardId).toBe(0);
+  });
+
+  it.skipIf(process.platform === "win32" || !fs.existsSync(path.resolve("dist/daemon.js")))("distributes parallel bursts across real forked remote shards and recovers if a shard crashes", async () => {
+    const { FabricDaemonServer: DistDaemonServer, FabricDaemonClient: DistDaemonClient } = await import(
+      pathToFileURL(path.resolve("dist/daemon.js")).href
+    ) as typeof import("../src/daemon.js");
+    const root = makeTempDir("pf-remote-shard-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = makeTempDir("pf-remote-work-");
+
+    const server = await DistDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "remotetest01",
+      maxShards: 3,
+      shardSoftLimit: 1,
+      idleExitMs: 0,
+    });
+    cleanups.push(async () => {
+      await server.close();
+    });
+
+    const client = await DistDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "remotetest01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    // Parallel burst of 3 creates should land on shards 0, 1, 2 (real forked workers for 1 & 2).
+    const created = await Promise.all(
+      Array.from({ length: 3 }, (_, i) =>
+        client!.createConversation({ cwd: workDir, name: `remote-${i}`, kind: "agent" }),
+      ),
+    );
+    expect(created.map((c) => c.shardId).sort((a, b) => a - b)).toEqual([0, 1, 2]);
+
+    const beforeStatus = await client!.status();
+    const shard1 = beforeStatus.shards.find((s) => s.shardId === 1);
+    expect(shard1).toBeDefined();
+    expect(shard1!.inProcess).toBe(false);
+    const oldPid = shard1!.pid;
+
+    // Simulate shard 1 crashing unexpectedly.
+    process.kill(oldPid, "SIGKILL");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+
+    // A subsequent request pinned to shard 1 should transparently respawn it instead of staying bricked.
+    const respawned = await client!.createConversation({
+      cwd: workDir,
+      name: "after-crash",
+      kind: "agent",
+      shardId: 1,
+    });
+    expect(respawned.shardId).toBe(1);
+    const afterStatus = await client!.status();
+    const newShard1 = afterStatus.shards.find((s) => s.shardId === 1);
+    expect(newShard1).toBeDefined();
+    expect(newShard1!.pid).not.toBe(oldPid);
+  }, 30_000);
 });

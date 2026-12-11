@@ -1496,6 +1496,8 @@ export async function createPiExtensionBridge(
     state.eventBus.clear();
   };
 
+  const pendingStates = new Map<ConversationId, Promise<ConversationBridgeState>>();
+
   const getOrCreateConversationState = async (
     conversationId: ConversationId,
     meta: DaemonConversationMeta | undefined,
@@ -1509,6 +1511,15 @@ export async function createPiExtensionBridge(
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
       return existing;
     }
+    const inflight = pendingStates.get(conversationId);
+    if (inflight) {
+      const resolved = await inflight;
+      resolved.lastAccessedAt = Date.now();
+      if (meta?.cwd) resolved.cwd = meta.cwd;
+      if (meta?.projectRoot) resolved.projectRoot = meta.projectRoot;
+      return resolved;
+    }
+    const creating = (async (): Promise<ConversationBridgeState> => {
 
     await evictOldestIfNeeded();
 
@@ -1652,6 +1663,11 @@ export async function createPiExtensionBridge(
       }
     }
     return state;
+    })().finally(() => {
+      pendingStates.delete(conversationId);
+    });
+    pendingStates.set(conversationId, creating);
+    return creating;
   };
 
   const persistDirtyEntries = async (
@@ -2247,6 +2263,9 @@ export async function createPiExtensionBridge(
             }
           }
           await persistDirtyEntries(state, undefined, context);
+          if (meta?.kind === "agent") {
+            await evictConversation(api.conversationId);
+          }
           return undefined;
         },
       }),

@@ -234,6 +234,7 @@ async function spawnRemoteShard(options: {
   contextRetentionMs: number;
   documentRetentionMs: number;
   bridge: DaemonShardCoordinatorBridge;
+  onExit?: () => void;
 }): Promise<ShardHandle> {
   const entry = resolveDaemonEntry("shard-bootstrap", import.meta.url);
   const args = [
@@ -252,8 +253,17 @@ async function spawnRemoteShard(options: {
   const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   const watchCallbacks = new Map<string, DaemonWatchCallbacks>();
   let stderrTail = "";
+  let started = false;
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
+    const text = chunk.toString("utf8");
+    stderrTail = `${stderrTail}${text}`.slice(-4_000);
+    if (started) {
+      try {
+        process.stderr.write(text);
+      } catch {
+        // Coordinator stderr unavailable during shutdown.
+      }
+    }
   });
 
   const callRpc = <T>(method: string, params?: unknown): Promise<T> =>
@@ -278,6 +288,7 @@ async function spawnRemoteShard(options: {
     const onMessage = (raw: unknown) => {
       const msg = raw as { type?: string; shardId?: number };
       if (msg?.type === "ready") {
+        started = true;
         clearTimeout(timer);
         child.off("exit", onExit);
         child.off("message", onMessage);
@@ -368,6 +379,7 @@ async function spawnRemoteShard(options: {
   });
 
   child.on("exit", () => {
+    options.onExit?.();
     for (const [, pending] of pendingRpc) {
       pending.reject(new Error(`Shard ${options.shardId} process exited`));
     }
@@ -471,6 +483,8 @@ export class FabricDaemonServer {
   readonly #server: net.Server;
   readonly #shards = new Map<number, ShardHandle>();
   readonly #openingShards = new Map<number, Promise<ShardHandle>>();
+  readonly #inFlightCreatesByShard = new Map<number, number>();
+  #claimedShardCount = 1;
   readonly #clients = new Set<ClientConnection>();
   readonly #waiters = new Map<string, Set<(result: SettlementResult) => void>>();
   readonly #lastSettlement = new Map<string, SettlementResult>();
@@ -734,24 +748,47 @@ export class FabricDaemonServer {
             contextRetentionMs,
             documentRetentionMs,
             bridge,
+            onExit: () => {
+              if (this.#shards.get(shardId) === handle) {
+                this.#shards.delete(shardId);
+                this.#reconcileClaimedShardCount();
+              }
+            },
           });
       this.#shards.set(shardId, handle);
+      if (shardId + 1 > this.#claimedShardCount) {
+        this.#claimedShardCount = Math.min(this.maxShards, shardId + 1);
+      }
       return handle;
     })().finally(() => {
       this.#openingShards.delete(shardId);
+      this.#reconcileClaimedShardCount();
     });
 
     this.#openingShards.set(shardId, opening);
     return opening;
   }
 
-  #chooseShardForNew(explicitShardId?: number): number {
-    const counts = this.#indexDb.countByShard();
-    const openShards = Math.max(1, Math.min(this.maxShards, this.#shards.size));
+  #reconcileClaimedShardCount(): void {
+    let highest = 0;
+    for (const id of this.#shards.keys()) if (id > highest) highest = id;
+    for (const id of this.#openingShards.keys()) if (id > highest) highest = id;
+    for (const [id, count] of this.#inFlightCreatesByShard) {
+      if (count > 0 && id > highest) highest = id;
+    }
+    this.#claimedShardCount = Math.max(1, Math.min(this.maxShards, highest + 1));
+  }
+
+  #reserveShardForNew(explicitShardId?: number): number {
+    const counts = this.#indexDb.countLiveByShard();
+    const openShards = Math.max(1, Math.min(this.maxShards, Math.max(this.#shards.size, this.#claimedShardCount)));
+    const shardLoad = (id: number): number =>
+      (counts.get(id) ?? 0) + (this.#inFlightCreatesByShard.get(id) ?? 0);
+
     let leastLoadedShard = 0;
-    let leastLoadedCount = counts.get(0) ?? 0;
+    let leastLoadedCount = shardLoad(0);
     for (let id = 1; id < openShards; id++) {
-      const count = counts.get(id) ?? 0;
+      const count = shardLoad(id);
       if (count < leastLoadedCount) {
         leastLoadedCount = count;
         leastLoadedShard = id;
@@ -772,7 +809,19 @@ export class FabricDaemonServer {
     if (!route.valid) {
       throw new Error(`Invalid shard route configuration (maxShards=${this.maxShards}, openShards=${openShards})`);
     }
-    return route.selectedShard;
+    const selected = route.selectedShard;
+    this.#inFlightCreatesByShard.set(selected, (this.#inFlightCreatesByShard.get(selected) ?? 0) + 1);
+    if (selected + 1 > this.#claimedShardCount) {
+      this.#claimedShardCount = Math.min(this.maxShards, selected + 1);
+    }
+    return selected;
+  }
+
+  #releaseShardReservation(shardId: number): void {
+    const next = (this.#inFlightCreatesByShard.get(shardId) ?? 0) - 1;
+    if (next > 0) this.#inFlightCreatesByShard.set(shardId, next);
+    else this.#inFlightCreatesByShard.delete(shardId);
+    this.#reconcileClaimedShardCount();
   }
 
   async #shardForConversation(idOrPrefix: string): Promise<{ shard: ShardHandle; summary: DaemonConversationSummary }> {
@@ -790,11 +839,15 @@ export class FabricDaemonServer {
         return shard.getConversation(existing.id);
       }
     }
-    const shardId = this.#chooseShardForNew(params.shardId);
-    const shard = await this.#ensureShard(shardId);
-    const summary = await shard.createConversation(params);
-    this.#indexDb.upsert(summary);
-    return summary;
+    const shardId = this.#reserveShardForNew(params.shardId);
+    try {
+      const shard = await this.#ensureShard(shardId);
+      const summary = await shard.createConversation(params);
+      this.#indexDb.upsert(summary);
+      return summary;
+    } finally {
+      this.#releaseShardReservation(shardId);
+    }
   }
 
   async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }> {

@@ -1232,6 +1232,17 @@ export class DaemonShard {
           reason: "error",
           error,
         });
+        if (this.#piBridge) {
+          void this.#harness
+            .snapshot(FabricMetaDoc, conversation.id, BACKGROUND_CONTEXT)
+            .then((raw) => {
+              if (readFabricMeta(raw)?.kind === "agent") {
+                return this.#piBridge?.evictConversation(conversation.id);
+              }
+              return undefined;
+            })
+            .catch(() => undefined);
+        }
       });
   }
 
@@ -1244,6 +1255,9 @@ export class DaemonShard {
     }
     const summary = await this.getConversationSummary(externalId);
     this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
+    if (summary.kind === "agent" && this.#piBridge) {
+      void this.#piBridge.evictConversation(conversation.id).catch(() => undefined);
+    }
   }
 
   async configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary> {

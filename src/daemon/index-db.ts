@@ -118,6 +118,7 @@ export class DaemonIndexDb {
       CREATE INDEX IF NOT EXISTS idx_conversations_cwd ON conversations(cwd, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_conversations_kind ON conversations(kind, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_conversations_shard ON conversations(shard_id);
+      CREATE INDEX IF NOT EXISTS idx_conversations_shard_status ON conversations(shard_id, status);
       CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_id);
     `);
     return new DaemonIndexDb(db);
@@ -260,6 +261,21 @@ export class DaemonIndexDb {
   countByShard(): Map<number, number> {
     const rows = this.#db
       .prepare("SELECT shard_id, COUNT(*) as cnt FROM conversations GROUP BY shard_id")
+      .all() as unknown as Array<{ shard_id: number; cnt: number }>;
+    const counts = new Map<number, number>();
+    for (const row of rows) counts.set(row.shard_id, Number(row.cnt));
+    return counts;
+  }
+
+  /**
+   * Count non-terminal conversations per shard so finished/failed/stopped
+   * one-shot agent history never permanently saturates shard routing.
+   */
+  countLiveByShard(): Map<number, number> {
+    const rows = this.#db
+      .prepare(
+        "SELECT shard_id, COUNT(*) as cnt FROM conversations WHERE status NOT IN ('completed', 'failed', 'stopped') GROUP BY shard_id",
+      )
       .all() as unknown as Array<{ shard_id: number; cnt: number }>;
     const counts = new Map<number, number>();
     for (const row of rows) counts.set(row.shard_id, Number(row.cnt));

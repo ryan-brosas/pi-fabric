@@ -1341,4 +1341,74 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     const hangRes = await hangPromise;
     expect(hangRes.output).toBe("after-disconnect:undefined");
   });
+
+  it("evicts one-shot agent scoped extensions on settlement and deduplicates concurrent init", async () => {
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: false, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([() => fauxAssistantMessage("done")]);
+
+    let initCount = 0;
+    let shutdownCount = 0;
+
+    const factory = async (pi: any) => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      initCount += 1;
+      pi.on("session_shutdown", () => {
+        shutdownCount += 1;
+      });
+      pi.on("before_agent_start", () => undefined);
+    };
+
+    const root = makeTempDir("pf-bridge-evict-");
+    const workDir = makeTempDir("pf-bridge-evict-work-");
+    const server = await FabricDaemonServer.start({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgeevict01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+      bridgePiExtensions: true,
+      loadPiExtensions: false,
+      piExtensionFactories: [{ name: "evict-test", factory }],
+    });
+    cleanups.push(() => server.close());
+
+    // Startup probe runs once per shard; reset to assert strictly per-conversation lifecycle below.
+    expect(initCount).toBe(1);
+    initCount = 0;
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgeevict01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const conv = await client!.createConversation({
+      cwd: workDir,
+      name: "oneshot-agent",
+      kind: "agent",
+      model: "offline/fast",
+      thinking: "low",
+    });
+    await client!.submit({ conversationId: conv.id, content: "hello" });
+    const settled = await server.waitForSettlement(conv.id, 10_000);
+    expect(settled.status).toBe("done");
+
+    // Wait a tick for async best-effort eviction to invoke session_shutdown.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(initCount).toBe(1);
+    expect(shutdownCount).toBe(1);
+  });
 });
