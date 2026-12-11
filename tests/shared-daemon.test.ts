@@ -549,4 +549,122 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(newShard1).toBeDefined();
     expect(newShard1!.pid).not.toBe(oldPid);
   }, 30_000);
+
+  it.skipIf(process.platform === "win32" || !fs.existsSync(path.resolve("dist/daemon.js")))("keeps shards multi-process when serializable extension flags are set and fails active runs immediately on shard crash", async () => {
+    const http = await import("node:http");
+    const { FabricDaemonServer: DistDaemonServer, FabricDaemonClient: DistDaemonClient } = await import(
+      pathToFileURL(path.resolve("dist/daemon.js")).href
+    ) as typeof import("../src/daemon.js");
+
+    let activeReqs = 0;
+    const sockets = new Set<any>();
+    const mockServer = http.createServer((_req, res) => {
+      activeReqs += 1;
+      sockets.add(res);
+    });
+    await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", () => resolve()));
+    const port = (mockServer.address() as net.AddressInfo).port;
+    cleanups.push(() => {
+      for (const s of sockets) s.destroy();
+      mockServer.close();
+    });
+
+    const root = makeTempDir("pf-crash-active-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = makeTempDir("pf-crash-active-work-");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify({
+      providers: {
+        "mock-hang": {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          api: "openai-completions",
+          apiKey: "test-key",
+          models: [{ id: "hang-1", name: "Hang 1", reasoning: false, input: ["text"], contextWindow: 32000, maxTokens: 1024 }],
+        },
+      },
+    }));
+
+    // Setting bridgePiExtensions + loadPiExtensions MUST NOT silently collapse shards in-process!
+    const server = await DistDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "crashactive01",
+      maxShards: 2,
+      shardSoftLimit: 1,
+      idleExitMs: 0,
+      inProcessShards: false,
+      bridgePiExtensions: true,
+      loadPiExtensions: false,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await DistDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "crashactive01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const c0 = await client!.createConversation({ cwd: workDir, name: "s0", kind: "agent", model: "mock-hang/hang-1" });
+    const c1 = await client!.createConversation({ cwd: workDir, name: "s1", kind: "agent", model: "mock-hang/hang-1" });
+    expect(c0.shardId).toBe(0);
+    expect(c1.shardId).toBe(1);
+
+    await client!.submit({ conversationId: c1.id, content: "hang mid-turn" });
+    const deadline = Date.now() + 8_000;
+    while (activeReqs === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    expect(activeReqs).toBe(1);
+
+    const midStatus = await client!.status();
+    const shard1 = midStatus.shards.find((s) => s.shardId === 1);
+    expect(shard1).toBeDefined();
+    expect(shard1!.inProcess).toBe(false);
+    expect(shard1!.pid).not.toBe(process.pid);
+
+    const settlePromise = server.waitForSettlement(c1.id, 5_000);
+    process.kill(shard1!.pid, "SIGKILL");
+
+    const settled = await settlePromise;
+    expect(settled.status).toBe("unanswered");
+    expect(settled.reason).toBe("shard_exited");
+    expect(settled.error).toContain("SIGKILL");
+
+    const listed = await client!.listConversations({});
+    const row = listed.conversations.find((c) => c.id === c1.id);
+    expect(row?.status).toBe("failed");
+    expect(row?.lastError).toContain("SIGKILL");
+  }, 30_000);
+
+  it("surfaces provider error detail on unanswered model_error submissions", async () => {
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "boom", reasoning: false, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([() => { throw new Error("404 model boom_missing not found"); }]);
+
+    const { server, client } = await startTestDaemon(
+      {
+        models,
+        listModels: () => [{ provider: "offline", id: "boom", name: "boom", reasoning: false, contextWindow: 128000, maxTokens: 4096, input: ["text"] }],
+        defaultModel: () => ({ provider: "offline", modelId: "boom" }),
+      } as any,
+      { maxShards: 1 },
+    );
+    const workDir = makeTempDir("pf-err-detail-");
+    const conv = await client.createConversation({ cwd: workDir, name: "err-detail", kind: "agent", model: "offline/boom" });
+    await client.submit({ conversationId: conv.id, content: "trigger provider error" });
+    const settled = await server.waitForSettlement(conv.id, 15_000);
+    expect(settled.status).toBe("unanswered");
+    expect(settled.error).toContain("404 model boom_missing not found");
+  }, 20_000);
 });

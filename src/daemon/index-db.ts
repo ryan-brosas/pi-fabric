@@ -282,6 +282,25 @@ export class DaemonIndexDb {
     return counts;
   }
 
+  /**
+   * Transition active conversations hosted on an exited shard to "failed" so
+   * stale "running" rows cannot poison shard routing or hang waiters.
+   */
+  failActiveOnShard(shardId: number, reason: string, updatedAt = Date.now()): string[] {
+    const rows = this.#db
+      .prepare(
+        "SELECT id FROM conversations WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting_approval')",
+      )
+      .all(shardId) as unknown as Array<{ id: string }>;
+    if (rows.length === 0) return [];
+    this.#db
+      .prepare(
+        "UPDATE conversations SET status = 'failed', last_error = ?, updated_at = ? WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting_approval')",
+      )
+      .run(reason, updatedAt, shardId);
+    return rows.map((row) => row.id);
+  }
+
   totalCount(): number {
     const row = this.#db.prepare("SELECT COUNT(*) as cnt FROM conversations").get() as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);

@@ -29,6 +29,9 @@ try {
     const idleExitRaw = parseArg(argv, "--idle-exit-ms");
     const contextRetentionRaw = parseArg(argv, "--context-retention-ms");
     const documentRetentionRaw = parseArg(argv, "--document-retention-ms");
+    const bridgePiExtensionsRaw = parseArg(argv, "--bridge-pi-extensions");
+    const bridgePiExtensions =
+      bridgePiExtensionsRaw === "true" ? true : bridgePiExtensionsRaw === "false" ? false : undefined;
 
     const { FabricDaemonServer } = await import("./server.js");
     const server = await FabricDaemonServer.start({
@@ -40,6 +43,7 @@ try {
       ...(idleExitRaw ? { idleExitMs: Number.parseInt(idleExitRaw, 10) } : {}),
       ...(contextRetentionRaw ? { contextRetentionMs: Number.parseInt(contextRetentionRaw, 10) } : {}),
       ...(documentRetentionRaw ? { documentRetentionMs: Number.parseInt(documentRetentionRaw, 10) } : {}),
+      ...(bridgePiExtensions !== undefined ? { bridgePiExtensions } : {}),
     });
 
     const shutdown = () => {

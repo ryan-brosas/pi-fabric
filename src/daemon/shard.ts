@@ -1192,7 +1192,9 @@ export class DaemonShard {
           const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), BACKGROUND_CONTEXT);
           text = extractAnswerText(entry);
         } else if (settled.status === "unanswered") {
-          error = `Run unanswered: ${settled.reason}`;
+          const live = await this.#harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT).catch(() => undefined);
+          const detail = typeof live?.runFailure?.detail === "string" ? live.runFailure.detail.trim() : "";
+          error = detail ? `Run unanswered: ${settled.reason} (${detail})` : `Run unanswered: ${settled.reason}`;
         }
 
         const summary = await this.getConversationSummary(externalId);

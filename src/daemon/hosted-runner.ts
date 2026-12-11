@@ -339,7 +339,9 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         noTools: context.tools.length === 0,
         fullCodeMode: options.fullCodeMode ?? true,
         recursive: context.recursive === true,
-        ...(options.piExtensionsEnabled !== undefined ? { piExtensionsEnabled: options.piExtensionsEnabled } : {}),
+        ...((context.extensions ?? options.piExtensionsEnabled) !== undefined
+          ? { piExtensionsEnabled: context.extensions ?? options.piExtensionsEnabled }
+          : {}),
         ...(context.systemPrompt ? { systemPrompt: context.systemPrompt } : {}),
         ...(options.maxTurnsPerChild && options.maxTurnsPerChild > 0 ? { maxTurns: options.maxTurnsPerChild } : {}),
         ...(context.writePolicy ? { writePolicy: context.writePolicy } : {}),

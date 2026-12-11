@@ -1792,6 +1792,7 @@ export class AgentManager {
       idleExitMs: daemonCfg.idleExitMs,
       contextRetentionMs: daemonCfg.contextRetentionMs,
       documentRetentionMs: daemonCfg.documentRetentionMs,
+      ...(daemonCfg.bridgePiExtensions !== undefined ? { bridgePiExtensions: daemonCfg.bridgePiExtensions } : {}),
       fullCodeMode: this.#fullCodeMode,
       piExtensionsEnabled: this.config.extensions,
       maxTurnsPerChild: this.config.maxTurnsPerChild,

@@ -1411,4 +1411,107 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(initCount).toBe(1);
     expect(shutdownCount).toBe(1);
   });
+
+  it("honors per-spawn context.extensions=false in createSharedDaemonHostedRunner even when runner default enables extensions", async () => {
+    const { createSharedDaemonHostedRunner } = await import("../src/daemon.js");
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: false, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      () => fauxAssistantMessage("done-false"),
+      () => fauxAssistantMessage("done-true"),
+    ]);
+
+    let initCount = 0;
+    let shutdownCount = 0;
+    const factory = (pi: any) => {
+      initCount += 1;
+      pi.on("before_agent_start", () => undefined);
+      pi.on("session_shutdown", () => {
+        shutdownCount += 1;
+      });
+    };
+
+    const root = makeTempDir("pf-hosted-ext-");
+    const workDir = makeTempDir("pf-hosted-ext-work-");
+    const server = await FabricDaemonServer.start({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "hostedext01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+      bridgePiExtensions: true,
+      loadPiExtensions: false,
+      piExtensionFactories: [{ name: "hosted-spy", factory }],
+    });
+    cleanups.push(() => server.close());
+    expect(initCount).toBe(1);
+    initCount = 0;
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "hostedext01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const runner = createSharedDaemonHostedRunner({
+      client: client!,
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "hostedext01",
+      fullCodeMode: false,
+      piExtensionsEnabled: true,
+    });
+
+    const runSpawn = async (id: string, extensions: boolean) => {
+      const ctx: any = {
+        id,
+        idempotencyKey: id,
+        name: id,
+        task: `hello ${id}`,
+        cwd: workDir,
+        runDirectory: path.join(root, "runs", id),
+        residency: "session",
+        deadlineAt: Date.now() + 15_000,
+        depth: 1,
+        lineage: { rootId: "main", parentId: "main", depth: 1, ancestors: ["main"] },
+        tools: ["read"],
+        model: "offline/fast",
+        extensions,
+      };
+      const locator = await runner.prepare(ctx);
+      return await new Promise<any>((resolve, reject) => {
+        void runner.start(locator, ctx, {
+          progress: () => {},
+          usage: () => {},
+          transcript: () => {},
+          question: async () => ({ cancelled: true as const }),
+          finish: (r) => resolve(r),
+          fail: (e) => reject(new Error(String(e.error))),
+        });
+      });
+    };
+
+    const resFalse = await runSpawn("run-ext-false", false);
+    expect(resFalse.status).toBe("completed");
+    expect(initCount).toBe(0);
+
+    const resTrue = await runSpawn("run-ext-true", true);
+    expect(resTrue.status).toBe("completed");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(initCount).toBe(1);
+    expect(shutdownCount).toBe(1);
+  });
 });

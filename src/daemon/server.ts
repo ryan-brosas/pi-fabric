@@ -233,8 +233,12 @@ async function spawnRemoteShard(options: {
   agentDir: string;
   contextRetentionMs: number;
   documentRetentionMs: number;
+  bridgePiExtensions?: boolean;
+  loadPiExtensions?: boolean;
+  piExtensionPaths?: readonly string[];
+  durableExtensionPaths?: readonly string[];
   bridge: DaemonShardCoordinatorBridge;
-  onExit?: () => void;
+  onExit?: (reason: string) => void;
 }): Promise<ShardHandle> {
   const entry = resolveDaemonEntry("shard-bootstrap", import.meta.url);
   const args = [
@@ -244,6 +248,18 @@ async function spawnRemoteShard(options: {
     "--context-retention-ms", String(options.contextRetentionMs),
     "--document-retention-ms", String(options.documentRetentionMs),
   ];
+  if (options.bridgePiExtensions !== undefined) {
+    args.push("--bridge-pi-extensions", String(options.bridgePiExtensions));
+  }
+  if (options.loadPiExtensions !== undefined) {
+    args.push("--load-pi-extensions", String(options.loadPiExtensions));
+  }
+  for (const p of options.piExtensionPaths ?? []) {
+    args.push("--pi-extension-path", p);
+  }
+  for (const p of options.durableExtensionPaths ?? []) {
+    args.push("--durable-extension-path", p);
+  }
   const child: ChildProcess = fork(entry, args, {
     stdio: ["ignore", "ignore", "pipe", "ipc"],
     execArgv: import.meta.url.endsWith(".ts") ? process.execArgv : [],
@@ -378,15 +394,17 @@ async function spawnRemoteShard(options: {
     }
   });
 
-  child.on("exit", () => {
-    options.onExit?.();
+  child.on("exit", (code, signal) => {
+    const detail = signal ?? (code !== null ? `code ${code}` : "unknown");
+    const reason = `Shard ${options.shardId} exited (${detail})`;
+    options.onExit?.(reason);
     for (const [, pending] of pendingRpc) {
-      pending.reject(new Error(`Shard ${options.shardId} process exited`));
+      pending.reject(new Error(reason));
     }
     pendingRpc.clear();
     for (const [subId, cb] of watchCallbacks) {
       watchCallbacks.delete(subId);
-      cb.onEnd("failed", `Shard ${options.shardId} exited`);
+      cb.onEnd("failed", reason);
     }
   });
 
@@ -630,6 +648,9 @@ export class FabricDaemonServer {
           ...(Array.isArray(request.tools) ? { tools: request.tools.filter((t): t is string => typeof t === "string") } : {}),
           fullCodeMode: parentMeta.fullCodeMode,
           recursive: request.recursive === true,
+          ...((typeof request.extensions === "boolean" ? request.extensions : parentMeta.piExtensionsEnabled) !== undefined
+            ? { piExtensionsEnabled: typeof request.extensions === "boolean" ? request.extensions : parentMeta.piExtensionsEnabled }
+            : {}),
           ...(typeof request.systemPrompt === "string" ? { systemPrompt: request.systemPrompt } : {}),
           ...(typeof request.maxTurns === "number" ? { maxTurns: request.maxTurns } : {}),
           ...(parentMeta.writePolicy ? { writePolicy: parentMeta.writePolicy } : {}),
@@ -671,7 +692,7 @@ export class FabricDaemonServer {
       requestUiPrompt: (conversationId, prompt) => this.#requestUiPrompt(conversationId, prompt),
       onSubmissionSettled: (settled) => {
         this.#stepIdle({ type: "RunEnd" });
-        this.#lastSettlement.set(settled.conversationId, settled);
+        this.#recordSettlement(settled);
         const waiters = this.#waiters.get(settled.conversationId);
         if (waiters) {
           this.#waiters.delete(settled.conversationId);
@@ -699,15 +720,13 @@ export class FabricDaemonServer {
     const opening = (async (): Promise<ShardHandle> => {
       const hasEmbeddedHooks = Boolean(
         this.#options.models ||
+          this.#options.listModels ||
+          this.#options.defaultModel ||
           this.#options.extensions?.length ||
           this.#options.replaceCodingTools ||
           this.#options.providers ||
           this.#options.storageFactory ||
-          this.#options.piExtensionFactories?.length ||
-          this.#options.piExtensionPaths?.length ||
-          this.#options.durableExtensionPaths?.length ||
-          this.#options.loadPiExtensions !== undefined ||
-          this.#options.bridgePiExtensions !== undefined,
+          this.#options.piExtensionFactories?.length,
       );
       const runInProcess = shardId === 0 || this.#options.inProcessShards === true || hasEmbeddedHooks;
       const handle = runInProcess
@@ -747,12 +766,21 @@ export class FabricDaemonServer {
             agentDir: this.paths.agentDir,
             contextRetentionMs,
             documentRetentionMs,
+            ...(this.#options.bridgePiExtensions !== undefined
+              ? { bridgePiExtensions: this.#options.bridgePiExtensions }
+              : {}),
+            ...(this.#options.loadPiExtensions !== undefined
+              ? { loadPiExtensions: this.#options.loadPiExtensions }
+              : {}),
+            ...(this.#options.piExtensionPaths?.length
+              ? { piExtensionPaths: this.#options.piExtensionPaths }
+              : {}),
+            ...(this.#options.durableExtensionPaths?.length
+              ? { durableExtensionPaths: this.#options.durableExtensionPaths }
+              : {}),
             bridge,
-            onExit: () => {
-              if (this.#shards.get(shardId) === handle) {
-                this.#shards.delete(shardId);
-                this.#reconcileClaimedShardCount();
-              }
+            onExit: (reason) => {
+              this.#handleShardExit(shardId, handle, reason);
             },
           });
       this.#shards.set(shardId, handle);
@@ -941,6 +969,74 @@ export class FabricDaemonServer {
     }
   }
 
+  #recordSettlement(settled: SettlementResult): void {
+    this.#lastSettlement.delete(settled.conversationId);
+    this.#lastSettlement.set(settled.conversationId, settled);
+    const MAX_CACHED_SETTLEMENTS = 512;
+    while (this.#lastSettlement.size > MAX_CACHED_SETTLEMENTS) {
+      const oldest = this.#lastSettlement.keys().next().value;
+      if (oldest === undefined) break;
+      this.#lastSettlement.delete(oldest);
+    }
+  }
+
+  #handleShardExit(shardId: number, handle: ShardHandle, reason: string): void {
+    if (this.#shards.get(shardId) !== handle) return;
+    this.#shards.delete(shardId);
+    this.#reconcileClaimedShardCount();
+    if (this.#closing) return;
+
+    const failedIds = this.#indexDb.failActiveOnShard(shardId, reason);
+    const affected = new Set<string>(failedIds);
+    for (const convId of this.#waiters.keys()) {
+      if (!affected.has(convId) && this.#indexDb.get(convId)?.shardId === shardId) {
+        affected.add(convId);
+      }
+    }
+    for (const convId of failedIds) {
+      this.#stepIdle({ type: "RunEnd" });
+    }
+    for (const convId of affected) {
+      const settled: SettlementResult = {
+        conversationId: convId,
+        submissionId: 0,
+        status: "unanswered",
+        reason: "shard_exited",
+        error: reason,
+      };
+      this.#recordSettlement(settled);
+      const waiters = this.#waiters.get(convId);
+      if (waiters) {
+        this.#waiters.delete(convId);
+        for (const resolve of waiters) resolve(settled);
+      }
+      this.#broadcastConversationEvent(convId, {
+        kind: "submission_settled",
+        ...settled,
+      });
+      for (const [key, approval] of [...this.#pendingApprovals]) {
+        if (approval.conversationId === convId) {
+          this.#pendingApprovals.delete(key);
+        }
+      }
+      for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
+        if (entry.conversationId !== convId) continue;
+        if (entry.timer) clearTimeout(entry.timer);
+        this.#pendingUiPrompts.delete(requestId);
+        for (const client of this.#clients) {
+          if (client.id === entry.ownerClientId) {
+            this.#send(client, {
+              type: "event",
+              subscriptionId: entry.ownerSubscriptionId,
+              event: { kind: "ui_prompt_cancelled", conversationId: convId, requestId },
+            });
+          }
+        }
+        entry.resolve({ cancelled: true });
+      }
+    }
+  }
+
   #getOrCreateUiState(conversationId: string): DaemonUiStateSnapshot {
     let state = this.#uiStateByConversation.get(conversationId);
     if (!state) {
@@ -951,6 +1047,12 @@ export class FabricDaemonServer {
         toolsExpanded: false,
       };
       this.#uiStateByConversation.set(conversationId, state);
+      const MAX_CACHED_UI_STATES = 512;
+      while (this.#uiStateByConversation.size > MAX_CACHED_UI_STATES) {
+        const oldest = this.#uiStateByConversation.keys().next().value;
+        if (oldest === undefined) break;
+        this.#uiStateByConversation.delete(oldest);
+      }
     }
     return state;
   }

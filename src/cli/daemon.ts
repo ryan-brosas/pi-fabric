@@ -44,6 +44,7 @@ function daemonUsage(): string {
     "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
     "  --document-retention-ms <ms>  Inactive document eviction window (start)",
+    "  --bridge-pi-extensions <bool> Enable/disable Pi ExtensionAPI bridging (start)",
     "  --cwd <dir>                   Filter conversations by cwd (ls)",
     "  --kind <session|agent|actor>  Filter conversations by kind (ls)",
     "  --status <status>             Filter conversations by status (ls)",
@@ -63,6 +64,7 @@ interface DaemonSubOptions {
   idleExitMs?: number;
   contextRetentionMs?: number;
   documentRetentionMs?: number;
+  bridgePiExtensions?: boolean;
   cwd?: string;
   kind?: DaemonConversationKind;
   status?: DaemonConversationStatus;
@@ -101,6 +103,14 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
       case "--document-retention-ms":
         opts.documentRetentionMs = Number.parseInt(take(), 10);
         break;
+      case "--bridge-pi-extensions": {
+        const val = take();
+        if (val !== "true" && val !== "false") {
+          throw new Error(`Invalid --bridge-pi-extensions value: ${val} (expected true or false)`);
+        }
+        opts.bridgePiExtensions = val === "true";
+        break;
+      }
       case "--cwd":
         opts.cwd = path.resolve(take());
         break;
@@ -156,6 +166,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       ...(opts.idleExitMs !== undefined ? { idleExitMs: opts.idleExitMs } : {}),
       ...(opts.contextRetentionMs !== undefined ? { contextRetentionMs: opts.contextRetentionMs } : {}),
       ...(opts.documentRetentionMs !== undefined ? { documentRetentionMs: opts.documentRetentionMs } : {}),
+      ...(opts.bridgePiExtensions !== undefined ? { bridgePiExtensions: opts.bridgePiExtensions } : {}),
     });
     try {
       const status = await client.status();
