@@ -360,7 +360,12 @@ export async function openInteractiveSessionManager(options: {
   return { kind: "ready", sessionManager };
 }
 
-function shellQuoteArg(arg: string): string {
+export function shellQuoteArg(arg: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    if (/^[a-zA-Z0-9._~:\\/=-]+$/.test(arg)) return arg;
+    const escaped = arg.replace(/(\\*)\"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+    return `"${escaped}"`;
+  }
   return /^[a-zA-Z0-9._/:=-]+$/.test(arg) ? arg : JSON.stringify(arg);
 }
 
@@ -392,7 +397,7 @@ export function formatHostedResumeCommand(
   // An ID only finds files in the session directory; a file opened from elsewhere is resumed by its path.
   const inSessionDir = sameDirectoryPath(path.dirname(sessionFile), sessionManager.getSessionDir());
   args.push("--session", inSessionDir ? sessionManager.getSessionId() : sessionFile);
-  return args.map(shellQuoteArg).join(" ");
+  return args.map((arg) => shellQuoteArg(arg)).join(" ");
 }
 
 export function resolveCliPathsFromCwd(cwd: string, values: string[] | undefined): string[] | undefined {

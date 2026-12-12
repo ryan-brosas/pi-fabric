@@ -5,7 +5,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { afterEach, describe, expect, it } from "vitest";
-import { formatHostedResumeCommand } from "../src/cli/compat-pi.js";
+import { formatHostedResumeCommand, shellQuoteArg } from "../src/cli/compat-pi.js";
 import {
   clearExtensionClassifierCache,
   discoverAndClassifyPiExtensions,
@@ -65,6 +65,18 @@ describe("Pi 1.8.0 compatibility", () => {
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     }
+  });
+
+  it("quotes resume arguments cleanly on Windows and POSIX without doubling Windows backslashes", () => {
+    expect(shellQuoteArg("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\custom-sessions", "win32")).toBe(
+      "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\custom-sessions",
+    );
+    expect(shellQuoteArg("C:\\Users\\My User\\custom sessions", "win32")).toBe(
+      '"C:\\Users\\My User\\custom sessions"',
+    );
+    expect(shellQuoteArg("C:\\Users\\My User\\", "win32")).toBe('"C:\\Users\\My User\\\\"');
+    expect(shellQuoteArg("/tmp/custom-sessions", "linux")).toBe("/tmp/custom-sessions");
+    expect(shellQuoteArg("/tmp/my sessions", "linux")).toBe('"/tmp/my sessions"');
   });
 
   it("classifies appendUsage as a runtime hook and bridges pi.appendUsage() calls", async () => {

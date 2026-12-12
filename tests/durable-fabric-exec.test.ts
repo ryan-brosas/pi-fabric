@@ -4,13 +4,44 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
+import { FabricDaemonClient } from "../src/daemon/client.js";
 
 const roots: string[] = [];
 const managers: AgentManager[] = [];
+
+const isProcessAlive = (pid: number): boolean => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+const shutdownTempAgentDaemon = async (agentDir: string): Promise<void> => {
+  const client = await FabricDaemonClient.connectExisting({ agentDir }).catch(() => undefined);
+  if (!client) return;
+  const pid = client.owner.pid;
+  try {
+    await client.shutdown().catch(() => undefined);
+  } finally {
+    client.close();
+  }
+  const deadline = Date.now() + 5_000;
+  while (isProcessAlive(pid) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
+
 afterEach(async () => {
   await Promise.all(managers.splice(0).map(manager => manager.close()));
+  const cleanupRoots = roots.splice(0);
+  await Promise.all(cleanupRoots.map((root) => shutdownTempAgentDaemon(path.join(root, "agent"))));
   vi.unstubAllEnvs();
-  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  for (const root of cleanupRoots) {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
 
 // A full-code durable child built from dist: Main's AgentManager -> compiled
