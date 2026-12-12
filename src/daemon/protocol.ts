@@ -493,19 +493,24 @@ export class NdjsonDecoder {
   push(chunk: Buffer | string): DaemonWireMessage[] {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
     this.#buffer += text;
-    if (Buffer.byteLength(this.#buffer) > this.#maxLineBytes && !this.#buffer.includes("\n")) {
-      this.#buffer = "";
-      throw new Error(`Daemon IPC line exceeded ${this.#maxLineBytes} bytes`);
-    }
+    const assertWithinLimit = (value: string): void => {
+      if (Buffer.byteLength(value) > this.#maxLineBytes) {
+        this.#buffer = "";
+        throw new Error(`Daemon IPC line exceeded ${this.#maxLineBytes} bytes`);
+      }
+    };
     const messages: DaemonWireMessage[] = [];
     for (;;) {
       const nl = this.#buffer.indexOf("\n");
       if (nl < 0) break;
-      const line = this.#buffer.slice(0, nl).trim();
+      const rawLine = this.#buffer.slice(0, nl);
       this.#buffer = this.#buffer.slice(nl + 1);
+      assertWithinLimit(rawLine);
+      const line = rawLine.trim();
       if (!line) continue;
       messages.push(JSON.parse(line) as DaemonWireMessage);
     }
+    assertWithinLimit(this.#buffer);
     return messages;
   }
 }

@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
@@ -11,7 +12,10 @@ import {
   shouldUseSharedDaemon,
   type SharedDaemonEligibilityInput,
 } from "../src/daemon/eligibility.js";
+import { createSharedDaemonHostedRunner, type SharedDaemonLocator } from "../src/daemon/hosted-runner.js";
+import type { DaemonPendingApproval } from "../src/daemon/protocol.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
+import type { FabricHostedReporter, FabricHostedRunContext, FabricTranscriptEvent } from "../src/agents/runner-registry.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -381,5 +385,368 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
     expect(customRun.transport).toBe("process");
     const afterCount = (await client!.listConversations({ kind: "agent" })).conversations.length;
     expect(afterCount).toBe(beforeCount);
+  });
+
+  it("deduplicates concurrent sharedDaemon runner creation across parallel spawns and closes all sockets cleanly", async () => {
+    const root = makeTempDir("pf-par-runner-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    const runsDir = path.join(root, "runs");
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(Array.from({ length: 16 }, (_, i) => () => fauxAssistantMessage(`par-${i}`)));
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "parrun01",
+      maxShards: 2,
+      shardSoftLimit: 4,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "test",
+          name: "Offline Test",
+          key: "offline/test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const probeClient = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "parrun01",
+    });
+    expect(probeClient).toBeDefined();
+    cleanups.push(() => probeClient!.close());
+
+    const manager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always", maxShards: 2 },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: false,
+        sharedDaemon: { agentDir, runtimeDir, stateDir, buildHash: "parrun01" },
+      },
+    );
+
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        manager.run({
+          task: `parallel-${i}`,
+          name: `par-${i}`,
+          runner: "pi-durable",
+        }),
+      ),
+    );
+    expect(results.every((r) => r.status === "completed" && r.transport === "hosted")).toBe(true);
+
+    const midStatus = await probeClient!.status();
+    expect(midStatus.connectedClients).toBe(2);
+
+    await manager.close();
+    await vi.waitFor(async () => {
+      const afterStatus = await probeClient!.status();
+      expect(afterStatus.connectedClients).toBe(1);
+    });
+  });
+});
+
+interface TestDaemon {
+  server: FabricDaemonServer;
+  options: { agentDir: string; runtimeDir: string; stateDir: string; buildHash: string };
+  workDir: string;
+  targetFile: string;
+}
+
+async function startOfflineDaemon(buildHash: string): Promise<TestDaemon> {
+  const root = makeTempDir("pf-sd-int-");
+  const agentDir = path.join(root, "agent");
+  const runtimeDir = path.join(root, "run");
+  const stateDir = path.join(root, "state");
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const targetFile = path.join(workDir, "note.txt");
+
+  const models = createModels();
+  const faux = fauxProvider({
+    provider: "offline",
+    models: [{ id: "test", reasoning: true }],
+    tokensPerSecond: 100_000,
+  });
+  models.setProvider(faux.provider);
+  faux.setResponses(
+    Array.from({ length: 50 }, () => (ctx: { messages: Array<{ role?: string }> }) =>
+      ctx.messages.at(-1)?.role === "toolResult"
+        ? fauxAssistantMessage("after-tool")
+        : fauxAssistantMessage([fauxToolCall("write", { path: targetFile, content: "mutated" })], {
+            stopReason: "toolUse",
+          }),
+    ),
+  );
+  const server = await FabricDaemonServer.start({
+    agentDir,
+    runtimeDir,
+    stateDir,
+    buildHash,
+    maxShards: 1,
+    idleExitMs: 0,
+    inProcessShards: true,
+    models,
+    listModels: () => [
+      {
+        provider: "offline",
+        id: "test",
+        name: "Offline Test",
+        key: "offline/test",
+        reasoning: true,
+        contextWindow: 128_000,
+        maxTokens: 4_096,
+        input: ["text"],
+      },
+    ],
+    defaultModel: () => ({ provider: "offline", modelId: "test" }),
+  });
+  cleanups.push(() => server.close());
+  return { server, options: { agentDir, runtimeDir, stateDir, buildHash }, workDir, targetFile };
+}
+
+async function connectProbe(daemon: TestDaemon): Promise<FabricDaemonClient> {
+  const client = await FabricDaemonClient.connectExisting(daemon.options);
+  if (!client) throw new Error("Failed to connect probe client");
+  cleanups.push(() => client.close());
+  return client;
+}
+
+interface RecordingReporter {
+  reporter: FabricHostedReporter;
+  transcript: FabricTranscriptEvent[];
+  finished: Array<{ status: string; output: string }>;
+  failures: string[];
+  questions: number;
+}
+
+function createRecordingReporter(): RecordingReporter {
+  const rec: RecordingReporter = { reporter: undefined as never, transcript: [], finished: [], failures: [], questions: 0 };
+  rec.reporter = {
+    progress: () => undefined,
+    usage: () => undefined,
+    transcript: (event) => {
+      rec.transcript.push(event);
+    },
+    question: () => {
+      rec.questions++;
+      return new Promise(() => undefined);
+    },
+    finish: (result) => {
+      rec.finished.push({ status: result.status, output: result.output });
+    },
+    fail: (failure) => {
+      rec.failures.push(failure.error);
+    },
+  };
+  return rec;
+}
+
+async function parkAgentOnApproval(
+  probe: FabricDaemonClient,
+  daemon: TestDaemon,
+  id: string,
+  approvals: Map<string, DaemonPendingApproval>,
+): Promise<SharedDaemonLocator> {
+  await probe.createConversation({
+    id,
+    kind: "agent",
+    name: id,
+    cwd: daemon.workDir,
+    fullCodeMode: false,
+    approvalMode: "ask",
+  });
+  const watch = await probe.watch(
+    { conversationId: id },
+    { onApprovalRequest: (approval) => void approvals.set(id, approval) },
+  );
+  cleanups.push(() => watch.stop());
+  await probe.submit({ conversationId: id, content: "try-write" });
+  await vi.waitFor(() => expect(approvals.has(id)).toBe(true), { timeout: 10_000 });
+  return { version: 1, backend: "pi-fabric-daemon", conversationId: id, requestId: id };
+}
+
+const allowApproval = (probe: FabricDaemonClient, approval: DaemonPendingApproval) =>
+  probe.answerApproval({
+    conversationId: approval.conversationId,
+    taskId: approval.taskId,
+    key: approval.key,
+    allow: true,
+  });
+
+describe("FabricDaemonClient socket ref management", () => {
+  it("unrefs its socket when idle and refs it while a request or watch is active", async () => {
+    const daemon = await startOfflineDaemon("sockref01");
+    const refStates: Array<"ref" | "unref"> = [];
+    const realCreateConnection = net.createConnection.bind(net);
+    const spy = vi.spyOn(net, "createConnection").mockImplementation(((...args: unknown[]) => {
+      const socket = (realCreateConnection as (...a: unknown[]) => net.Socket)(...args);
+      const realRef = socket.ref.bind(socket);
+      const realUnref = socket.unref.bind(socket);
+      socket.ref = () => {
+        refStates.push("ref");
+        return realRef();
+      };
+      socket.unref = () => {
+        refStates.push("unref");
+        return realUnref();
+      };
+      return socket;
+    }) as typeof net.createConnection);
+    cleanups.push(() => spy.mockRestore());
+
+    const client = await connectProbe(daemon);
+    expect(refStates.at(-1)).toBe("unref");
+
+    const pending = client.status();
+    expect(refStates.at(-1)).toBe("ref");
+    await pending;
+    expect(refStates.at(-1)).toBe("unref");
+
+    await client.createConversation({ id: "ref-conv", kind: "agent", name: "ref-conv", cwd: daemon.workDir, fullCodeMode: false });
+    const watch = await client.watch({ conversationId: "ref-conv" }, {});
+    expect(refStates.at(-1)).toBe("ref");
+    await watch.stop();
+    expect(refStates.at(-1)).toBe("unref");
+  });
+});
+
+describe("createSharedDaemonHostedRunner watch reconnect", () => {
+  const trackEnsureConnected = (gate?: { promise: Promise<void> }) => {
+    const real = FabricDaemonClient.ensureConnected.bind(FabricDaemonClient);
+    const clients: FabricDaemonClient[] = [];
+    const spy = vi.spyOn(FabricDaemonClient, "ensureConnected").mockImplementation(async (opts) => {
+      if (clients.length > 0 && gate) await gate.promise;
+      const client = await real(opts);
+      clients.push(client);
+      return client;
+    });
+    cleanups.push(() => spy.mockRestore());
+    return { clients, calls: () => spy.mock.calls.length };
+  };
+
+  it("reconnects an owned client after a socket drop without re-emitting reported transcript entries", async () => {
+    const daemon = await startOfflineDaemon("reconn01");
+    const probe = await connectProbe(daemon);
+    const approvals = new Map<string, DaemonPendingApproval>();
+    const locator = await parkAgentOnApproval(probe, daemon, "reconnect-agent", approvals);
+
+    const tracker = trackEnsureConnected();
+    const runner = createSharedDaemonHostedRunner(daemon.options);
+    cleanups.push(() => runner.close());
+    const rec = createRecordingReporter();
+    await runner.attach!(locator, {} as FabricHostedRunContext, rec.reporter);
+
+    await vi.waitFor(() => expect(rec.transcript.some((e) => e.type === "tool_execution_start")).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(() => expect(rec.questions).toBe(1));
+    const beforeDrop = [...rec.transcript];
+    expect(tracker.clients).toHaveLength(1);
+
+    tracker.clients[0]!.close();
+    await vi.waitFor(() => expect(rec.questions).toBe(2), { timeout: 10_000 });
+    expect(tracker.calls()).toBe(2);
+    expect(rec.transcript.slice(0, beforeDrop.length)).toEqual(beforeDrop);
+    expect(rec.transcript).toEqual(beforeDrop);
+
+    await allowApproval(probe, approvals.get(locator.conversationId)!);
+    await vi.waitFor(() => expect(rec.finished).toHaveLength(1), { timeout: 10_000 });
+    expect(rec.finished[0]).toEqual({ status: "completed", output: "after-tool" });
+    expect(rec.failures).toEqual([]);
+
+    const starts = rec.transcript.filter((e) => e.type === "tool_execution_start");
+    const ends = rec.transcript.filter((e) => e.type === "tool_execution_end");
+    expect(starts).toHaveLength(1);
+    expect(ends).toHaveLength(1);
+    const serialized = rec.transcript.map((e) => JSON.stringify(e));
+    expect(new Set(serialized).size).toBe(serialized.length);
+  });
+
+  it("settles from the daemon summary when the run completed during the disconnect gap", async () => {
+    const daemon = await startOfflineDaemon("reconn02");
+    const probe = await connectProbe(daemon);
+    const approvals = new Map<string, DaemonPendingApproval>();
+    const locator = await parkAgentOnApproval(probe, daemon, "gap-agent", approvals);
+
+    let release!: () => void;
+    const gate = { promise: new Promise<void>((resolve) => (release = resolve)) };
+    const tracker = trackEnsureConnected(gate);
+    cleanups.push(() => release());
+    const runner = createSharedDaemonHostedRunner(daemon.options);
+    cleanups.push(() => runner.close());
+    const rec = createRecordingReporter();
+    await runner.attach!(locator, {} as FabricHostedRunContext, rec.reporter);
+    await vi.waitFor(() => expect(rec.transcript.some((e) => e.type === "tool_execution_start")).toBe(true), { timeout: 10_000 });
+    const beforeDrop = [...rec.transcript];
+
+    tracker.clients[0]!.close();
+    await allowApproval(probe, approvals.get(locator.conversationId)!);
+    await vi.waitFor(async () => expect((await probe.getConversation(locator.conversationId)).status).toBe("completed"), {
+      timeout: 10_000,
+    });
+    expect(rec.finished).toEqual([]);
+
+    release();
+    await vi.waitFor(() => expect(rec.finished).toHaveLength(1), { timeout: 10_000 });
+    expect(rec.finished[0]).toEqual({ status: "completed", output: "after-tool" });
+    expect(rec.failures).toEqual([]);
+    expect(rec.transcript).toEqual(beforeDrop);
+    expect(tracker.calls()).toBe(2);
+  });
+
+  it("shares one single-flight daemon client across concurrent watch drops", async () => {
+    const daemon = await startOfflineDaemon("reconn03");
+    const probe = await connectProbe(daemon);
+    const approvals = new Map<string, DaemonPendingApproval>();
+    const ids = ["flight-a", "flight-b", "flight-c"];
+    const locators: SharedDaemonLocator[] = [];
+    for (const id of ids) locators.push(await parkAgentOnApproval(probe, daemon, id, approvals));
+
+    const tracker = trackEnsureConnected();
+    const runner = createSharedDaemonHostedRunner(daemon.options);
+    cleanups.push(() => runner.close());
+    const recs = ids.map(() => createRecordingReporter());
+    await Promise.all(locators.map((loc, i) => runner.attach!(loc, {} as FabricHostedRunContext, recs[i]!.reporter)));
+    await vi.waitFor(() => expect(recs.every((r) => r.questions === 1)).toBe(true), { timeout: 10_000 });
+    expect(tracker.calls()).toBe(1);
+    await vi.waitFor(async () => expect((await probe.status()).connectedClients).toBe(2));
+
+    tracker.clients[0]!.close();
+    await vi.waitFor(() => expect(recs.every((r) => r.questions === 2)).toBe(true), { timeout: 10_000 });
+    expect(tracker.calls()).toBe(2);
+    await vi.waitFor(async () => expect((await probe.status()).connectedClients).toBe(2));
+
+    for (const loc of locators) await allowApproval(probe, approvals.get(loc.conversationId)!);
+    await vi.waitFor(() => expect(recs.every((r) => r.finished.length === 1)).toBe(true), { timeout: 10_000 });
+    expect(recs.every((r) => r.finished[0]!.status === "completed" && r.failures.length === 0)).toBe(true);
+    expect(tracker.calls()).toBe(2);
   });
 });

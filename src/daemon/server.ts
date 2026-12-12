@@ -1,5 +1,5 @@
 import { fork, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -233,7 +233,12 @@ async function spawnRemoteShard(options: {
   agentDir: string;
   contextRetentionMs: number;
   documentRetentionMs: number;
+  bridgePiExtensions?: boolean;
+  loadPiExtensions?: boolean;
+  piExtensionPaths?: readonly string[];
+  durableExtensionPaths?: readonly string[];
   bridge: DaemonShardCoordinatorBridge;
+  onExit?: (reason: string) => void;
 }): Promise<ShardHandle> {
   const entry = resolveDaemonEntry("shard-bootstrap", import.meta.url);
   const args = [
@@ -243,6 +248,18 @@ async function spawnRemoteShard(options: {
     "--context-retention-ms", String(options.contextRetentionMs),
     "--document-retention-ms", String(options.documentRetentionMs),
   ];
+  if (options.bridgePiExtensions !== undefined) {
+    args.push("--bridge-pi-extensions", String(options.bridgePiExtensions));
+  }
+  if (options.loadPiExtensions !== undefined) {
+    args.push("--load-pi-extensions", String(options.loadPiExtensions));
+  }
+  for (const p of options.piExtensionPaths ?? []) {
+    args.push("--pi-extension-path", p);
+  }
+  for (const p of options.durableExtensionPaths ?? []) {
+    args.push("--durable-extension-path", p);
+  }
   const child: ChildProcess = fork(entry, args, {
     stdio: ["ignore", "ignore", "pipe", "ipc"],
     execArgv: import.meta.url.endsWith(".ts") ? process.execArgv : [],
@@ -252,8 +269,11 @@ async function spawnRemoteShard(options: {
   const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   const watchCallbacks = new Map<string, DaemonWatchCallbacks>();
   let stderrTail = "";
+  let started = false;
   child.stderr?.on("data", (chunk: Buffer) => {
-    stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
+    const text = chunk.toString("utf8");
+    stderrTail = `${stderrTail}${text}`.slice(-4_000);
+    if (started) process.stderr.write(text);
   });
 
   const callRpc = <T>(method: string, params?: unknown): Promise<T> =>
@@ -278,6 +298,7 @@ async function spawnRemoteShard(options: {
     const onMessage = (raw: unknown) => {
       const msg = raw as { type?: string; shardId?: number };
       if (msg?.type === "ready") {
+        started = true;
         clearTimeout(timer);
         child.off("exit", onExit);
         child.off("message", onMessage);
@@ -367,14 +388,17 @@ async function spawnRemoteShard(options: {
     }
   });
 
-  child.on("exit", () => {
+  child.on("exit", (code, signal) => {
+    const detail = signal ?? (code !== null ? `code ${code}` : "unknown");
+    const reason = `Shard ${options.shardId} exited (${detail})`;
+    options.onExit?.(reason);
     for (const [, pending] of pendingRpc) {
-      pending.reject(new Error(`Shard ${options.shardId} process exited`));
+      pending.reject(new Error(reason));
     }
     pendingRpc.clear();
     for (const [subId, cb] of watchCallbacks) {
       watchCallbacks.delete(subId);
-      cb.onEnd("failed", `Shard ${options.shardId} exited`);
+      cb.onEnd("shard_exited", reason);
     }
   });
 
@@ -430,6 +454,19 @@ async function spawnRemoteShard(options: {
       }
       if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const forceTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGKILL");
+            }
+            resolve();
+          }, 2_000);
+          forceTimer.unref();
+          child.once("exit", () => {
+            clearTimeout(forceTimer);
+            resolve();
+          });
+        });
       }
     },
   };
@@ -471,9 +508,13 @@ export class FabricDaemonServer {
   readonly #server: net.Server;
   readonly #shards = new Map<number, ShardHandle>();
   readonly #openingShards = new Map<number, Promise<ShardHandle>>();
+  readonly #inFlightCreatesByShard = new Map<number, number>();
+  readonly #inFlightCreatesById = new Map<string, Promise<DaemonConversationSummary>>();
   readonly #clients = new Set<ClientConnection>();
   readonly #waiters = new Map<string, Set<(result: SettlementResult) => void>>();
   readonly #lastSettlement = new Map<string, SettlementResult>();
+  #settlementsSincePrune = 0;
+  #lastPruneAt = 0;
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
@@ -587,7 +628,8 @@ export class FabricDaemonServer {
       });
 
       if (daemon.idleExitMs > 0) {
-        daemon.#idleTimer = setInterval(() => void daemon.#checkIdle(), 5_000);
+        const pollMs = Math.min(5_000, Math.max(100, daemon.idleExitMs));
+        daemon.#idleTimer = setInterval(() => void daemon.#checkIdle(), pollMs);
         daemon.#idleTimer.unref();
       }
 
@@ -616,6 +658,9 @@ export class FabricDaemonServer {
           ...(Array.isArray(request.tools) ? { tools: request.tools.filter((t): t is string => typeof t === "string") } : {}),
           fullCodeMode: parentMeta.fullCodeMode,
           recursive: request.recursive === true,
+          ...((typeof request.extensions === "boolean" ? request.extensions : parentMeta.piExtensionsEnabled) !== undefined
+            ? { piExtensionsEnabled: typeof request.extensions === "boolean" ? request.extensions : parentMeta.piExtensionsEnabled }
+            : {}),
           ...(typeof request.systemPrompt === "string" ? { systemPrompt: request.systemPrompt } : {}),
           ...(typeof request.maxTurns === "number" ? { maxTurns: request.maxTurns } : {}),
           ...(parentMeta.writePolicy ? { writePolicy: parentMeta.writePolicy } : {}),
@@ -648,6 +693,7 @@ export class FabricDaemonServer {
       },
       onApprovalRequested: (approval) => {
         this.#pendingApprovals.set(`${approval.conversationId}:${approval.taskId}:${approval.key}`, approval);
+        this.#indexDb.patch(approval.conversationId, { status: "waiting", updatedAt: Date.now() });
         this.#broadcastConversationEvent(approval.conversationId, { kind: "approval_request", approval });
       },
       onUiEffect: (conversationId, effect) => {
@@ -657,7 +703,17 @@ export class FabricDaemonServer {
       requestUiPrompt: (conversationId, prompt) => this.#requestUiPrompt(conversationId, prompt),
       onSubmissionSettled: (settled) => {
         this.#stepIdle({ type: "RunEnd" });
-        this.#lastSettlement.set(settled.conversationId, settled);
+        const row = this.#indexDb.get(settled.conversationId);
+        if (row && (row.status === "running" || row.status === "waiting" || row.status === "sleeping")) {
+          const nextStatus =
+            settled.status === "unanswered" ? "failed" : row.kind === "agent" ? "completed" : "idle";
+          this.#indexDb.patch(settled.conversationId, {
+            status: nextStatus,
+            ...(settled.error ? { lastError: settled.error } : {}),
+            updatedAt: Date.now(),
+          });
+        }
+        this.#recordSettlement(settled);
         const waiters = this.#waiters.get(settled.conversationId);
         if (waiters) {
           this.#waiters.delete(settled.conversationId);
@@ -685,15 +741,13 @@ export class FabricDaemonServer {
     const opening = (async (): Promise<ShardHandle> => {
       const hasEmbeddedHooks = Boolean(
         this.#options.models ||
+          this.#options.listModels ||
+          this.#options.defaultModel ||
           this.#options.extensions?.length ||
           this.#options.replaceCodingTools ||
           this.#options.providers ||
           this.#options.storageFactory ||
-          this.#options.piExtensionFactories?.length ||
-          this.#options.piExtensionPaths?.length ||
-          this.#options.durableExtensionPaths?.length ||
-          this.#options.loadPiExtensions !== undefined ||
-          this.#options.bridgePiExtensions !== undefined,
+          this.#options.piExtensionFactories?.length,
       );
       const runInProcess = shardId === 0 || this.#options.inProcessShards === true || hasEmbeddedHooks;
       const handle = runInProcess
@@ -733,7 +787,22 @@ export class FabricDaemonServer {
             agentDir: this.paths.agentDir,
             contextRetentionMs,
             documentRetentionMs,
+            ...(this.#options.bridgePiExtensions !== undefined
+              ? { bridgePiExtensions: this.#options.bridgePiExtensions }
+              : {}),
+            ...(this.#options.loadPiExtensions !== undefined
+              ? { loadPiExtensions: this.#options.loadPiExtensions }
+              : {}),
+            ...(this.#options.piExtensionPaths?.length
+              ? { piExtensionPaths: this.#options.piExtensionPaths }
+              : {}),
+            ...(this.#options.durableExtensionPaths?.length
+              ? { durableExtensionPaths: this.#options.durableExtensionPaths }
+              : {}),
             bridge,
+            onExit: (reason) => {
+              this.#handleShardExit(shardId, handle, reason);
+            },
           });
       this.#shards.set(shardId, handle);
       return handle;
@@ -745,13 +814,26 @@ export class FabricDaemonServer {
     return opening;
   }
 
-  #chooseShardForNew(explicitShardId?: number): number {
-    const counts = this.#indexDb.countByShard();
-    const openShards = Math.max(1, Math.min(this.maxShards, this.#shards.size));
+  #effectiveOpenShardCount(): number {
+    let highest = 0;
+    for (const id of this.#shards.keys()) if (id > highest) highest = id;
+    for (const id of this.#openingShards.keys()) if (id > highest) highest = id;
+    for (const [id, count] of this.#inFlightCreatesByShard) {
+      if (count > 0 && id > highest) highest = id;
+    }
+    return Math.max(1, Math.min(this.maxShards, Math.max(this.#shards.size, highest + 1)));
+  }
+
+  #reserveShardForNew(explicitShardId?: number): number {
+    const counts = this.#indexDb.countLiveByShard();
+    const openShards = this.#effectiveOpenShardCount();
+    const shardLoad = (id: number): number =>
+      (counts.get(id) ?? 0) + (this.#inFlightCreatesByShard.get(id) ?? 0);
+
     let leastLoadedShard = 0;
-    let leastLoadedCount = counts.get(0) ?? 0;
+    let leastLoadedCount = shardLoad(0);
     for (let id = 1; id < openShards; id++) {
-      const count = counts.get(id) ?? 0;
+      const count = shardLoad(id);
       if (count < leastLoadedCount) {
         leastLoadedCount = count;
         leastLoadedShard = id;
@@ -772,7 +854,15 @@ export class FabricDaemonServer {
     if (!route.valid) {
       throw new Error(`Invalid shard route configuration (maxShards=${this.maxShards}, openShards=${openShards})`);
     }
-    return route.selectedShard;
+    const selected = route.selectedShard;
+    this.#inFlightCreatesByShard.set(selected, (this.#inFlightCreatesByShard.get(selected) ?? 0) + 1);
+    return selected;
+  }
+
+  #releaseShardReservation(shardId: number): void {
+    const next = (this.#inFlightCreatesByShard.get(shardId) ?? 0) - 1;
+    if (next > 0) this.#inFlightCreatesByShard.set(shardId, next);
+    else this.#inFlightCreatesByShard.delete(shardId);
   }
 
   async #shardForConversation(idOrPrefix: string): Promise<{ shard: ShardHandle; summary: DaemonConversationSummary }> {
@@ -783,27 +873,50 @@ export class FabricDaemonServer {
   }
 
   async createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary> {
-    if (params.id) {
-      const existing = this.#indexDb.get(params.id);
+    const explicitId = params.id?.trim() || undefined;
+    if (explicitId) {
+      const existing = this.#indexDb.get(explicitId);
       if (existing) {
         const shard = await this.#ensureShard(existing.shardId);
         return shard.getConversation(existing.id);
       }
+      const inFlight = this.#inFlightCreatesById.get(explicitId);
+      if (inFlight) return inFlight;
     }
-    const shardId = this.#chooseShardForNew(params.shardId);
-    const shard = await this.#ensureShard(shardId);
-    const summary = await shard.createConversation(params);
-    this.#indexDb.upsert(summary);
-    return summary;
+
+    const createTask = (async (): Promise<DaemonConversationSummary> => {
+      const shardId = this.#reserveShardForNew(params.shardId);
+      try {
+        const shard = await this.#ensureShard(shardId);
+        const summary = await shard.createConversation(explicitId ? { ...params, id: explicitId } : params);
+        this.#indexDb.upsert(summary);
+        return summary;
+      } finally {
+        this.#releaseShardReservation(shardId);
+      }
+    })();
+
+    if (!explicitId) return createTask;
+    this.#inFlightCreatesById.set(explicitId, createTask);
+    try {
+      return await createTask;
+    } finally {
+      if (this.#inFlightCreatesById.get(explicitId) === createTask) {
+        this.#inFlightCreatesById.delete(explicitId);
+      }
+    }
   }
 
   async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }> {
     const { shard, summary } = await this.#shardForConversation(params.conversationId);
+    const previousStatus = summary.status;
     this.#lastSettlement.delete(summary.id);
+    this.#indexDb.patch(summary.id, { status: "running", updatedAt: Date.now() });
     this.#stepIdle({ type: "RunStart" });
     try {
       return await shard.submit({ ...params, conversationId: summary.id });
     } catch (error) {
+      this.#indexDb.patch(summary.id, { status: previousStatus, updatedAt: Date.now() });
       this.#stepIdle({ type: "RunEnd" });
       throw error;
     }
@@ -818,8 +931,23 @@ export class FabricDaemonServer {
     const summary = this.#indexDb.resolve(id);
     const targetId = summary?.id ?? id;
     const cached = this.#lastSettlement.get(targetId);
-    if (cached && summary && summary.status !== "running" && summary.status !== "sleeping") {
+    if (cached && summary && summary.status !== "running" && summary.status !== "sleeping" && summary.status !== "waiting") {
       return Promise.resolve(cached);
+    }
+    if (
+      summary &&
+      (summary.status === "completed" || summary.status === "failed" || summary.status === "stopped")
+    ) {
+      return Promise.resolve({
+        conversationId: targetId,
+        submissionId: 0,
+        status: summary.status === "completed" ? "done" : "unanswered",
+        ...(summary.status !== "completed"
+          ? { reason: summary.status === "stopped" ? "aborted" : "error" }
+          : {}),
+        ...(summary.lastError ? { error: summary.lastError } : {}),
+        usage: summary.usage,
+      });
     }
     return new Promise<SettlementResult>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
@@ -888,16 +1016,106 @@ export class FabricDaemonServer {
     }
   }
 
+  #recordSettlement(settled: SettlementResult): void {
+    this.#lastSettlement.delete(settled.conversationId);
+    this.#lastSettlement.set(settled.conversationId, settled);
+    const MAX_CACHED_SETTLEMENTS = 512;
+    while (this.#lastSettlement.size > MAX_CACHED_SETTLEMENTS) {
+      const oldest = this.#lastSettlement.keys().next().value;
+      if (oldest === undefined) break;
+      this.#lastSettlement.delete(oldest);
+    }
+    this.#settlementsSincePrune += 1;
+    if (this.#settlementsSincePrune >= 256) {
+      this.#pruneIndex();
+    }
+  }
+
+  #pruneIndex(): void {
+    this.#settlementsSincePrune = 0;
+    this.#lastPruneAt = Date.now();
+    if (this.#closing) return;
+    try {
+      this.#indexDb.pruneTerminal({ maxTerminalRows: 10_000 });
+    } catch {
+    }
+  }
+
+  #handleShardExit(shardId: number, handle: ShardHandle, reason: string): void {
+    if (this.#shards.get(shardId) !== handle) return;
+    this.#shards.delete(shardId);
+    if (this.#closing) return;
+
+    const failedIds = this.#indexDb.failActiveOnShard(shardId, reason);
+    const affected = new Set<string>(failedIds);
+    for (const convId of this.#waiters.keys()) {
+      if (!affected.has(convId) && this.#indexDb.get(convId)?.shardId === shardId) {
+        affected.add(convId);
+      }
+    }
+    for (let i = 0; i < failedIds.length; i++) {
+      this.#stepIdle({ type: "RunEnd" });
+    }
+    for (const convId of affected) {
+      const settled: SettlementResult = {
+        conversationId: convId,
+        submissionId: 0,
+        status: "unanswered",
+        reason: "shard_exited",
+        error: reason,
+      };
+      this.#recordSettlement(settled);
+      const waiters = this.#waiters.get(convId);
+      if (waiters) {
+        this.#waiters.delete(convId);
+        for (const resolve of waiters) resolve(settled);
+      }
+      this.#broadcastConversationEvent(convId, {
+        kind: "submission_settled",
+        ...settled,
+      });
+    }
+    for (const [key, approval] of [...this.#pendingApprovals]) {
+      if (affected.has(approval.conversationId) || this.#indexDb.get(approval.conversationId)?.shardId === shardId) {
+        this.#pendingApprovals.delete(key);
+      }
+    }
+    for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
+      if (!affected.has(entry.conversationId) && this.#indexDb.get(entry.conversationId)?.shardId !== shardId) continue;
+      if (entry.timer) clearTimeout(entry.timer);
+      this.#pendingUiPrompts.delete(requestId);
+      for (const client of this.#clients) {
+        if (client.id === entry.ownerClientId) {
+          this.#send(client, {
+            type: "event",
+            subscriptionId: entry.ownerSubscriptionId,
+            event: { kind: "ui_prompt_cancelled", conversationId: entry.conversationId, requestId },
+          });
+        }
+      }
+      entry.resolve({ cancelled: true });
+    }
+  }
+
   #getOrCreateUiState(conversationId: string): DaemonUiStateSnapshot {
     let state = this.#uiStateByConversation.get(conversationId);
-    if (!state) {
-      state = {
-        statuses: {},
-        widgets: {},
-        workingVisible: true,
-        toolsExpanded: false,
-      };
+    if (state) {
+      this.#uiStateByConversation.delete(conversationId);
       this.#uiStateByConversation.set(conversationId, state);
+      return state;
+    }
+    state = {
+      statuses: {},
+      widgets: {},
+      workingVisible: true,
+      toolsExpanded: false,
+    };
+    this.#uiStateByConversation.set(conversationId, state);
+    const MAX_CACHED_UI_STATES = 512;
+    while (this.#uiStateByConversation.size > MAX_CACHED_UI_STATES) {
+      const oldest = this.#uiStateByConversation.keys().next().value;
+      if (oldest === undefined) break;
+      this.#uiStateByConversation.delete(oldest);
     }
     return state;
   }
@@ -1129,7 +1347,11 @@ export class FabricDaemonServer {
         !isHello ||
         helloParams?.protocolVersion === undefined ||
         helloParams.protocolVersion === DAEMON_PROTOCOL_VERSION;
-      const tokenMatches = isHello ? helloParams?.token === this.token : client.authenticated;
+      const tokenMatches = isHello
+        ? typeof helloParams?.token === "string" &&
+          Buffer.byteLength(helloParams.token) === Buffer.byteLength(this.token) &&
+          timingSafeEqual(Buffer.from(helloParams.token), Buffer.from(this.token))
+        : client.authenticated;
 
       const gate = decideDaemonAuth({
         authenticated: client.authenticated,
@@ -1210,7 +1432,17 @@ export class FabricDaemonServer {
           return;
         case "conversation.continue": {
           const { shard, summary } = await this.#shardForConversation(String(params.conversationId ?? ""));
-          replyOk(await shard.continueConversation(summary.id));
+          const previousStatus = summary.status;
+          this.#lastSettlement.delete(summary.id);
+          this.#indexDb.patch(summary.id, { status: "running", updatedAt: Date.now() });
+          this.#stepIdle({ type: "RunStart" });
+          try {
+            replyOk(await shard.continueConversation(summary.id));
+          } catch (error) {
+            this.#indexDb.patch(summary.id, { status: previousStatus, updatedAt: Date.now() });
+            this.#stepIdle({ type: "RunEnd" });
+            throw error;
+          }
           return;
         }
         case "conversation.wait": {
@@ -1300,6 +1532,8 @@ export class FabricDaemonServer {
           // Deliver cached UI state snapshot (statuses, widgets, title) on attach/reattach.
           const uiState = this.#uiStateByConversation.get(summary.id);
           if (uiState) {
+            this.#uiStateByConversation.delete(summary.id);
+            this.#uiStateByConversation.set(summary.id, uiState);
             this.#send(client, {
               type: "event",
               subscriptionId,
@@ -1336,6 +1570,10 @@ export class FabricDaemonServer {
           const p = params as unknown as DaemonAnswerApprovalParams;
           const { shard, summary } = await this.#shardForConversation(p.conversationId);
           this.#pendingApprovals.delete(`${summary.id}:${p.taskId}:${p.key}`);
+          const hasMoreApprovals = [...this.#pendingApprovals.values()].some((a) => a.conversationId === summary.id);
+          if (!hasMoreApprovals && this.#indexDb.get(summary.id)?.status === "waiting") {
+            this.#indexDb.patch(summary.id, { status: "running", updatedAt: Date.now() });
+          }
           const result = await shard.answerApproval({ ...p, conversationId: summary.id });
           replyOk({ result });
           return;
@@ -1417,6 +1655,7 @@ export class FabricDaemonServer {
 
   async #checkIdle(): Promise<void> {
     if (this.#closing || this.idleExitMs <= 0) return;
+    if (Date.now() - this.#lastPruneAt >= 60_000) this.#pruneIndex();
     const snap = await this.status().catch(() => undefined);
     // Reconcile verified idle state against live shard activity counts before ticking.
     this.#idleState = {

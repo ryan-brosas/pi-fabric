@@ -109,6 +109,7 @@
     "benchmark:activity": "node --expose-gc scripts/benchmark-activity.mjs",
     "benchmark:turn-cpu": "node scripts/benchmark-turn-cpu.mjs",
     "benchmark:startup": "node scripts/benchmark-startup.mjs",
+    "lint:commits": "node scripts/check-commit-messages.mjs",
     "lint:dead": "knip --no-gitignore",
     "assert:lazy-graph": "node scripts/assert-lazy-graph-host-free.mjs",
     "assert:build-artifacts": "node scripts/assert-build-artifacts.mjs",

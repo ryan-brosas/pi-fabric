@@ -47,6 +47,7 @@ export interface DaemonConversationMeta {
   appendSystemPrompt?: string;
   schema?: Record<string, unknown>;
   createdAt: number;
+  completedAt?: number;
 }
 
 /** Per-conversation policy, identity, and prompt metadata stored durably in the Harness. */

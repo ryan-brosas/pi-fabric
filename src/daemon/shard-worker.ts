@@ -20,6 +20,10 @@ export interface ShardWorkerConfig {
   defaultCwd?: string;
   contextRetentionMs?: number;
   documentRetentionMs?: number;
+  bridgePiExtensions?: boolean;
+  loadPiExtensions?: boolean;
+  piExtensionPaths?: readonly string[];
+  durableExtensionPaths?: readonly string[];
 }
 
 type ParentToShardMessage =
@@ -64,6 +68,10 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
     ...(config.defaultCwd ? { defaultCwd: config.defaultCwd } : {}),
     ...(config.contextRetentionMs !== undefined ? { contextRetentionMs: config.contextRetentionMs } : {}),
     ...(config.documentRetentionMs !== undefined ? { documentRetentionMs: config.documentRetentionMs } : {}),
+    ...(config.bridgePiExtensions !== undefined ? { bridgePiExtensions: config.bridgePiExtensions } : {}),
+    ...(config.loadPiExtensions !== undefined ? { loadPiExtensions: config.loadPiExtensions } : {}),
+    ...(config.piExtensionPaths?.length ? { piExtensionPaths: config.piExtensionPaths } : {}),
+    ...(config.durableExtensionPaths?.length ? { durableExtensionPaths: config.durableExtensionPaths } : {}),
     bridge: {
       spawnAgent: (parentMeta, request) => callBridge("spawnAgent", { parentMeta, request }),
       waitAgent: (id, timeoutMs) => callBridge("waitAgent", { id, timeoutMs }),

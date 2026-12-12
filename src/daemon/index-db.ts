@@ -10,6 +10,8 @@ import type {
 } from "./protocol.js";
 
 const EMPTY_USAGE: AgentUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+const TERMINAL_STATUSES_SQL = "('completed', 'failed', 'stopped')";
+const DEFAULT_MAX_TERMINAL_ROWS = 10_000;
 
 interface ConversationRow {
   id: string;
@@ -118,7 +120,9 @@ export class DaemonIndexDb {
       CREATE INDEX IF NOT EXISTS idx_conversations_cwd ON conversations(cwd, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_conversations_kind ON conversations(kind, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_conversations_shard ON conversations(shard_id);
+      CREATE INDEX IF NOT EXISTS idx_conversations_shard_status ON conversations(shard_id, status);
       CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_id);
+      CREATE INDEX IF NOT EXISTS idx_conversations_root ON conversations(root_id, updated_at DESC);
     `);
     return new DaemonIndexDb(db);
   }
@@ -211,9 +215,10 @@ export class DaemonIndexDb {
   resolve(idOrPrefix: string): DaemonConversationSummary | undefined {
     const exact = this.get(idOrPrefix);
     if (exact) return exact;
+    const escaped = idOrPrefix.replace(/[\\_%]/g, "\\$&");
     const rows = this.#db
-      .prepare("SELECT * FROM conversations WHERE id LIKE ? ORDER BY updated_at DESC LIMIT 2")
-      .all(`${idOrPrefix}%`) as unknown as ConversationRow[];
+      .prepare("SELECT * FROM conversations WHERE id LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 2")
+      .all(`${escaped}%`) as unknown as ConversationRow[];
     if (rows.length === 1) return rowToSummary(rows[0]!);
     return undefined;
   }
@@ -266,6 +271,75 @@ export class DaemonIndexDb {
     return counts;
   }
 
+  /**
+   * Count non-terminal conversations per shard so finished/failed/stopped
+   * one-shot agent history never permanently saturates shard routing.
+   */
+  countLiveByShard(): Map<number, number> {
+    const rows = this.#db
+      .prepare(
+        `SELECT shard_id, COUNT(*) as cnt FROM conversations WHERE status NOT IN ${TERMINAL_STATUSES_SQL} GROUP BY shard_id`,
+      )
+      .all() as unknown as Array<{ shard_id: number; cnt: number }>;
+    const counts = new Map<number, number>();
+    for (const row of rows) counts.set(row.shard_id, Number(row.cnt));
+    return counts;
+  }
+
+  /**
+   * Transition active conversations hosted on an exited shard to "failed" so
+   * stale "running" rows cannot poison shard routing or hang waiters.
+   */
+  failActiveOnShard(shardId: number, reason: string, updatedAt = Date.now()): string[] {
+    return this.#transaction(() => {
+      const rows = this.#db
+        .prepare(
+          "SELECT id FROM conversations WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting')",
+        )
+        .all(shardId) as unknown as Array<{ id: string }>;
+      if (rows.length === 0) return [];
+      const update = this.#db.prepare(
+        "UPDATE conversations SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status IN ('running', 'sleeping', 'waiting')",
+      );
+      const failed: string[] = [];
+      for (const row of rows) {
+        if (Number(update.run(reason, updatedAt, row.id).changes ?? 0) > 0) failed.push(row.id);
+      }
+      return failed;
+    });
+  }
+
+  /**
+   * Bound index growth by deleting terminal (completed/failed/stopped) rows
+   * beyond `maxTerminalRows` (newest by updated_at are kept) and/or older than
+   * `maxAgeMs`. Non-terminal rows (idle/running/sleeping/waiting/...) are never
+   * deleted. Returns the number of rows removed.
+   */
+  pruneTerminal(options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number } = {}): number {
+    const maxTerminalRows = Math.max(0, Math.floor(options.maxTerminalRows ?? DEFAULT_MAX_TERMINAL_ROWS));
+    const maxAgeMs = options.maxAgeMs;
+    const now = options.now ?? Date.now();
+    return this.#transaction(() => {
+      let removed = 0;
+      if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
+        const res = this.#db
+          .prepare(`DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
+          .run(now - maxAgeMs);
+        removed += Number(res.changes ?? 0);
+      }
+      const res = this.#db
+        .prepare(
+          `DELETE FROM conversations WHERE id IN (
+            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
+            ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
+          )`,
+        )
+        .run(maxTerminalRows);
+      removed += Number(res.changes ?? 0);
+      return removed;
+    });
+  }
+
   totalCount(): number {
     const row = this.#db.prepare("SELECT COUNT(*) as cnt FROM conversations").get() as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
@@ -278,5 +352,20 @@ export class DaemonIndexDb {
 
   close(): void {
     this.#db.close();
+  }
+
+  #transaction<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.#db.exec("ROLLBACK");
+      } catch {
+      }
+      throw error;
+    }
   }
 }

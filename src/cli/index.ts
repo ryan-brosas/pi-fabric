@@ -171,6 +171,10 @@ const isMain = (() => {
   }
 })();
 if (isMain) {
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit(0);
+    throw err;
+  });
   try {
     process.exitCode = await runFabricCli(process.argv.slice(2));
   } catch (error) {

@@ -3,9 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
-import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { parseFabricCliArgs } from "../src/cli/args.js";
+import { FabricDaemonClient } from "../src/daemon/client.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -274,10 +275,133 @@ describe("pi-fabric CLI end-to-end against shared daemon", () => {
       expect(JSON.parse(stopped.stdout).stopped).toBe(true);
     }
 
-    // Wait briefly for clean socket teardown, then confirm status reports not running.
     await new Promise((r) => setTimeout(r, 200));
     const after = await runCliProcess(["daemon", "status", "--json", ...pathFlags]);
     expect(after.code).toBe(0);
     expect(JSON.parse(after.stdout).running).toBe(false);
+  });
+});
+
+describe("pi-fabric CLI regressions", () => {
+  const isolatedFlags = (): string[] => {
+    const root = makeTempDir("pf-cli-flags-");
+    return [
+      "--agent-dir",
+      path.join(root, "agent"),
+      "--runtime-dir",
+      path.join(root, "run"),
+      "--state-dir",
+      path.join(root, "state"),
+    ];
+  };
+
+  it("exits 0 when the stdout consumer closes early (EPIPE)", async () => {
+    const child = spawn(process.execPath, [distCliEntry, "daemon", "status", "--json", ...isolatedFlags()], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    cleanups.push(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    child.stdout.destroy();
+    child.stderr.resume();
+    const { code, signal } = await closed;
+    expect(signal).toBeNull();
+    expect(code).toBe(0);
+  });
+
+  it.each(["true", "false"])("accepts --bridge-pi-extensions %s", async (value) => {
+    const res = await runCliProcess(["daemon", "status", "--json", "--bridge-pi-extensions", value, ...isolatedFlags()]);
+    expect(res.code, res.stderr).toBe(0);
+    expect(JSON.parse(res.stdout).running).toBe(false);
+  });
+
+  it.each(["maybe", "1", ""])("rejects invalid --bridge-pi-extensions value %j", async (value) => {
+    const res = await runCliProcess(["daemon", "status", "--json", "--bridge-pi-extensions", value, ...isolatedFlags()]);
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toContain("Invalid --bridge-pi-extensions value");
+  });
+
+  it("daemon abort --all aborts conversations parked in waiting (approval) status", async () => {
+    const root = makeTempDir("pf-cli-abort-waiting-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(workDir, { recursive: true });
+    const targetFile = path.join(workDir, "note.txt");
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "cli-test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 20 }, () => (ctx: { messages: Array<{ role?: string }> }) =>
+        ctx.messages.at(-1)?.role === "toolResult"
+          ? fauxAssistantMessage("after-tool")
+          : fauxAssistantMessage([fauxToolCall("write", { path: targetFile, content: "mutated" })], {
+              stopReason: "toolUse",
+            }),
+      ),
+    );
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "cli-test",
+          name: "CLI Test",
+          key: "offline/cli-test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "cli-test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const pathFlags = ["--agent-dir", agentDir, "--runtime-dir", runtimeDir, "--state-dir", stateDir];
+    const client = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir });
+    if (!client) throw new Error("Failed to connect to test daemon");
+    cleanups.push(() => client.close());
+
+    const conv = await client.createConversation({ cwd: workDir, fullCodeMode: false, approvalMode: "ask" });
+    let approvalRequests = 0;
+    const watch = await client.watch(
+      { conversationId: conv.id },
+      {
+        onApprovalRequest: () => {
+          approvalRequests++;
+        },
+      },
+    );
+    cleanups.push(() => watch.stop());
+    await client.submit({ conversationId: conv.id, content: "try-write" });
+    await vi.waitFor(() => expect(approvalRequests).toBeGreaterThan(0), { timeout: 10_000 });
+
+    const statusOf = async (): Promise<string | undefined> =>
+      (await client.listConversations({ limit: 50 })).conversations.find((c) => c.id === conv.id)?.status;
+    await vi.waitFor(async () => expect(await statusOf()).toBe("waiting"), { timeout: 10_000 });
+
+    const res = await runCliProcess(["daemon", "abort", "--all", "--json", ...pathFlags]);
+    expect(res.code, res.stderr).toBe(0);
+    expect(JSON.parse(res.stdout).aborted).toContain(conv.id);
+    await vi.waitFor(async () => expect(await statusOf()).not.toBe("waiting"), { timeout: 10_000 });
+    expect(fs.existsSync(targetFile)).toBe(false);
   });
 });

@@ -77,6 +77,7 @@ interface HostedInteractiveWindow {
   closeActiveDurable: () => Promise<void>;
   shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string }) => Promise<void>;
   requestRender: () => void;
+  resumeUi: () => void;
   socket: net.Socket | undefined;
   detached: boolean;
   onResumed?: ((columns: number, rows: number) => void) | undefined;
@@ -629,6 +630,12 @@ export class InteractiveHostServer {
             win.detached = true;
             win.socket = undefined;
             win.terminal.detachClient();
+            if (win.pendingEditor) {
+              const { pending } = win.pendingEditor;
+              win.pendingEditor = undefined;
+              pending.resolve({ status: "cancelled", message: "Client detached" });
+            }
+            win.onResumed = undefined;
             this.#activeWindows.delete(win.windowId);
             this.#detachedWindows.set(win.windowId, win);
             this.#send(socket, {
@@ -643,7 +650,10 @@ export class InteractiveHostServer {
       }
     });
 
+    let cleaned = false;
     const cleanupConnection = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearTimeout(authTimer);
       this.#connections.delete(socket);
       disconnectedBeforeReady = true;
@@ -694,11 +704,10 @@ export class InteractiveHostServer {
       this.#activeWindows.set(existing.windowId, existing);
       existing.detached = false;
       existing.socket = socket;
-      // The window now belongs to the reattaching terminal: adopt its terminal env
-      // while preserving the window's original launch argv.
       existing.scope.assignEnv(msg.windowIdentity, this.#hostWindowEnvNames);
       runInWindowScope(existing.scope, () => {
         existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
+        existing.resumeUi();
         existing.requestRender();
       });
       this.#send(socket, {
@@ -1033,18 +1042,27 @@ export class InteractiveHostServer {
 
     mode.shutdown = (opts) => shutdownWindow(opts);
 
-    // 5. Isolate fatal runtime errors to this window rather than crashing the shared daemon.
     mode.handleFatalRuntimeError = async (prefix: string, error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       try {
         mode.showError(`${prefix}: ${message}`);
       } catch {
-        // Ignore UI errors during fatal teardown.
       }
       await shutdownWindow({ exitCode: 1, stderr: `${prefix}: ${message}` });
     };
 
-    // 6. Forward Ctrl+Z suspend to the proxy client's real local TTY.
+    let uiStopped = false;
+    const stopWindowUi = () => {
+      if (uiStopped) return;
+      uiStopped = true;
+      mode.ui.stop();
+    };
+    const startWindowUi = () => {
+      if (!uiStopped || mode.isShuttingDown) return;
+      uiStopped = false;
+      mode.ui.start();
+    };
+
     mode.handleCtrlZ = () => {
       if (process.platform === "win32") {
         mode.showStatus("Suspend to background is not supported on Windows");
@@ -1052,10 +1070,10 @@ export class InteractiveHostServer {
       }
       const win = winRef.current;
       if (!win?.socket) return;
-      mode.ui.stop();
+      stopWindowUi();
       win.onResumed = (columns, rows) => {
         socketTerminal.updateSize(columns, rows);
-        mode.ui.start();
+        startWindowUi();
         mode.programResume?.reportAgain();
         mode.ui.requestRender(true);
       };
@@ -1063,14 +1081,13 @@ export class InteractiveHostServer {
       this.#send(win.socket, { type: "suspend" });
     };
 
-    // 7. Forward Ctrl+G external editor to the proxy client's real local TTY.
     mode.handleOpenExternalEditor = async () => {
       const win = winRef.current;
       if (!win?.socket) return;
       const editorCmd = mode.settingsManager.getExternalEditorCommand();
       const content = mode.editor.getExpandedText?.() ?? mode.editor.getText();
       const reqId = this.#nextEditorReqId++;
-      mode.ui.stop();
+      stopWindowUi();
       socketTerminal.flush();
       try {
         const result = await new Promise<{
@@ -1094,7 +1111,7 @@ export class InteractiveHostServer {
         }
       } finally {
         if (!mode.isShuttingDown && win.socket) {
-          mode.ui.start();
+          startWindowUi();
           mode.ui.requestRender(true);
         }
       }
@@ -1111,13 +1128,13 @@ export class InteractiveHostServer {
       closeActiveDurable,
       shutdown: shutdownWindow,
       requestRender: () => mode.ui.requestRender(true),
+      resumeUi: startWindowUi,
       socket,
       detached: false,
     };
     winRef.current = hostedWindow;
     this.#activeWindows.set(windowId, hostedWindow);
 
-    // Emit `ready` as soon as InteractiveMode.init() completes (UI rendered & extensions bound).
     const origInit = mode.init.bind(mode);
     mode.init = async () => {
       await origInit();

@@ -54,8 +54,13 @@ jobs:
         run: bun run build
       # Keep the same unconditional cross-platform checks, but pay Vitest's
       # collection/worker startup once instead of three times.
+      - name: Check commit messages
+        if: runner.os == 'Linux'
+        env:
+          PI_TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bun run lint:commits
       - name: Check CI, Python diagnostics, and verified-kernel ABI
-        run: bunx vitest run tests/ci-workflows.test.ts tests/kernel-errors.test.ts tests/verified-kernels.test.ts tests/verified-resources.test.ts tests/verified-providers.test.ts tests/verified-authority.test.ts tests/verified-lifecycle.test.ts tests/verified-storage.test.ts tests/verified-grants.test.ts tests/verified-speculation.test.ts tests/verified-budget.test.ts tests/verified-artifact.test.ts tests/verified-proof-scope.test.ts tests/verified-kernel-pool.test.ts
+        run: bunx vitest run tests/ci-workflows.test.ts tests/kernel-errors.test.ts tests/verified-kernels.test.ts tests/verified-resources.test.ts tests/verified-providers.test.ts tests/verified-authority.test.ts tests/verified-lifecycle.test.ts tests/verified-storage.test.ts tests/verified-grants.test.ts tests/verified-speculation.test.ts tests/verified-budget.test.ts tests/verified-context.test.ts tests/verified-daemon.test.ts tests/verified-execution.test.ts tests/verified-artifact.test.ts tests/verified-proof-scope.test.ts tests/verified-kernel-pool.test.ts
       - name: Check bundled verified-kernel behavior
         run: bun run proof:dist
       - name: Test Windows type-checker regression
