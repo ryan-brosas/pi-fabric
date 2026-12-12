@@ -8,7 +8,7 @@ on:
 
 # A newer pull-request update cancels the older run; pushes are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Four independent jobs, one concern each, instead of one serial job: the

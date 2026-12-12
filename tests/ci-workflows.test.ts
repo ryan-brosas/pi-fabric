@@ -20,7 +20,7 @@ type Job = {
   steps?: Step[];
 };
 
-type Workflow = { jobs: Record<string, Job> };
+type Workflow = { jobs: Record<string, Job>; concurrency?: { group?: string; "cancel-in-progress"?: unknown } };
 
 const root = new URL("../", import.meta.url);
 const manifest = JSON.parse(fs.readFileSync(new URL("package.json", root), "utf8"));
@@ -170,6 +170,13 @@ describe("CI Node runtime prerequisites", () => {
 });
 
 describe("CI job split", () => {
+  it("gives every push run its own concurrency group so a later push never cancels a pending one", () => {
+    const concurrency = readWorkflow("test.yml").concurrency;
+    expect(concurrency?.group).toContain("github.run_id");
+    expect(concurrency?.group).not.toContain("github.ref");
+    expect(concurrency?.["cancel-in-progress"]).toBe("${{ github.event_name == 'pull_request' }}");
+  });
+
   it("proves the kernels in a dedicated Linux job with no OS gate", () => {
     const workflow = readWorkflow("test.yml");
     expect(workflow.jobs.proofs!["runs-on"]).toBe("ubuntu-latest");
