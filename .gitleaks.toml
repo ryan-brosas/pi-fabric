@@ -1,0 +1,27 @@
+title = "pi-fabric gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore build outputs, dependencies, and lockfiles"
+paths = [
+  '''^dist/''',
+  '''^node_modules/''',
+  '''^packages/[^/]+/node_modules/''',
+  '''(^|/)bun\.lock$''',
+]
+
+[[allowlists]]
+description = "Benign provider/model key fixtures in agents-provider tests"
+paths = ['''^tests/agents-provider\.test\.ts$''']
+regexes = [
+  '''[Aa]nthropic/[Ee]xecutor''',
+]
+
+[[allowlists]]
+description = "Synthetic redaction fixture in actor-context-payload tests"
+paths = ['''^tests/actor-context-payload\.test\.ts$''']
+regexes = [
+  '''token-should-not-persist''',
+]
