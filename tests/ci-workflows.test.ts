@@ -265,6 +265,11 @@ describe("CI dependency cache", () => {
   function expectBunCache(file: string, job: string, definition: Job) {
     const steps = definition.steps ?? [];
     const caches = steps.filter((step) => step.uses?.startsWith("actions/cache@"));
+    if (!steps.some((step) => /\bbun\s+install\b/.test(step.run ?? ""))) {
+      const unused = caches.filter((step) => step.with?.path === cachePath);
+      expect(unused, `${file}:${job} restores a bun cache it never installs from`).toHaveLength(0);
+      return;
+    }
     expect(caches, `${file}:${job} needs one bun cache`).toHaveLength(1);
     expect(caches[0]!.with?.path).toBe(cachePath);
     const key = String(caches[0]!.with?.key);
@@ -278,7 +283,7 @@ describe("CI dependency cache", () => {
     if (onWindows) expect(caches[0]!.if, `${file}:${job} cache gate`).toBe(OS_GATES.linux);
   }
 
-  it.each(workflows)("caches the bun install cache in every job of %s", (file) => {
+  it.each(workflows)("restores the bun cache before bun install in every job of %s", (file) => {
     const workflow = readWorkflow(file);
     for (const [job, definition] of Object.entries(workflow.jobs)) {
       expectBunCache(file, job, definition);
