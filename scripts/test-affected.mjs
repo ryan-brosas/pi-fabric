@@ -98,7 +98,7 @@ if (direct.length === 0 && related.length === 0) {
 
 // vitest 4: `related` is a subcommand, not a `run` flag.
 const runs = [];
-if (related.length > 0) runs.push(["vitest", "related", ...related]);
+if (related.length > 0) runs.push(["vitest", "related", "--run", ...related]);
 if (direct.length > 0) runs.push(["vitest", "run", ...direct]);
 console.log(
   `${base ? `vs ${base}` : "dirty tree"}: ${related.length} changed source file(s), ${direct.length} changed test file(s)`,

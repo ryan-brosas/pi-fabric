@@ -34,12 +34,25 @@ describe("CI Node runtime prerequisites", () => {
   it("keeps every fixed assurance floor unconditional in one Vitest launch", () => {
     const workflow = parse(fs.readFileSync(new URL(".github/workflows/test.yml", root), "utf8"));
     const steps = workflow.jobs.check.steps as Step[];
-    const required = ["ci-workflows", "kernel-errors", "verified-kernels", "verified-resources", "verified-providers", "verified-authority", "verified-lifecycle", "verified-storage", "verified-grants", "verified-speculation", "verified-budget", "verified-artifact", "verified-proof-scope", "verified-kernel-pool"];
+    const verifiedOnDisk = fs
+      .readdirSync(fileURLToPath(new URL("tests/", root)))
+      .filter((name) => /^verified-.+\.test\.ts$/.test(name))
+      .map((name) => name.replace(/\.test\.ts$/, ""))
+      .sort();
+    const required = ["ci-workflows", "kernel-errors", ...verifiedOnDisk];
     const batches = steps.filter(step => step.run?.startsWith("bunx vitest run ") && step.run.includes("tests/verified-kernels.test.ts"));
     expect(batches).toHaveLength(1); expect(batches[0]!.if).toBeUndefined();
     const files = batches[0]!.run!.split(/\s+/).slice(3);
     expect(files).toHaveLength(required.length);
     for (const name of required) expect(files.filter(file => file === `tests/${name}.test.ts`)).toHaveLength(1);
+  });
+
+  it("checks conventional commit messages in Linux CI", () => {
+    const workflow = parse(fs.readFileSync(new URL(".github/workflows/test.yml", root), "utf8"));
+    const steps = workflow.jobs.check.steps as Step[];
+    const step = steps.find((entry) => entry.run === "bun run lint:commits");
+    expect(step).toBeDefined();
+    expect(step?.if).toBe("runner.os == 'Linux'");
   });
 
   it("checks the standalone memory package on both platforms", () => {
