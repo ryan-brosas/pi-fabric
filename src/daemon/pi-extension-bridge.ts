@@ -1161,6 +1161,7 @@ export async function createPiExtensionBridge(
 
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
+  const pendingStates = new Map<ConversationId, Promise<ConversationBridgeState>>();
 
   const emitUiPromptEventToState = async (
     state: ConversationBridgeState,
@@ -1478,6 +1479,10 @@ export async function createPiExtensionBridge(
   };
 
   const evictConversation = async (conversationId: ConversationId): Promise<void> => {
+    const pending = pendingStates.get(conversationId);
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
     const state = convStates.get(conversationId);
     if (!state) return;
     convStates.delete(conversationId);
@@ -1496,6 +1501,7 @@ export async function createPiExtensionBridge(
     state.eventBus.clear();
   };
 
+
   const getOrCreateConversationState = async (
     conversationId: ConversationId,
     meta: DaemonConversationMeta | undefined,
@@ -1509,149 +1515,161 @@ export async function createPiExtensionBridge(
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
       return existing;
     }
+    const inflight = pendingStates.get(conversationId);
+    if (inflight) {
+      const resolved = await inflight;
+      resolved.lastAccessedAt = Date.now();
+      if (meta?.cwd) resolved.cwd = meta.cwd;
+      if (meta?.projectRoot) resolved.projectRoot = meta.projectRoot;
+      return resolved;
+    }
+    const creating = (async (): Promise<ConversationBridgeState> => {
+      await evictOldestIfNeeded();
 
-    await evictOldestIfNeeded();
+      const hydratedDoc =
+        existingDoc ??
+        (context && options.snapshotEntriesDoc
+          ? await options.snapshotEntriesDoc(conversationId, context).catch(() => undefined)
+          : undefined);
 
-    const hydratedDoc =
-      existingDoc ??
-      (context && options.snapshotEntriesDoc
-        ? await options.snapshotEntriesDoc(conversationId, context).catch(() => undefined)
-        : undefined);
-
-    const state: ConversationBridgeState = {
-      conversationId,
-      cwd: meta?.cwd ?? options.defaultCwd,
-      ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
-      ...(meta?.name ? { sessionName: meta.name } : {}),
-      eventBus: createMiniEventBus((channel) => {
-        if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
-          ensureDecisionFeed(state);
-        }
-      }),
-      instances: [],
-      entries: readEntriesFromDoc(hydratedDoc),
-      dirtyEntries: false,
-      pendingUserMessages: [],
-      runActive: false,
-      turnIndex: 0,
-      currentThinking: "off",
-      editorText: "",
-      toolsExpanded: false,
-      idleWaiters: new Set(),
-      lastAccessedAt: Date.now(),
-      abortController: new AbortController(),
-      sessionStartEmitted: false,
-    };
-
-    wireDecisionsEventBus(state);
-
-    for (const item of scopedFactories) {
-      const { api, instance } = createScopedExtensionApi({
-        sourcePath: item.sourcePath,
-        eventBus: state.eventBus,
-        onRegisterProvider: registerProviderIntoModels,
-        onUnregisterProvider: unregisterProviderFromModels,
-        onRegisterVirtualModel: registerVirtualModelIntoModels,
-        onUnregisterVirtualModel: unregisterVirtualModelFromModels,
-        onAppendEntry: (customType, data) => {
-          const prev = state.entries.at(-1);
-          state.entries.push({
-            type: "custom",
-            id: `ext-${state.entries.length + 1}`,
-            parentId: prev?.id ?? null,
-            timestamp: new Date().toISOString(),
-            customType,
-            ...(data !== undefined ? { data: safeJsonValue(data) } : {}),
-          });
-          state.dirtyEntries = true;
-        },
-        onAppendUsage: (record) => {
-          const prev = state.entries.at(-1);
-          state.entries.push({
-            type: "usage",
-            id: `ext-${state.entries.length + 1}`,
-            parentId: prev?.id ?? null,
-            timestamp: new Date().toISOString(),
-            kind: record.kind,
-            provider: record.provider,
-            model: record.model,
-            usage: safeJsonValue(record.usage),
-            ...(record.note !== undefined ? { note: record.note } : {}),
-          });
-          state.dirtyEntries = true;
-        },
-        onSendMessage: (content, deliverAs) => {
-          state.pendingUserMessages.push(content);
-          if (options.onConversationSubmit) {
-            void options.onConversationSubmit(conversationId, content, deliverAs).catch(() => undefined);
+      const state: ConversationBridgeState = {
+        conversationId,
+        cwd: meta?.cwd ?? options.defaultCwd,
+        ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+        ...(meta?.name ? { sessionName: meta.name } : {}),
+        eventBus: createMiniEventBus((channel) => {
+          if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
+            ensureDecisionFeed(state);
           }
-        },
-        onSetActiveTools: (toolNames) => {
-          if (options.onConfigureConversation) {
-            void options.onConfigureConversation(conversationId, { tools: toolNames }).catch(() => undefined);
-          }
-        },
-        onSetModel: async (nextModel) => {
-          if (!options.onConfigureConversation || !nextModel?.provider || !nextModel?.id) return false;
-          state.currentModel = nextModel;
-          await options.onConfigureConversation(conversationId, {
-            model: { provider: nextModel.provider, modelId: nextModel.id },
-          });
-          return true;
-        },
-        onGetThinkingLevel: () => state.currentThinking,
-        onSetThinkingLevel: (level) => {
-          state.currentThinking = level;
-          if (options.onConfigureConversation) {
-            void options.onConfigureConversation(conversationId, { thinkingLevel: level }).catch(() => undefined);
-          }
-        },
-        onGetSessionName: () => state.sessionName,
-        onSetSessionName: (nextName) => {
-          state.sessionName = nextName;
-          if (options.onConfigureConversation) {
-            void options.onConfigureConversation(conversationId, { name: nextName }).catch(() => undefined);
-          } else {
-            const ctx = makeExtensionContext(state, meta);
-            for (const inst of state.instances) {
-              for (const fn of inst.handlers.get("session_info_changed") ?? []) {
-                try {
-                  void fn({ type: "session_info_changed", name: nextName }, ctx);
-                } catch {
-                  // Observational.
+        }),
+        instances: [],
+        entries: readEntriesFromDoc(hydratedDoc),
+        dirtyEntries: false,
+        pendingUserMessages: [],
+        runActive: false,
+        turnIndex: 0,
+        currentThinking: "off",
+        editorText: "",
+        toolsExpanded: false,
+        idleWaiters: new Set(),
+        lastAccessedAt: Date.now(),
+        abortController: new AbortController(),
+        sessionStartEmitted: false,
+      };
+
+      wireDecisionsEventBus(state);
+
+      for (const item of scopedFactories) {
+        const { api, instance } = createScopedExtensionApi({
+          sourcePath: item.sourcePath,
+          eventBus: state.eventBus,
+          onRegisterProvider: registerProviderIntoModels,
+          onUnregisterProvider: unregisterProviderFromModels,
+          onRegisterVirtualModel: registerVirtualModelIntoModels,
+          onUnregisterVirtualModel: unregisterVirtualModelFromModels,
+          onAppendEntry: (customType, data) => {
+            const prev = state.entries.at(-1);
+            state.entries.push({
+              type: "custom",
+              id: `ext-${state.entries.length + 1}`,
+              parentId: prev?.id ?? null,
+              timestamp: new Date().toISOString(),
+              customType,
+              ...(data !== undefined ? { data: safeJsonValue(data) } : {}),
+            });
+            state.dirtyEntries = true;
+          },
+          onAppendUsage: (record) => {
+            const prev = state.entries.at(-1);
+            state.entries.push({
+              type: "usage",
+              id: `ext-${state.entries.length + 1}`,
+              parentId: prev?.id ?? null,
+              timestamp: new Date().toISOString(),
+              kind: record.kind,
+              provider: record.provider,
+              model: record.model,
+              usage: safeJsonValue(record.usage),
+              ...(record.note !== undefined ? { note: record.note } : {}),
+            });
+            state.dirtyEntries = true;
+          },
+          onSendMessage: (content, deliverAs) => {
+            state.pendingUserMessages.push(content);
+            if (options.onConversationSubmit) {
+              void options.onConversationSubmit(conversationId, content, deliverAs).catch(() => undefined);
+            }
+          },
+          onSetActiveTools: (toolNames) => {
+            if (options.onConfigureConversation) {
+              void options.onConfigureConversation(conversationId, { tools: toolNames }).catch(() => undefined);
+            }
+          },
+          onSetModel: async (nextModel) => {
+            if (!options.onConfigureConversation || !nextModel?.provider || !nextModel?.id) return false;
+            state.currentModel = nextModel;
+            await options.onConfigureConversation(conversationId, {
+              model: { provider: nextModel.provider, modelId: nextModel.id },
+            });
+            return true;
+          },
+          onGetThinkingLevel: () => state.currentThinking,
+          onSetThinkingLevel: (level) => {
+            state.currentThinking = level;
+            if (options.onConfigureConversation) {
+              void options.onConfigureConversation(conversationId, { thinkingLevel: level }).catch(() => undefined);
+            }
+          },
+          onGetSessionName: () => state.sessionName,
+          onSetSessionName: (nextName) => {
+            state.sessionName = nextName;
+            if (options.onConfigureConversation) {
+              void options.onConfigureConversation(conversationId, { name: nextName }).catch(() => undefined);
+            } else {
+              const ctx = makeExtensionContext(state, meta);
+              for (const inst of state.instances) {
+                for (const fn of inst.handlers.get("session_info_changed") ?? []) {
+                  try {
+                    void fn({ type: "session_info_changed", name: nextName }, ctx);
+                  } catch {
+                    // Observational.
+                  }
                 }
               }
             }
-          }
-        },
-        getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
-        getAllToolInfos: collectToolInfos,
-      });
-      try {
-        await item.factory(api);
-        state.instances.push(instance);
-      } catch (err) {
-        errors.push({ path: item.sourcePath, error: err instanceof Error ? err.message : String(err) });
+          },
+          getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+          getAllToolInfos: collectToolInfos,
+        });
+        try {
+          await item.factory(api);
+          state.instances.push(instance);
+        } catch (err) {
+          errors.push({ path: item.sourcePath, error: err instanceof Error ? err.message : String(err) });
+        }
       }
-    }
 
-    convStates.set(conversationId, state);
+      convStates.set(conversationId, state);
 
-    // Emit `session_start` once when the conversation's scoped extensions activate.
-    if (!state.sessionStartEmitted) {
-      state.sessionStartEmitted = true;
-      const ctx = makeExtensionContext(state, meta);
-      for (const inst of state.instances) {
-        for (const fn of inst.handlers.get("session_start") ?? []) {
-          try {
-            await fn({ type: "session_start" }, ctx);
-          } catch {
-            // Isolate faulty extension start hook.
+      if (!state.sessionStartEmitted) {
+        state.sessionStartEmitted = true;
+        const ctx = makeExtensionContext(state, meta);
+        for (const inst of state.instances) {
+          for (const fn of inst.handlers.get("session_start") ?? []) {
+            try {
+              await fn({ type: "session_start" }, ctx);
+            } catch {
+              // Isolate faulty extension start hook.
+            }
           }
         }
       }
-    }
-    return state;
+      return state;
+    })().finally(() => {
+      pendingStates.delete(conversationId);
+    });
+    pendingStates.set(conversationId, creating);
+    return creating;
   };
 
   const persistDirtyEntries = async (
@@ -2247,6 +2265,9 @@ export async function createPiExtensionBridge(
             }
           }
           await persistDirtyEntries(state, undefined, context);
+          if (meta?.kind === "agent" && !state.runActive && state.pendingUserMessages.length === 0) {
+            await evictConversation(api.conversationId);
+          }
           return undefined;
         },
       }),

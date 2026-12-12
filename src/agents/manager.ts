@@ -720,6 +720,7 @@ export class AgentManager {
   readonly #hasCustomWorkerPath: boolean;
   readonly #sharedDaemonOptions: import("../daemon/client.js").DaemonClientOptions | undefined;
   #sharedDaemonRunner: import("../daemon/hosted-runner.js").SharedDaemonHostedRunner | undefined;
+  #sharedDaemonRunnerPromise: Promise<import("../daemon/hosted-runner.js").SharedDaemonHostedRunner> | undefined;
   readonly #fabricExtensionPath: string;
   readonly #piBinary: string;
   readonly #claudeBinary: string;
@@ -1781,25 +1782,43 @@ export class AgentManager {
   /** prepare (locator persisted) → register → start; Fabric never re-submits. */
   async #ensureSharedDaemonRunner(): Promise<import("../daemon/hosted-runner.js").SharedDaemonHostedRunner> {
     if (this.#sharedDaemonRunner) return this.#sharedDaemonRunner;
-    const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
-    const [{ createSharedDaemonHostedRunner }, { getSharedDaemonRunnerFactory }] = await Promise.all([
-      import("../daemon/hosted-runner.js"),
-      import("../daemon/runner-factory.js"),
-    ]);
-    const factory = getSharedDaemonRunnerFactory() ?? createSharedDaemonHostedRunner;
-    this.#sharedDaemonRunner = factory({
-      maxShards: daemonCfg.maxShards,
-      idleExitMs: daemonCfg.idleExitMs,
-      contextRetentionMs: daemonCfg.contextRetentionMs,
-      documentRetentionMs: daemonCfg.documentRetentionMs,
-      fullCodeMode: this.#fullCodeMode,
-      piExtensionsEnabled: this.config.extensions,
-      maxTurnsPerChild: this.config.maxTurnsPerChild,
-      projectRoot: this.#projectRoot,
-      ...(this.#meshRoot ? { meshRoot: this.#meshRoot } : {}),
-      ...(this.#sharedDaemonOptions ?? {}),
-    });
-    return this.#sharedDaemonRunner;
+    if (this.#sharedDaemonRunnerPromise) return this.#sharedDaemonRunnerPromise;
+    const pending = (async () => {
+      const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
+      const [{ createSharedDaemonHostedRunner }, { getSharedDaemonRunnerFactory }] = await Promise.all([
+        import("../daemon/hosted-runner.js"),
+        import("../daemon/runner-factory.js"),
+      ]);
+      const factory = getSharedDaemonRunnerFactory() ?? createSharedDaemonHostedRunner;
+      const runner = factory({
+        maxShards: daemonCfg.maxShards,
+        idleExitMs: daemonCfg.idleExitMs,
+        contextRetentionMs: daemonCfg.contextRetentionMs,
+        documentRetentionMs: daemonCfg.documentRetentionMs,
+        ...(daemonCfg.bridgePiExtensions !== undefined ? { bridgePiExtensions: daemonCfg.bridgePiExtensions } : {}),
+        fullCodeMode: this.#fullCodeMode,
+        piExtensionsEnabled: this.config.extensions,
+        maxTurnsPerChild: this.config.maxTurnsPerChild,
+        projectRoot: this.#projectRoot,
+        ...(this.#meshRoot ? { meshRoot: this.#meshRoot } : {}),
+        ...(this.#sharedDaemonOptions ?? {}),
+      });
+      if (this.#closing) {
+        runner.close();
+        throw new Error("AgentManager closed while initializing shared daemon runner");
+      }
+      this.#sharedDaemonRunner = runner;
+      return runner;
+    })();
+    this.#sharedDaemonRunnerPromise = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (this.#sharedDaemonRunnerPromise === pending) {
+        this.#sharedDaemonRunnerPromise = undefined;
+      }
+      throw error;
+    }
   }
 
   async #startHosted(
@@ -2862,6 +2881,7 @@ export class AgentManager {
     if (this.#budgetOwned) clearOwnedBudgetEnv();
     this.#sharedDaemonRunner?.close();
     this.#sharedDaemonRunner = undefined;
+    this.#sharedDaemonRunnerPromise = undefined;
     if (this.#managedTempRoot) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       try {

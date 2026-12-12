@@ -103,13 +103,50 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
 
   const getClient = async (): Promise<FabricDaemonClient> => {
     if (closed) throw new Error("Shared daemon runner is closed");
-    if (clientPromise) {
-      const existing = await clientPromise.catch(() => undefined);
+    const current = clientPromise;
+    if (current) {
+      const existing = await current.catch(() => undefined);
+      if (closed) throw new Error("Shared daemon runner is closed");
       if (existing && !existing.closed) return existing;
-      clientPromise = undefined;
+      if (clientPromise === current) {
+        clientPromise = FabricDaemonClient.ensureConnected(options);
+      }
+      return clientPromise!;
     }
     clientPromise = FabricDaemonClient.ensureConnected(options);
     return clientPromise;
+  };
+
+  const settleIfFinished = async (
+    client: FabricDaemonClient,
+    loc: SharedDaemonLocator,
+    reporter: FabricHostedReporter,
+    state?: ActiveWatch,
+  ): Promise<boolean> => {
+    const summary: DaemonConversationSummary = await client.getConversation(loc.conversationId);
+    const isTerminal =
+      summary.status === "completed" || summary.status === "failed" || summary.status === "stopped";
+    if (!isTerminal && summary.status !== "idle") return false;
+    const settled = await client.wait(loc.conversationId, 1_000).catch(() => undefined);
+    if (!isTerminal && !settled) return false;
+    if (state) {
+      if (state.settled) return true;
+      state.settled = true;
+      watches.delete(loc.requestId);
+    }
+    reporter.usage(summary.usage);
+    const status =
+      summary.status === "completed" || (summary.status === "idle" && settled?.status === "done")
+        ? "completed"
+        : summary.status === "stopped"
+          ? "stopped"
+          : "failed";
+    reporter.finish({
+      status,
+      output: settled?.error ?? settled?.text ?? summary.lastError ?? "",
+      ...(settled?.structured !== undefined ? { structured: settled.structured } : {}),
+    });
+    return true;
   };
 
   const emitViewUpdate = (
@@ -192,11 +229,12 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
     loc: SharedDaemonLocator,
     reporter: FabricHostedReporter,
     matchSubmissionId?: number,
+    reconnected = false,
+    seenEntries = new Set<number>(),
+    seenTools = new Set<string>(),
   ): Promise<ActiveWatch> => {
     const { applyImmutable } = await import("@earendil-works/chord/delta");
     let currentView: ConversationView | undefined;
-    const seenEntries = new Set<number>();
-    const seenTools = new Set<string>();
     const state: ActiveWatch = {
       stop: async () => {},
       ...(matchSubmissionId !== undefined ? { submissionId: matchSubmissionId } : {}),
@@ -216,7 +254,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
             : "value" in answer
               ? answer.value === "yes" || answer.value === "true"
               : false;
-        await client.answerApproval({
+        const activeClient = await getClient();
+        await activeClient.answerApproval({
           conversationId: approval.conversationId,
           taskId: approval.taskId,
           key: approval.key,
@@ -224,7 +263,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
           ...(allow ? {} : { reason: "Approval declined" }),
         });
       } catch {
-        await client
+        const activeClient = await getClient().catch(() => client);
+        await activeClient
           .answerApproval({
             conversationId: approval.conversationId,
             taskId: approval.taskId,
@@ -238,7 +278,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
 
     const handleSettled = (ev: DaemonSettlementEvent): void => {
       if (state.settled) return;
-      if (state.submissionId !== undefined && ev.submissionId !== state.submissionId) return;
+      const isShardCrash = ev.submissionId === 0 && ev.reason === "shard_exited";
+      if (state.submissionId !== undefined && !isShardCrash && ev.submissionId !== state.submissionId) return;
       state.settled = true;
       watches.delete(loc.requestId);
       void state.stop().catch(() => undefined);
@@ -270,17 +311,39 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
             currentView = applyImmutable(currentView as any, ops as any) as ConversationView;
             emitViewUpdate(currentView, reporter, seenEntries, seenTools);
           } catch {
-            // Ignore malformed delta frames; next snapshot or settlement recovers.
           }
         },
         onApprovalRequest: (approval) => void handleApproval(approval),
         onSubmissionSettled: handleSettled,
         onEnd: (reason, error) => {
-          if (!state.settled && reason === "failed") {
-            state.settled = true;
-            watches.delete(loc.requestId);
-            reporter.fail({ error: error ?? "Shared daemon watch disconnected" });
+          if (state.settled || (reason !== "failed" && reason !== "shard_exited")) return;
+          const isShardCrash = reason === "shard_exited";
+          if (ownsClient && !closed && !reconnected && !isShardCrash) {
+            void getClient()
+              .then(async (freshClient) => {
+                if (closed || state.settled) return undefined;
+                if (await settleIfFinished(freshClient, loc, reporter, state)) return undefined;
+                if (closed || state.settled) return undefined;
+                return attachWatch(freshClient, loc, reporter, state.submissionId, true, seenEntries, seenTools);
+              })
+              .then((nextState) => {
+                if (nextState && (closed || state.settled)) {
+                  watches.delete(loc.requestId);
+                  void nextState.stop().catch(() => undefined);
+                }
+              })
+              .catch(() => {
+                if (!state.settled && !closed) {
+                  state.settled = true;
+                  watches.delete(loc.requestId);
+                  reporter.fail({ error: error ?? "Shared daemon watch disconnected" });
+                }
+              });
+            return;
           }
+          state.settled = true;
+          watches.delete(loc.requestId);
+          reporter.fail({ error: error ?? "Shared daemon watch disconnected" });
         },
       },
     );
@@ -339,7 +402,9 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         noTools: context.tools.length === 0,
         fullCodeMode: options.fullCodeMode ?? true,
         recursive: context.recursive === true,
-        ...(options.piExtensionsEnabled !== undefined ? { piExtensionsEnabled: options.piExtensionsEnabled } : {}),
+        ...((context.extensions ?? options.piExtensionsEnabled) !== undefined
+          ? { piExtensionsEnabled: context.extensions ?? options.piExtensionsEnabled }
+          : {}),
         ...(context.systemPrompt ? { systemPrompt: context.systemPrompt } : {}),
         ...(options.maxTurnsPerChild && options.maxTurnsPerChild > 0 ? { maxTurns: options.maxTurnsPerChild } : {}),
         ...(context.writePolicy ? { writePolicy: context.writePolicy } : {}),
@@ -365,17 +430,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
     async attach(locator: unknown, _context: FabricHostedRunContext, reporter: FabricHostedReporter): Promise<void> {
       if (!isLocator(locator)) throw new Error("Invalid shared daemon locator");
       const client = await getClient();
-      const summary: DaemonConversationSummary = await client.getConversation(locator.conversationId);
-      if (summary.status === "completed" || summary.status === "failed" || summary.status === "stopped") {
-        reporter.usage(summary.usage);
-        const settled = await client.wait(locator.conversationId, 1_000).catch(() => undefined);
-        reporter.finish({
-          status: summary.status === "completed" ? "completed" : summary.status === "stopped" ? "stopped" : "failed",
-          output: settled?.error ?? settled?.text ?? summary.lastError ?? "",
-          ...(settled?.structured !== undefined ? { structured: settled.structured } : {}),
-        });
-        return;
-      }
+      if (await settleIfFinished(client, locator, reporter)) return;
       await attachWatch(client, locator, reporter);
     },
 
