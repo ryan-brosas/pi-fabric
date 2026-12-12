@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { InteractiveHostClient } from "../src/cli/host/client.js";
@@ -453,11 +453,54 @@ export default function (pi) {
     });
     await postEditorRawMode;
 
-    // Cleanly exit once the TUI has restarted.
     const exitPromise = win.waitForExit();
     win.client.send({ type: "input", data: "\x15/quit\r" });
     const exit = await exitPromise;
     expect(exit.code).toBe(0);
+  });
+
+  it("cancels a pending external editor request on graceful detach and reattaches cleanly", async () => {
+    const root = makeTempDir("pf-ui-host-detach-editor-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "rt");
+    const cwd = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+
+    const server = await InteractiveHostServer.start({
+      agentDir,
+      runtimeDir,
+      buildHash: "test-detach-editor",
+      idleExitMs: 0,
+      skipPrewarm: true,
+      modelRuntimeFactory: createOfflineModelRuntime,
+    });
+    cleanup.push(() => server.close());
+
+    const w1 = await attachWindow(server, {
+      cwd,
+      argv: ["--no-extensions", "--no-mcp", "--no-skills", "--no-themes", "--offline", "--session-id", "detach-editor"],
+    });
+    const windowId = w1.ready.windowId;
+
+    const editorPromise = w1.waitForMessage("open_editor");
+    w1.client.send({ type: "input", data: "\x07" });
+    const req = await editorPromise;
+
+    const detachedPromise = w1.waitForDetached();
+    w1.client.send({ type: "detach" });
+    await detachedPromise;
+    expect(server.status().detachedWindows).toBe(1);
+
+    const w2 = await attachWindow(server, { cwd, argv: [], windowId });
+    expect(w2.ready.reattached).toBe(true);
+
+    w2.client.send({ type: "editor_result", id: req.id, status: "complete", content: "stale" });
+
+    const exitPromise = w2.waitForExit();
+    w2.client.send({ type: "input", data: "\x15/quit\r" });
+    expect((await exitPromise).code).toBe(0);
+    await vi.waitFor(() => expect(server.status().activeWindows).toBe(0));
   });
 
   it("spawns and stops the detached interactive host bootstrap daemon via InteractiveHostClient", async () => {
@@ -466,7 +509,6 @@ export default function (pi) {
     const runtimeDir = path.join(root, "rt");
     fs.mkdirSync(agentDir, { recursive: true });
 
-    // Concurrent cold ensureConnected() calls serialize on start.lock and attach to the same PID.
     const [client, client2] = await Promise.all([
       InteractiveHostClient.ensureConnected({
         agentDir,
