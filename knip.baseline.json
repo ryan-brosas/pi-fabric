@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Frozen knip unused exports, types, and duplicates baseline. PRs cannot add new entries; remove dead exports and run `bun run lint:dead:ratchet -- --update` to shrink.",
+  "description": "Frozen knip unused exports, types, and duplicates baseline. New dead exports fail the ratchet, and `bun run lint:dead:ratchet -- --update` only removes resolved entries; adding one means editing this file by hand.",
   "count": 183,
   "entries": [
     "duplicate:src/agents/constants.ts:DEFAULT_AGENT_TIMEOUT_MS|MAX_AGENT_TIMEOUT_MS|MAX_AGENT_WAIT_TIMEOUT_MS",

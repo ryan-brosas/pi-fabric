@@ -127,10 +127,18 @@ function main() {
   const { keys, byKey } = extractKnipEntries(report);
 
   if (update) {
+    if (existsSync(baselinePath)) {
+      const { added } = compareRatchet(keys, JSON.parse(readFileSync(baselinePath, "utf8")).entries ?? []);
+      if (added.length > 0) {
+        console.error(`--update only removes resolved entries; fix these ${added.length} new dead export(s) first:`);
+        for (const key of added) console.error(`  + ${key}`);
+        process.exit(1);
+      }
+    }
     const payload = {
       version: 1,
       description:
-        "Frozen knip unused exports, types, and duplicates baseline. PRs cannot add new entries; remove dead exports and run `bun run lint:dead:ratchet -- --update` to shrink.",
+        "Frozen knip unused exports, types, and duplicates baseline. New dead exports fail the ratchet, and `bun run lint:dead:ratchet -- --update` only removes resolved entries; adding one means editing this file by hand.",
       count: keys.length,
       entries: keys,
     };
