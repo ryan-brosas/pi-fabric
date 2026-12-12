@@ -379,10 +379,12 @@ describe("build-dist", () => {
     expect(() => parseBuildArgs(["--no-cahce"])).toThrow();
     expect(() => parseBuildArgs(["extra"])).toThrow();
     const root = fileURLToPath(new URL("../", import.meta.url));
+    const distState = () => fs.existsSync(path.join(root, "dist")) ? fs.statSync(path.join(root, "dist")).ino : null;
+    const before = distState();
     const run = spawnSync(process.execPath, [path.join(root, "scripts", "build-dist.mjs"), "--no-cahce"], { cwd: root, encoding: "utf8" });
     expect(run.status).toBe(2);
     expect(run.stderr).toContain("no-cahce");
-    expect(fs.existsSync(path.join(root, "dist"))).toBe(true); // nothing ran
+    expect(distState()).toBe(before); // nothing ran: dist/ neither created nor swapped
   });
 
   it("is what the package build runs, with no step that deletes dist/ first", () => {
