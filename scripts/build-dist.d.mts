@@ -3,7 +3,9 @@ export function swapIntoPlace(root: string, stage: string, options?: { attempts?
 export function acquireLock(lockPath: string): boolean;
 export function releaseLock(lockPath: string): void;
 export function pruneDeclarationCache(root: string, cacheDir: string, srcDir?: string): void;
-export function declarationInputs(root: string, extra?: string[], srcDir?: string): string;
+export function hasDeclarations(dir: string): boolean;
+export function declarationKey(root: string, infoPath: string, options?: { extra?: string[]; srcDir?: string }): { key: string; newest: number } | undefined;
+export function parseBuildArgs(args: string[]): { "no-cache": boolean };
 export function declarationStep(options: {
   root: string;
   command: (outDir: string, infoFile: string | undefined) => string[];

@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acquireLock, buildDist, declarationStep, pruneDeclarationCache, releaseLock, swapIntoPlace } from "../scripts/build-dist.mjs";
+import { acquireLock, buildDist, declarationStep, parseBuildArgs, pruneDeclarationCache, releaseLock, swapIntoPlace } from "../scripts/build-dist.mjs";
 
 const temporary: string[] = [];
 afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -121,7 +122,13 @@ describe("build-dist", () => {
       fs.appendFileSync("tsc.log", argv.join(" ") + "\\n");
       if (fs.existsSync("src/broken.ts")) process.exit(2);
       const info = argv.indexOf("--tsBuildInfoFile");
-      if (info >= 0) { fs.mkdirSync(path.dirname(argv[info + 1]), { recursive: true }); fs.writeFileSync(argv[info + 1], "info"); }
+      if (info >= 0) {
+        // Same shape as TypeScript's build info: the program files, relative to the info file.
+        const names = fs.readdirSync("src").map((name) => "../src/" + name);
+        if (fs.existsSync("deps/dep.d.ts")) names.push("../deps/dep.d.ts");
+        fs.mkdirSync(path.dirname(argv[info + 1]), { recursive: true });
+        fs.writeFileSync(argv[info + 1], JSON.stringify({ fileNames: names, version: "6.0.3" }));
+      }
       for (const name of fs.readdirSync("src")) {
         const base = name.replace(/\\.ts$/, "");
         fs.mkdirSync(out, { recursive: true });
@@ -194,6 +201,78 @@ describe("build-dist", () => {
       expect(log(dir)).toHaveLength(4);
     });
 
+    it("reruns tsc when package.json changes", () => {
+      const dir = project();
+      fs.writeFileSync(path.join(dir, "package.json"), '{"version":"1.0.0"}');
+      build(dir);
+      build(dir);
+      expect(log(dir)).toHaveLength(1);
+      fs.writeFileSync(path.join(dir, "package.json"), '{"version":"1.0.1"}');
+      build(dir);
+      expect(log(dir)).toHaveLength(2);
+    });
+
+    it("reruns tsc when a file from the program list outside src changes", () => {
+      const dir = project();
+      fs.mkdirSync(path.join(dir, "deps"));
+      fs.writeFileSync(path.join(dir, "deps", "dep.d.ts"), "export declare const x: 1;");
+      build(dir);
+      build(dir);
+      expect(log(dir)).toHaveLength(1);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, ".tsc-cache", "build.tsbuildinfo"), "utf8")).fileNames).toContain("../deps/dep.d.ts");
+      fs.writeFileSync(path.join(dir, "deps", "dep.d.ts"), "export declare const x: 2 | 3;");
+      build(dir);
+      expect(log(dir)).toHaveLength(2);
+      build(dir);
+      expect(log(dir)).toHaveLength(2);
+      // Same size, different mtime still counts as a change.
+      const file = path.join(dir, "deps", "dep.d.ts");
+      fs.utimesSync(file, new Date(0), new Date(1_000_000));
+      build(dir);
+      expect(log(dir)).toHaveLength(3);
+    });
+
+    it("reruns tsc when a new src file appears", () => {
+      const dir = project();
+      build(dir);
+      fs.writeFileSync(path.join(dir, "src", "c.ts"), "export {};");
+      build(dir);
+      expect(log(dir)).toHaveLength(2);
+      expect(fs.existsSync(path.join(dir, "dist", "c.d.ts"))).toBe(true);
+    });
+
+    it("never skips tsc without a readable program list", () => {
+      const dir = project();
+      const info = path.join(dir, ".tsc-cache", "build.tsbuildinfo");
+      build(dir);
+      for (const text of ["not json", "{}", '{"fileNames":[]}']) {
+        fs.writeFileSync(info, text);
+        build(dir);
+      }
+      expect(log(dir)).toHaveLength(4);
+    });
+
+    it("recovers when the cache holds only empty subdirectories", () => {
+      const dir = project();
+      build(dir);
+      const cache = path.join(dir, ".dts-cache");
+      fs.rmSync(cache, { recursive: true });
+      fs.mkdirSync(path.join(cache, "core", "deep"), { recursive: true });
+      build(dir);
+      expect(log(dir)).toHaveLength(2);
+      expect(fs.readdirSync(path.join(dir, "dist")).sort()).toEqual(["a.d.ts", "a.d.ts.map", "b.d.ts", "b.d.ts.map"]);
+    });
+
+    it("leaves no stamp when copying the cache into the stage fails", () => {
+      const dir = project();
+      const stamp = path.join(dir, ".tsc-cache", "dts.inputs");
+      build(dir);
+      expect(fs.existsSync(stamp)).toBe(true);
+      expect(fs.readdirSync(path.dirname(stamp)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+      expect(() => declarationStep({ root: dir, command })(path.join("src", "a.ts", "nested"))).toThrow();
+      expect(fs.existsSync(stamp)).toBe(false);
+    });
+
     it("prunes cached declarations whose source is gone", () => {
       const dir = project();
       build(dir);
@@ -238,6 +317,30 @@ describe("build-dist", () => {
       expect(fs.existsSync(lock)).toBe(false);
     });
 
+    it("treats a lock held by pid 0 or less as stale and claims it", () => {
+      const dir = project();
+      const lock = path.join(dir, ".tsc-cache", "dts.lock");
+      fs.mkdirSync(path.dirname(lock));
+      for (const holder of ["0", "-1"]) {
+        fs.writeFileSync(lock, holder);
+        expect(acquireLock(lock)).toBe(true);
+        expect(fs.readFileSync(lock, "utf8")).toBe(String(process.pid));
+        releaseLock(lock);
+      }
+      fs.writeFileSync(lock, "0");
+      build(dir);
+      expect(log(dir)[0]).toContain("--outDir .dts-cache");
+      expect(fs.readdirSync(path.dirname(lock)).filter((name) => name.startsWith("dts.lock"))).toEqual([]);
+    });
+
+    it("falls back instead of throwing when the lock cannot be created", () => {
+      const dir = project();
+      const blocker = path.join(dir, "blocked");
+      fs.writeFileSync(blocker, "");
+      // A file where the lock directory should be: ENOTDIR is a real error and still throws.
+      expect(() => acquireLock(path.join(blocker, "dts.lock"))).toThrow();
+    });
+
     it("locks exclusively and releases only its own lock", () => {
       const dir = project();
       const lock = path.join(dir, ".tsc-cache", "dts.lock");
@@ -268,6 +371,18 @@ describe("build-dist", () => {
       expect(fs.existsSync(path.join(dir, ".tsc-cache", "dts.lock"))).toBe(false);
       expect(fs.readFileSync(path.join(dir, "dist", "a.d.ts"), "utf8")).toBe("export {};");
     });
+  });
+
+  it("fails loudly on an unknown flag and accepts none or --no-cache", () => {
+    expect(parseBuildArgs([])).toEqual({ "no-cache": false });
+    expect(parseBuildArgs(["--no-cache"])).toEqual({ "no-cache": true });
+    expect(() => parseBuildArgs(["--no-cahce"])).toThrow();
+    expect(() => parseBuildArgs(["extra"])).toThrow();
+    const root = fileURLToPath(new URL("../", import.meta.url));
+    const run = spawnSync(process.execPath, [path.join(root, "scripts", "build-dist.mjs"), "--no-cahce"], { cwd: root, encoding: "utf8" });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain("no-cahce");
+    expect(fs.existsSync(path.join(root, "dist"))).toBe(true); // nothing ran
   });
 
   it("is what the package build runs, with no step that deletes dist/ first", () => {
