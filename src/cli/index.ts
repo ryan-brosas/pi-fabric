@@ -4,6 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
 
+// Exit cleanly when piped to consumers like `head` that close stdout early.
+process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EPIPE") process.exit(0);
+});
+
 /**
  * `pi-fabric` out-of-process CLI. A standalone entry: it never statically imports
  * the extension graph or Pi SDK, and each command or mode module loads lazily:

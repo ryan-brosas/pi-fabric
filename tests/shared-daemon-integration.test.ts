@@ -382,4 +382,94 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
     const afterCount = (await client!.listConversations({ kind: "agent" })).conversations.length;
     expect(afterCount).toBe(beforeCount);
   });
+
+  it("deduplicates concurrent sharedDaemon runner creation across parallel spawns and closes all sockets cleanly", async () => {
+    const root = makeTempDir("pf-par-runner-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    const runsDir = path.join(root, "runs");
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(Array.from({ length: 16 }, (_, i) => () => fauxAssistantMessage(`par-${i}`)));
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "parrun01",
+      maxShards: 2,
+      shardSoftLimit: 4,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "test",
+          name: "Offline Test",
+          key: "offline/test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const probeClient = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "parrun01",
+    });
+    expect(probeClient).toBeDefined();
+    cleanups.push(() => probeClient!.close());
+
+    // Note: no injected client -> AgentManager creates & owns its own SharedDaemonHostedRunner.
+    const manager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always", maxShards: 2 },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: false,
+        sharedDaemon: { agentDir, runtimeDir, stateDir, buildHash: "parrun01" },
+      },
+    );
+
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        manager.run({
+          task: `parallel-${i}`,
+          name: `par-${i}`,
+          runner: "pi-durable",
+        }),
+      ),
+    );
+    expect(results.every((r) => r.status === "completed" && r.transport === "hosted")).toBe(true);
+
+    // Only 2 clients should be connected: probeClient + ONE single SharedDaemonHostedRunner socket!
+    const midStatus = await probeClient!.status();
+    expect(midStatus.connectedClients).toBe(2);
+
+    await manager.close();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // After manager.close(), ZERO orphaned sockets remain (only probeClient)!
+    const afterStatus = await probeClient!.status();
+    expect(afterStatus.connectedClients).toBe(1);
+  });
 });

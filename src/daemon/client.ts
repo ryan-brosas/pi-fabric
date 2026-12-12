@@ -160,6 +160,16 @@ export class FabricDaemonClient {
     });
     socket.on("close", () => this.#failAll(new Error("Daemon connection closed")));
     socket.on("error", (error) => this.#failAll(error));
+    this.#syncSocketRef();
+  }
+
+  #syncSocketRef(): void {
+    if (this.#closed || this.#socket.destroyed) return;
+    if (this.#pending.size > 0 || this.#subscriptions.size > 0) {
+      this.#socket.ref();
+    } else {
+      this.#socket.unref();
+    }
   }
 
   /** Connect to an already-running shared daemon, or return undefined if none is live. */
@@ -305,6 +315,7 @@ export class FabricDaemonClient {
     const pending = this.#pending.get(res.id);
     if (!pending) return;
     this.#pending.delete(res.id);
+    this.#syncSocketRef();
     clearTimeout(pending.timer);
     if (res.ok) pending.resolve(res.result);
     else pending.reject(new Error(res.error?.message ?? "Daemon RPC failed"));
@@ -323,6 +334,7 @@ export class FabricDaemonClient {
         break;
       case "watch_end":
         this.#subscriptions.delete(msg.subscriptionId);
+        this.#syncSocketRef();
         handlers.onEnd?.(ev.reason, ev.error);
         break;
       case "approval_request":
@@ -379,14 +391,17 @@ export class FabricDaemonClient {
       const id = this.#nextId++;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
+        this.#syncSocketRef();
         reject(new Error(`Daemon RPC ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref();
       this.#pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      this.#syncSocketRef();
       try {
         this.#socket.write(encodeWireMessage({ type: "req", id, method, ...(params !== undefined ? { params } : {}) }));
       } catch (error) {
         this.#pending.delete(id);
+        this.#syncSocketRef();
         clearTimeout(timer);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
@@ -505,6 +520,7 @@ export class FabricDaemonClient {
   async watch(params: DaemonWatchParams, handlers: DaemonClientWatchHandlers): Promise<{ subscriptionId: string; conversationId: string; stop(): Promise<void> }> {
     const subscriptionId = params.subscriptionId ?? randomUUID().slice(0, 16);
     this.#subscriptions.set(subscriptionId, handlers);
+    this.#syncSocketRef();
     let res: { subscriptionId: string; conversationId: string };
     try {
       res = await this.call<{ subscriptionId: string; conversationId: string }>("conversation.watch", {
@@ -513,16 +529,19 @@ export class FabricDaemonClient {
       });
     } catch (error) {
       this.#subscriptions.delete(subscriptionId);
+      this.#syncSocketRef();
       throw error;
     }
     if (res.subscriptionId !== subscriptionId) {
       this.#subscriptions.delete(subscriptionId);
       this.#subscriptions.set(res.subscriptionId, handlers);
+      this.#syncSocketRef();
     }
     return {
       ...res,
       stop: async () => {
         this.#subscriptions.delete(res.subscriptionId);
+        this.#syncSocketRef();
         if (!this.closed) {
           await this.call("conversation.unwatch", { subscriptionId: res.subscriptionId }).catch(() => undefined);
         }
