@@ -15,7 +15,9 @@ concurrency:
 # prover, the type/commit/standalone-package checks, the build plus affected-test
 # selection, and the curated smoke floor. They share bun's dependency cache
 # instead of an artifact upload, so no job waits on another. Every matrix keeps
-# fail-fast: false and the check job keeps its existing matrix names.
+# fail-fast: false and the check job keeps its existing matrix names. Matrix
+# jobs restore the bun cache on Linux only: on Windows the restore took 50-76s to
+# save about 20s of bun install (run 48954104563, attempt 2).
 jobs:
   proofs:
     runs-on: ubuntu-latest
@@ -54,6 +56,7 @@ jobs:
           node-version-file: package.json
       - uses: oven-sh/setup-bun@v2
       - uses: actions/cache@v6
+        if: runner.os == 'Linux'
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/pi-recall/bun.lock') }}
@@ -111,6 +114,7 @@ jobs:
             sudo apt-get install -y ripgrep bubblewrap python3
           fi
       - uses: actions/cache@v6
+        if: runner.os == 'Linux'
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/pi-recall/bun.lock') }}
@@ -156,6 +160,7 @@ jobs:
         shell: bash
         run: mkdir -p /tmp
       - uses: actions/cache@v6
+        if: runner.os == 'Linux'
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/pi-recall/bun.lock') }}

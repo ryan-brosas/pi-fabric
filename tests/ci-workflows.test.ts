@@ -262,7 +262,8 @@ describe("CI dependency cache", () => {
   const cachePath = "~/.bun/install/cache";
   const keyParts = ["bun-", "runner.os", "hashFiles('bun.lock', 'packages/pi-recall/bun.lock')"];
 
-  function expectBunCache(file: string, job: string, steps: Step[]) {
+  function expectBunCache(file: string, job: string, definition: Job) {
+    const steps = definition.steps ?? [];
     const caches = steps.filter((step) => step.uses?.startsWith("actions/cache@"));
     expect(caches, `${file}:${job} needs one bun cache`).toHaveLength(1);
     expect(caches[0]!.with?.path).toBe(cachePath);
@@ -271,12 +272,16 @@ describe("CI dependency cache", () => {
     const install = steps.findIndex((step) => step.run === "bun install --frozen-lockfile");
     expect(install, `${file}:${job} installs dependencies`).toBeGreaterThanOrEqual(0);
     expect(steps.indexOf(caches[0]!)).toBeLessThan(install);
+    // Windows restored this archive in 50-76s to save about 20s of bun install
+    // (run 48954104563, attempt 2), so jobs that run there cache on Linux only.
+    const onWindows = definition["runs-on"] === RUNNERS.windows || (definition.strategy?.matrix?.os ?? []).includes(RUNNERS.windows);
+    if (onWindows) expect(caches[0]!.if, `${file}:${job} cache gate`).toBe(OS_GATES.linux);
   }
 
   it.each(workflows)("caches the bun install cache in every job of %s", (file) => {
     const workflow = readWorkflow(file);
     for (const [job, definition] of Object.entries(workflow.jobs)) {
-      expectBunCache(file, job, definition.steps ?? []);
+      expectBunCache(file, job, definition);
     }
   });
 });
