@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
 
-# A newer push or pull-request update supersedes the older run.
+# A newer pull-request update cancels the older run; pushes are never cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

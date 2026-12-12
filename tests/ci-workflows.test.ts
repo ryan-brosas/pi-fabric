@@ -9,6 +9,7 @@ type Step = {
   "working-directory"?: string;
   run?: string;
   if?: string;
+  shell?: string;
   with?: Record<string, unknown>;
 };
 
@@ -24,7 +25,7 @@ type Workflow = { jobs: Record<string, Job> };
 const root = new URL("../", import.meta.url);
 const manifest = JSON.parse(fs.readFileSync(new URL("package.json", root), "utf8"));
 const workflowDirectory = fileURLToPath(new URL(".github/workflows/", root));
-const workflows = fs.readdirSync(workflowDirectory).filter((name) => /.ya?ml$/.test(name));
+const workflows = fs.readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/.test(name));
 
 const readWorkflow = (file: string): Workflow =>
   parse(fs.readFileSync(new URL(`.github/workflows/${file}`, root), "utf8")) as Workflow;
@@ -34,6 +35,20 @@ const collapse = (text: string) => text.replace(/\s+/g, " ").trim();
 const RUNNERS = { linux: "ubuntu-latest", windows: "windows-latest" } as const;
 type RunnerOs = keyof typeof RUNNERS;
 
+// The only conditions allowed to narrow a step or job to one platform. Any other
+// condition leaves the platform unknown, so the command counts for neither OS.
+const OS_GATES: Record<RunnerOs, string> = {
+  linux: "runner.os == 'Linux'",
+  windows: "runner.os == 'Windows'",
+};
+
+const isUnexpectedGate = (condition: string | undefined): boolean =>
+  condition !== undefined && !Object.values(OS_GATES).includes(condition);
+
+// A gate admits an OS only when it is absent or names exactly that runner.
+const admits = (condition: string | undefined, os: RunnerOs): boolean =>
+  condition === undefined || condition === OS_GATES[os];
+
 // Steps of a named job, asserted present so a rename fails instead of throwing.
 function stepsOf(workflow: Workflow, job: string): Step[] {
   expect(workflow.jobs[job], `${job} job must exist`).toBeDefined();
@@ -41,18 +56,24 @@ function stepsOf(workflow: Workflow, job: string): Step[] {
 }
 
 // Jobs a runner actually executes on: a literal runner label, or a matrix that
-// lists it. A job gated by an `if` still counts; the gate is asserted separately.
+// lists it. A job `if` has to admit the OS as well, or the job runs nowhere we
+// can attribute, and the parity check below fails instead of passing vacuously.
 function jobsOn(workflow: Workflow, os: RunnerOs): Job[] {
   return Object.values(workflow.jobs).filter(
     (job) =>
-      job["runs-on"] === RUNNERS[os] ||
-      (job["runs-on"] === "${{ matrix.os }}" && (job.strategy?.matrix?.os ?? []).includes(RUNNERS[os])),
+      admits(job.if, os) &&
+      (job["runs-on"] === RUNNERS[os] ||
+        (job["runs-on"] === "${{ matrix.os }}" && (job.strategy?.matrix?.os ?? []).includes(RUNNERS[os]))),
   );
 }
 
 function runText(workflow: Workflow, os: RunnerOs): string {
   return jobsOn(workflow, os)
-    .flatMap((job) => (job.steps ?? []).map((step) => collapse(step.run ?? "")))
+    .flatMap((job) =>
+      (job.steps ?? [])
+        .filter((step) => admits(step.if, os))
+        .map((step) => collapse(step.run ?? "")),
+    )
     .join("\n");
 }
 
@@ -167,8 +188,18 @@ describe("CI job split", () => {
     expect(workflow.jobs.smoke!.strategy!.matrix!.os).toEqual(["ubuntu-latest", "windows-latest"]);
     const temp = steps.find((entry) => entry.run === "mkdir -p /tmp");
     expect(temp!.if).toBe("runner.os == 'Windows'");
+    // PowerShell has no `mkdir -p`, so the step has to borrow Git Bash.
+    expect(temp!.shell).toBe("bash");
     // The smoke files need neither the prover nor a packaged toolchain.
     expect(steps.some((entry) => /proof:check|choco install|apt-get install/.test(entry.run ?? ""))).toBe(false);
+  });
+
+  it.each(["static", "check"] as const)("checks out full history in %s so the base commit exists", (job) => {
+    const checkout = stepsOf(readWorkflow("test.yml"), job).find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    );
+    expect(checkout, `${job} must check out the repository`).toBeDefined();
+    expect(checkout!.with?.["fetch-depth"], `${job} diffs a base commit`).toBe(0);
   });
 
   it("keeps the check matrix names and lets both platforms finish when one fails", () => {
@@ -177,6 +208,31 @@ describe("CI job split", () => {
     expect(check.strategy!["fail-fast"]).toBe(false);
     expect(check.strategy!.matrix!.os).toEqual(["ubuntu-latest", "windows-latest"]);
     expect(check["runs-on"]).toBe("${{ matrix.os }}");
+  });
+
+  it("never narrows a preserved command to fewer platforms than it needs", () => {
+    const workflow = readWorkflow("test.yml");
+    const gated = Object.entries(workflow.jobs).flatMap(([name, job]) =>
+      (job.steps ?? []).flatMap((step) =>
+        LEGACY_CHECK_COMMANDS.filter((command) => collapse(step.run ?? "").includes(collapse(command.run))).map(
+          (command) => ({ name, condition: step.if, command }),
+        ),
+      ),
+    );
+    // Guard against a vacuous pass: the split does gate preserved commands.
+    expect(gated.length).toBeGreaterThan(0);
+    for (const { name, condition, command } of gated) {
+      // An unrecognized condition hides the platform, and a recognized one may
+      // only drop a platform the command never ran on at 952477bf.
+      for (const os of command.os) {
+        expect(admits(condition, os), `${name} gates ${command.run} away from ${os} with ${condition}`).toBe(
+          true,
+        );
+      }
+    }
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      expect(isUnexpectedGate(job.if), `${name} gates the whole job`).toBe(false);
+    }
   });
 
   it.each([...Object.keys(RUNNERS)] as RunnerOs[])("still runs every single-job command on %s", (os) => {
@@ -213,7 +269,7 @@ describe("CI dependency cache", () => {
     expect(steps.indexOf(caches[0]!)).toBeLessThan(install);
   }
 
-  it.each(["test.yml", "entropy.yml", "publish.yml"])("caches the bun install cache in every job of %s", (file) => {
+  it.each(workflows)("caches the bun install cache in every job of %s", (file) => {
     const workflow = readWorkflow(file);
     for (const [job, definition] of Object.entries(workflow.jobs)) {
       expectBunCache(file, job, definition.steps ?? []);
@@ -223,10 +279,11 @@ describe("CI dependency cache", () => {
 
 describe("Publish workflow", () => {
   it("refuses to run for forks that cannot mint a publish credential", () => {
-    const guard = readWorkflow("publish.yml").jobs.publish!.if ?? "";
-    expect(guard).toContain("github.repository == 'fabric-runtime/pi-fabric'");
-    expect(guard).toContain("github.event_name == 'workflow_dispatch'");
-    expect(guard).toContain("inputs.dry_run");
+    // The whole expression, operators included: `||` keeps upstream pushes and
+    // dry runs alive, so a flipped operator has to fail here.
+    expect(readWorkflow("publish.yml").jobs.publish!.if).toBe(
+      "github.repository == 'fabric-runtime/pi-fabric' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)",
+    );
   });
 
   it("lets prepack type check instead of repeating it in a step", () => {
