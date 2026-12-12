@@ -2,7 +2,11 @@ node_modules/
 dist/
 .dist-build-*/
 .dist-old-*/
+.dts-build-*/
+.dts-old-*/
 .native-cache/
+.tsc-cache/
+.dts-cache/
 coverage/
 .pi/fabric-runs/
 .pi/fabric/mesh/
