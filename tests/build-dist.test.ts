@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildDist, swapIntoPlace } from "../scripts/build-dist.mjs";
+import { acquireLock, buildDist, declarationStep, pruneDeclarationCache, releaseLock, swapIntoPlace } from "../scripts/build-dist.mjs";
 
 const temporary: string[] = [];
 afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -109,6 +109,165 @@ describe("build-dist", () => {
     expect(raced).toBe(true);
     expect(fs.readFileSync(path.join(dir, "dist", "index.js"), "utf8")).toBe("new");
     expect(leftovers(dir)).toEqual([]);
+  });
+
+  describe("declaration cache", () => {
+    // A stand-in for tsc: writes one declaration and map per src/*.ts into the
+    // --outDir, logs its argv, and fails when src/broken.ts exists.
+    const fakeTsc = `
+      const fs = require("node:fs"); const path = require("node:path");
+      const argv = process.argv.slice(1);
+      const out = argv[argv.indexOf("--outDir") + 1];
+      fs.appendFileSync("tsc.log", argv.join(" ") + "\\n");
+      if (fs.existsSync("src/broken.ts")) process.exit(2);
+      const info = argv.indexOf("--tsBuildInfoFile");
+      if (info >= 0) { fs.mkdirSync(path.dirname(argv[info + 1]), { recursive: true }); fs.writeFileSync(argv[info + 1], "info"); }
+      for (const name of fs.readdirSync("src")) {
+        const base = name.replace(/\\.ts$/, "");
+        fs.mkdirSync(out, { recursive: true });
+        fs.writeFileSync(path.join(out, base + ".d.ts"), "export {};");
+        fs.writeFileSync(path.join(out, base + ".d.ts.map"), JSON.stringify({ sources: ["../src/" + name] }));
+      }`;
+    const project = (): string => {
+      const dir = packageRoot();
+      fs.mkdirSync(path.join(dir, "src"));
+      for (const name of ["a.ts", "b.ts"]) fs.writeFileSync(path.join(dir, "src", name), "export {};");
+      return dir;
+    };
+    const command = (outDir: string, infoFile: string | undefined): string[] =>
+      [process.execPath, "-e", fakeTsc, "--", "--outDir", outDir, ...(infoFile === undefined ? [] : ["--incremental", "--tsBuildInfoFile", infoFile])];
+    const build = (dir: string, cache = true): void => buildDist({
+      root: dir,
+      steps: (outdir) => [declarationStep({ root: dir, command, cache }).bind(null, outdir)],
+    });
+    const log = (dir: string): string[] => fs.readFileSync(path.join(dir, "tsc.log"), "utf8").trim().split("\n");
+
+    it("emits into the cache incrementally and ships the cached declarations with ../src/ map paths", () => {
+      const dir = project();
+      build(dir);
+      expect(log(dir)[0]).toContain("--outDir .dts-cache --incremental --tsBuildInfoFile .tsc-cache/build.tsbuildinfo");
+      expect(fs.readdirSync(path.join(dir, "dist")).sort()).toEqual(["a.d.ts", "a.d.ts.map", "b.d.ts", "b.d.ts.map"]);
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "dist", "a.d.ts.map"), "utf8")).sources).toEqual(["../src/a.ts"]);
+      expect(fs.existsSync(path.join(dir, ".tsc-cache", "build.tsbuildinfo"))).toBe(true);
+      expect(fs.existsSync(path.join(dir, ".tsc-cache", "dts.lock"))).toBe(false);
+    });
+
+    it("keeps the build info while declarations are cached and drops it when the cache is empty", () => {
+      const dir = project();
+      build(dir);
+      const info = path.join(dir, ".tsc-cache", "build.tsbuildinfo");
+      const seen: boolean[] = [];
+      const spy = (outDir: string, infoFile: string | undefined): string[] => {
+        seen.push(fs.existsSync(info));
+        return command(outDir, infoFile);
+      };
+      let edits = 0;
+      const rebuild = (): void => buildDist({ root: dir, steps: (outdir) => [() => declarationStep({ root: dir, command: spy })(outdir)] });
+      const edit = (): void => fs.writeFileSync(path.join(dir, "src", "a.ts"), `export const n = ${(edits += 1)};`);
+      edit();
+      rebuild(); // cache populated: build info is kept for tsc to reuse
+      fs.rmSync(path.join(dir, ".dts-cache"), { recursive: true });
+      edit();
+      rebuild(); // cache missing: build info is removed so tsc re-emits everything
+      fs.rmSync(path.join(dir, ".dts-cache"), { recursive: true });
+      fs.mkdirSync(path.join(dir, ".dts-cache"));
+      fs.writeFileSync(info, "stale");
+      edit();
+      rebuild(); // cache empty
+      expect(seen).toEqual([true, false, false]);
+    });
+
+    it("skips tsc when the inputs match the last successful emit, and runs it again after any change", () => {
+      const dir = project();
+      build(dir);
+      build(dir);
+      expect(log(dir)).toHaveLength(1);
+      expect(fs.readdirSync(path.join(dir, "dist")).sort()).toEqual(["a.d.ts", "a.d.ts.map", "b.d.ts", "b.d.ts.map"]);
+      fs.writeFileSync(path.join(dir, "src", "a.ts"), "export const changed = 1;");
+      build(dir);
+      expect(log(dir)).toHaveLength(2);
+      fs.rmSync(path.join(dir, ".tsc-cache", "build.tsbuildinfo"));
+      build(dir);
+      expect(log(dir)).toHaveLength(3);
+      fs.writeFileSync(path.join(dir, "tsconfig.json"), "{}");
+      build(dir);
+      expect(log(dir)).toHaveLength(4);
+    });
+
+    it("prunes cached declarations whose source is gone", () => {
+      const dir = project();
+      build(dir);
+      fs.rmSync(path.join(dir, "src", "b.ts"));
+      build(dir);
+      expect(fs.readdirSync(path.join(dir, ".dts-cache")).sort()).toEqual(["a.d.ts", "a.d.ts.map"]);
+      expect(fs.readdirSync(path.join(dir, "dist")).sort()).toEqual(["a.d.ts", "a.d.ts.map"]);
+    });
+
+    it("prunes only declaration outputs and removes emptied directories", () => {
+      const dir = project();
+      const cache = path.join(dir, ".dts-cache");
+      fs.mkdirSync(path.join(cache, "gone"), { recursive: true });
+      fs.writeFileSync(path.join(cache, "gone", "x.d.ts"), "");
+      fs.writeFileSync(path.join(cache, "a.d.ts"), "");
+      fs.writeFileSync(path.join(cache, "a.d.ts.map"), "");
+      fs.writeFileSync(path.join(cache, "a.txt"), "");
+      pruneDeclarationCache(dir, cache);
+      expect(fs.readdirSync(cache).sort()).toEqual(["a.d.ts", "a.d.ts.map"]);
+    });
+
+    it("falls back to emitting straight into the stage while a live build holds the cache", () => {
+      const dir = project();
+      const lock = path.join(dir, ".tsc-cache", "dts.lock");
+      fs.mkdirSync(path.dirname(lock));
+      fs.writeFileSync(lock, String(process.ppid));
+      build(dir);
+      expect(log(dir)).toHaveLength(1);
+      expect(log(dir)[0]).toMatch(/--outDir \.dist-build-\d+$/);
+      expect(fs.readdirSync(path.join(dir, "dist")).sort()).toEqual(["a.d.ts", "a.d.ts.map", "b.d.ts", "b.d.ts.map"]);
+      expect(fs.existsSync(path.join(dir, ".dts-cache"))).toBe(false);
+      expect(fs.readFileSync(lock, "utf8")).toBe(String(process.ppid)); // not ours to release
+    });
+
+    it("takes over a lock left by a dead build", () => {
+      const dir = project();
+      const lock = path.join(dir, ".tsc-cache", "dts.lock");
+      fs.mkdirSync(path.dirname(lock));
+      fs.writeFileSync(lock, "2147483646");
+      build(dir);
+      expect(log(dir)[0]).toContain("--outDir .dts-cache");
+      expect(fs.existsSync(lock)).toBe(false);
+    });
+
+    it("locks exclusively and releases only its own lock", () => {
+      const dir = project();
+      const lock = path.join(dir, ".tsc-cache", "dts.lock");
+      expect(acquireLock(lock)).toBe(true);
+      expect(acquireLock(lock)).toBe(false);
+      releaseLock(lock);
+      expect(fs.existsSync(lock)).toBe(false);
+      fs.writeFileSync(lock, String(process.ppid));
+      releaseLock(lock);
+      expect(fs.existsSync(lock)).toBe(true);
+    });
+
+    it("--no-cache path never touches the cache", () => {
+      const dir = project();
+      build(dir, false);
+      expect(log(dir)[0]).not.toContain("--incremental");
+      expect(fs.existsSync(path.join(dir, ".dts-cache"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, ".tsc-cache"))).toBe(false);
+      expect(fs.readdirSync(path.join(dir, "dist")).sort()).toEqual(["a.d.ts", "a.d.ts.map", "b.d.ts", "b.d.ts.map"]);
+    });
+
+    it("distrusts the build info after a failed emit, releases the lock, and keeps dist/", () => {
+      const dir = project();
+      build(dir);
+      fs.writeFileSync(path.join(dir, "src", "broken.ts"), "");
+      expect(() => build(dir)).toThrow("dist/ was left as it was");
+      expect(fs.existsSync(path.join(dir, ".tsc-cache", "build.tsbuildinfo"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, ".tsc-cache", "dts.lock"))).toBe(false);
+      expect(fs.readFileSync(path.join(dir, "dist", "a.d.ts"), "utf8")).toBe("export {};");
+    });
   });
 
   it("is what the package build runs, with no step that deletes dist/ first", () => {
