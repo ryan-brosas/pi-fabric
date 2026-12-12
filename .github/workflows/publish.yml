@@ -37,6 +37,10 @@ concurrency:
 
 jobs:
   publish:
+    # Trusted publishing is registered for this repository only, so a fork run
+    # can never mint a publish credential; it stays green and skips the job.
+    # The upstream retry path (workflow_dispatch) still works for dry runs.
+    if: github.repository == 'fabric-runtime/pi-fabric' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -45,12 +49,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version-file: package.json
-
-      - uses: oven-sh/setup-bun@v2
-
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
 
       - name: Find versions npm does not have
         id: release
@@ -80,14 +78,31 @@ jobs:
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
+      # Toolchains and dependency cache are only worth paying for when there is
+      # something to pack. The decision above needs nothing but the package
+      # manifest, so it runs first.
+      - uses: oven-sh/setup-bun@v2
+        if: steps.release.outputs.mode != 'skip'
+
+      - uses: mlugg/setup-zig@v2
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          version: 0.17.1
+
+      - uses: actions/cache@v6
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/pi-recall/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
       - name: Install dependencies
         if: steps.release.outputs.mode != 'skip'
         run: bun install --frozen-lockfile
 
-      - name: Check
-        if: steps.release.outputs.mode != 'skip'
-        run: bun run typecheck
-
+      # `bun pm pack` runs the package's own prepack
+      # (proof:check && typecheck && build), so a separate typecheck step here
+      # would only repeat the types it already checks.
       - name: Pack
         if: steps.release.outputs.mode != 'skip'
         env:
