@@ -10,18 +10,18 @@
 //
 // The staging directory sits at the package root like dist/, so relative paths
 // in source maps and node_modules resolution are the same after the move.
-import { createHash } from "node:crypto";
-import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-const STAGED = /^\.dist-(?:build|old)-(\d+)(?:-\d+)?$/;
+// Staging and retired directories of dist/ (.dist-*) and of the declaration cache (.dts-*).
+const STAGED = /^\.(?:dist|dts)-(?:build|old)-(\d+)(?:-\d+)?$/;
 // Windows reports EPERM, EBUSY or EACCES while another process briefly holds a
-// directory; EEXIST and ENOTEMPTY mean a concurrent build put dist/ back first.
-const REFUSED = new Set(["EPERM", "EACCES", "EBUSY"]);
+// directory; EEXIST and ENOTEMPTY mean a concurrent build put the target back first.
 const RETRYABLE = new Set(["EEXIST", "ENOTEMPTY", "EPERM", "EBUSY", "EACCES"]);
 
 // Windows can refuse to delete a file another process holds open, such as a Pi
@@ -44,8 +44,8 @@ const alive = (pid) => {
 };
 
 /**
- * Remove staging and retired directories left by builds that are no longer
- * running. A build that stopped between its renames left no dist/ and the
+ * Remove staging and retired directories (of dist/ and of the declaration
+ * cache) left by builds that are no longer running. A build that stopped between its renames left no dist/ and the
  * previous one retired: that one is put back, not removed.
  */
 export function removeStaleBuilds(root) {
@@ -67,43 +67,8 @@ export function removeStaleBuilds(root) {
  * Replace root/dist with stage. dist/ is absent only between two renames,
  * never for the length of a build, and a failure restores the previous build.
  */
-export function swapIntoPlace(root, stage, { attempts = 40, delayMs = 50, rename = renameSync } = {}) {
-  const dist = join(root, "dist");
-  const retired = [];
-  for (let attempt = 0; ; attempt += 1) {
-    const old = join(root, `.dist-old-${process.pid}-${attempt}`);
-    try {
-      rename(dist, old);
-      retired.push(old);
-    } catch (error) {
-      if (error.code !== "ENOENT") {
-        if (attempt + 1 < attempts && RETRYABLE.has(error.code)) {
-          sleep(delayMs);
-          continue;
-        }
-        throw error;
-      }
-    }
-    try {
-      rename(stage, dist);
-      break;
-    } catch (error) {
-      if (attempt + 1 < attempts && RETRYABLE.has(error.code)) {
-        sleep(delayMs);
-        continue;
-      }
-      // dist/ may have been retired on an earlier attempt. If putting it back
-      // fails too, the next build does it (removeStaleBuilds).
-      const previous = retired.pop();
-      if (previous !== undefined && !existsSync(dist)) {
-        try {
-          rename(previous, dist);
-        } catch {}
-      }
-      throw error;
-    }
-  }
-  for (const old of retired) remove(old);
+export function swapIntoPlace(root, stage, options) {
+  replaceDirectory(root, stage, "dist", ".dist-old", options);
 }
 
 const runStep = (root, [command, ...args]) => {
@@ -115,74 +80,11 @@ const runStep = (root, [command, ...args]) => {
 };
 
 /**
- * Take an exclusive PID lock. Returns false while another live process holds it,
- * and when the filesystem refuses to create it (EPERM, EACCES or EBUSY, as on a
- * Windows lock file pending delete): the caller then emits without the cache.
- */
-export function acquireLock(lockPath) {
-  try {
-    mkdirSync(dirname(lockPath), { recursive: true });
-  } catch (error) {
-    if (REFUSED.has(error.code)) return false;
-    throw error;
-  }
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      writeFileSync(lockPath, String(process.pid), { flag: "wx" });
-      return true;
-    } catch (error) {
-      if (REFUSED.has(error.code)) return false;
-      if (error.code !== "EEXIST") throw error;
-    }
-    let text = "";
-    let age = Number.POSITIVE_INFINITY;
-    try {
-      text = readFileSync(lockPath, "utf8");
-      age = Date.now() - statSync(lockPath).mtimeMs;
-    } catch {
-      continue; // released between the open and the read: try again
-    }
-    const holder = Number.parseInt(text, 10);
-    // A pid of 0 or less is never a process (kill(0, 0) signals our own group and
-    // always succeeds). An empty file is a holder between create and write.
-    if (Number.isInteger(holder) ? holder > 0 && alive(holder) : age < 10_000) return false;
-    // Claim the stale lock by renaming it to a name only this process uses, so two
-    // builds that both saw it as stale cannot both remove it and then both win.
-    const claimed = `${lockPath}.stale-${process.pid}`;
-    try {
-      renameSync(lockPath, claimed);
-    } catch {
-      continue; // another build claimed it first
-    }
-    let stolen = "";
-    try {
-      stolen = readFileSync(claimed, "utf8");
-    } catch {}
-    if (stolen !== text) {
-      // A live build replaced the lock between our read and the rename: put it
-      // back (link fails if yet another lock exists) and stand down.
-      try {
-        linkSync(claimed, lockPath);
-      } catch {}
-      remove(claimed);
-      return false;
-    }
-    remove(claimed);
-  }
-  return false;
-}
-
-export function releaseLock(lockPath) {
-  try {
-    if (Number.parseInt(readFileSync(lockPath, "utf8"), 10) === process.pid) remove(lockPath);
-  } catch {}
-}
-
-/**
  * Delete cached declarations whose source .ts no longer exists (tsc never
- * removes outputs of deleted inputs), then empty directories.
+ * removes outputs of deleted inputs), then empty directories. Files named in
+ * keep, directly under cacheDir, are left alone.
  */
-export function pruneDeclarationCache(root, cacheDir, srcDir = "src") {
+export function pruneDeclarationCache(root, cacheDir, srcDir = "src", keep = []) {
   const walk = (dir, rel) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
@@ -192,7 +94,7 @@ export function pruneDeclarationCache(root, cacheDir, srcDir = "src") {
         try {
           rmdirSync(path);
         } catch {}
-      } else {
+      } else if (rel !== "" || !keep.includes(entry.name)) {
         const base = relPath.replace(/\.d\.ts(?:\.map)?$/, "");
         if (base === relPath || !existsSync(join(root, srcDir, `${base}.ts`))) remove(path);
       }
@@ -201,27 +103,57 @@ export function pruneDeclarationCache(root, cacheDir, srcDir = "src") {
   if (existsSync(cacheDir)) walk(cacheDir, "");
 }
 
-/** True when at least one .d.ts exists anywhere below dir. */
-export function hasDeclarations(dir) {
-  let entries;
+// Files of a declaration cache. Only declarations ever reach dist/.
+const DECLARATION = /\.d\.ts(?:\.map)?$/;
+const INFO = "build.tsbuildinfo"; // tsc's incremental state
+const STAMP = "dts.inputs"; // key of the program the cache was emitted from
+const GENERATION = "dts.id"; // unique per published cache, to detect a swap during a copy
+const META = [INFO, STAMP, GENERATION];
+// An input whose mtime is this close to the start of tsc may have changed after
+// tsc read it without its mtime moving (coarse clocks, same-tick edits).
+const SETTLE_MS = 2000;
+
+/** Copy the declarations below from into to, plus the named files directly in from. Throws on any failure. */
+function copyDeclarations(from, to, extra = [], top = true) {
+  let made = top;
+  if (top) mkdirSync(to, { recursive: true });
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    if (entry.isDirectory()) copyDeclarations(join(from, entry.name), join(to, entry.name), [], false);
+    else if (DECLARATION.test(entry.name) || extra.includes(entry.name)) {
+      if (!made) mkdirSync(to, { recursive: true });
+      made = true;
+      copyFileSync(join(from, entry.name), join(to, entry.name));
+    }
+  }
+}
+
+const hasDeclarations = (dir) => {
   try {
-    entries = readdirSync(dir, { withFileTypes: true });
+    return readdirSync(dir, { withFileTypes: true }).some((entry) => (entry.isDirectory() ? hasDeclarations(join(dir, entry.name)) : DECLARATION.test(entry.name)));
   } catch {
     return false;
   }
-  return entries.some((entry) => (entry.isDirectory() ? hasDeclarations(join(dir, entry.name)) : entry.name.endsWith(".d.ts")));
-}
+};
+
+const readText = (path) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+};
 
 /**
- * Key for the exact program tsc last compiled: path, size and mtime of every
- * file in the program list recorded in the build info (sources, dependency
- * declarations, lib files), the content of package.json and the tsconfigs, the
- * sorted src .ts paths (a new file is not in the old program) and the
- * TypeScript version. Returns undefined when the build info is missing,
- * unreadable or lists no files: the caller must then run tsc. newest is the
- * latest mtime among the inputs, so a caller can tell if one changed mid-build.
+ * Key for the exact program tsc compiled: path, size and mtime of every file in
+ * the program list recorded in the build info (sources, dependency declarations,
+ * lib files), size and mtime of every src .ts (a new file is not in the old
+ * program), the content of package.json and the tsconfigs, and the TypeScript
+ * version. It fails closed: undefined when the build info is missing, unreadable
+ * or lists no files, when any listed file or src directory cannot be read, so
+ * nothing is vouched for that was not seen. newest is the latest mtime among the
+ * inputs, so a caller can tell whether one changed around the emit.
  */
-export function declarationKey(root, infoPath, { extra = ["package.json", "tsconfig.json", "tsconfig.build.json"], srcDir = "src" } = {}) {
+function declarationKey(root, infoPath, { extra = ["package.json", "tsconfig.json", "tsconfig.build.json"], srcDir = "src" } = {}) {
   let names;
   try {
     names = JSON.parse(readFileSync(infoPath, "utf8")).fileNames;
@@ -238,17 +170,27 @@ export function declarationKey(root, infoPath, { extra = ["package.json", "tscon
   const hash = createHash("sha256").update(`typescript ${version}\0`);
   let newest = 0;
   const base = dirname(infoPath);
-  for (const name of names) {
-    const path = resolve(base, name);
-    hash.update(path).update("\0");
-    try {
+  try {
+    for (const name of names) {
+      const path = resolve(base, name);
       const stat = statSync(path);
       newest = Math.max(newest, stat.mtimeMs);
-      hash.update(`${stat.size}:${stat.mtimeMs}`);
-    } catch {
-      hash.update("missing");
+      hash.update(path).update("\0").update(`${stat.size}:${stat.mtimeMs}`).update("\n");
     }
-    hash.update("\n");
+    const walk = (dir, rel) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+        const relPath = `${rel}/${entry.name}`;
+        if (entry.isDirectory()) walk(join(dir, entry.name), relPath);
+        else if (entry.name.endsWith(".ts")) {
+          const stat = statSync(join(dir, entry.name));
+          newest = Math.max(newest, stat.mtimeMs);
+          hash.update(relPath).update("\0").update(`${stat.size}:${stat.mtimeMs}`).update("\n");
+        }
+      }
+    };
+    walk(join(root, srcDir), srcDir);
+  } catch {
+    return undefined;
   }
   for (const file of extra) {
     hash.update(file).update("\0");
@@ -257,80 +199,143 @@ export function declarationKey(root, infoPath, { extra = ["package.json", "tscon
       newest = Math.max(newest, stat.mtimeMs);
       hash.update(readFileSync(join(root, file)));
     } catch {
-      hash.update("missing");
+      hash.update("missing"); // optional config: absent now and absent then is the same input
     }
     hash.update("\0");
   }
-  const walk = (dir, rel) => {
-    let entries = [];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {}
-    for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
-      const relPath = `${rel}/${entry.name}`;
-      if (entry.isDirectory()) walk(join(dir, entry.name), relPath);
-      else if (entry.name.endsWith(".ts")) hash.update(relPath).update("\0");
-    }
-  };
-  walk(join(root, srcDir), srcDir);
   return { key: hash.digest("hex"), newest };
 }
 
 /**
- * Declaration emit as a build step. With cache it emits incrementally into a
- * persistent cache directory and copies that into the stage; without it, or
- * while another live build holds the cache, it emits straight into the stage
- * exactly as before. command(outDir, infoFile) returns the tsc argv.
+ * Replace root/target with source, retiring the old directory to a name only
+ * this process uses. The target is absent only between two renames. A concurrent
+ * build that puts the target back first makes the next attempt retire that one,
+ * so the last writer wins, and a failure restores what was there.
  */
-export function declarationStep({ root, command, cache = true, cacheDir = ".dts-cache", infoFile = ".tsc-cache/build.tsbuildinfo", lockFile = ".tsc-cache/dts.lock", stampFile = ".tsc-cache/dts.inputs" }) {
+function replaceDirectory(root, source, target, retiredPrefix, { attempts = 40, delayMs = 50, rename = renameSync } = {}) {
+  const path = join(root, target);
+  const retired = [];
+  for (let attempt = 0; ; attempt += 1) {
+    const old = join(root, `${retiredPrefix}-${process.pid}-${attempt}`);
+    try {
+      rename(path, old);
+      retired.push(old);
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+        if (attempt + 1 < attempts && RETRYABLE.has(error.code)) {
+          sleep(delayMs);
+          continue;
+        }
+        throw error;
+      }
+    }
+    try {
+      rename(source, path);
+      break;
+    } catch (error) {
+      if (attempt + 1 < attempts && RETRYABLE.has(error.code)) {
+        sleep(delayMs);
+        continue;
+      }
+      // The target may have been retired on an earlier attempt. If putting it back
+      // fails too, the next build does it (removeStaleBuilds).
+      const previous = retired.pop();
+      if (previous !== undefined && !existsSync(path)) {
+        try {
+          rename(previous, path);
+        } catch {}
+      }
+      throw error;
+    }
+  }
+  for (const old of retired) remove(old);
+}
+
+/**
+ * Declaration emit as a build step. command(outDir, infoFile) returns the tsc
+ * argv; both paths are relative to root. Without cache it emits straight into
+ * the stage exactly as before.
+ *
+ * With cache, no build ever writes to the shared cache directory, so there is
+ * nothing to lock. The cache is a directory holding the declarations, tsc's
+ * build info, and a stamp, always published whole by a rename. A build whose
+ * stamp matches the key of its inputs copies the declarations out. Any other
+ * build copies the cache into a private directory .dts-build-<pid> beside root
+ * (the same depth as the cache, so paths in the build info stay valid), lets tsc
+ * update it there incrementally, stamps it only when every input is
+ * provably unchanged since before tsc ran, copies the declarations into the
+ * stage and swaps the private directory in as the new cache. Concurrent builds
+ * each swap in a cache that is internally consistent; the last one wins.
+ */
+export function declarationStep({ root, command, cache = true, cacheDir = ".dts-cache" }) {
   return (outdir) => {
-    const lockPath = resolve(root, lockFile);
-    if (!cache || !acquireLock(lockPath)) {
+    if (!cache) {
       runStep(root, command(outdir, undefined));
       return;
     }
-    try {
-      const cachePath = resolve(root, cacheDir);
-      const infoPath = resolve(root, infoFile);
-      const stampPath = resolve(root, stampFile);
-      // A build info with no declarations behind it would make tsc skip emit.
-      if (!hasDeclarations(cachePath)) remove(infoPath);
-      const before = declarationKey(root, infoPath);
-      let stamped = "";
-      try {
-        stamped = readFileSync(stampPath, "utf8");
-      } catch {}
-      remove(stampPath);
-      // The same program files as the last successful emit: even a no-op
-      // incremental tsc spends seconds loading the program, so reuse the cache.
-      // Without a readable program list tsc always runs.
-      let key = before;
-      if (before === undefined || stamped !== before.key || !existsSync(infoPath) || !hasDeclarations(cachePath)) {
-        const started = Date.now();
+    const cachePath = resolve(root, cacheDir);
+    const stagePath = resolve(root, outdir);
+    const privateName = `.dts-build-${process.pid}`;
+    const privatePath = join(root, privateName);
+    const generation = () => readText(join(cachePath, GENERATION));
+
+    // Copy a snapshot of the cache into dir. A build that swaps the cache in
+    // mid-copy would mix two caches, so the copy counts only if the generation
+    // is the same before and after (and, when given, equals expected). Returns
+    // false when no snapshot was taken.
+    const snapshot = (dir, extra, expected) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const before = expected ?? generation();
+        if (before === undefined) return false;
+        remove(dir);
         try {
-          runStep(root, command(cacheDir, infoFile));
-        } catch (error) {
-          remove(infoPath); // do not trust incremental state after a failed emit
-          throw error;
+          copyDeclarations(cachePath, dir, extra);
+        } catch {
+          continue;
         }
-        pruneDeclarationCache(root, cachePath);
-        key = declarationKey(root, infoPath);
-        // An input changed while tsc ran: the emit may predate it, so do not vouch for it.
-        if (key !== undefined && Math.floor(key.newest) > started) key = undefined;
+        if (generation() === before) return true;
       }
-      if (key !== undefined) {
-        const temp = `${stampPath}.${process.pid}.tmp`;
-        writeFileSync(temp, key.key);
-        renameSync(temp, stampPath);
-      }
+      remove(dir);
+      return false;
+    };
+
+    // The same program as the cache was emitted from: even a no-op incremental
+    // tsc spends seconds loading the program, so only copy the declarations out.
+    const seen = generation();
+    const stamped = readText(join(cachePath, STAMP));
+    if (seen !== undefined && stamped !== undefined) {
+      const current = declarationKey(root, join(cachePath, INFO));
+      if (current !== undefined && current.key === stamped && snapshot(stagePath, [], seen)) return;
+      remove(stagePath);
+    }
+
+    try {
+      // Start from the cache when there is a consistent copy of one, else empty (a full emit).
+      if (!snapshot(privatePath, META)) mkdirSync(privatePath, { recursive: true });
+      const infoPath = join(privatePath, INFO);
+      remove(join(privatePath, STAMP));
+      remove(join(privatePath, GENERATION));
+      // A build info with no declarations behind it would make tsc skip emit.
+      if (!hasDeclarations(privatePath)) remove(infoPath);
+      const started = Date.now();
+      runStep(root, command(privateName, `${privateName}/${INFO}`));
+      pruneDeclarationCache(root, privatePath, "src", META);
+      // Vouch for the emit only if no input can have changed while tsc read it.
+      const key = declarationKey(root, infoPath);
+      if (key !== undefined && key.newest < started - SETTLE_MS) writeFileSync(join(privatePath, STAMP), key.key);
+      writeFileSync(join(privatePath, GENERATION), `${process.pid}-${randomUUID()}`);
+      copyDeclarations(privatePath, stagePath);
       try {
-        cpSync(cachePath, resolve(root, outdir), { recursive: true });
+        replaceDirectory(root, privatePath, cacheDir, ".dts-old");
       } catch (error) {
-        remove(stampPath);
-        throw error;
+        // The cache is an optimization: the next build starts from what is there.
+        console.warn(`build-dist: could not update ${cacheDir}: ${error.message}`);
       }
+    } catch (error) {
+      remove(stagePath);
+      throw error;
     } finally {
-      releaseLock(lockPath);
+      remove(privatePath);
     }
   };
 }
