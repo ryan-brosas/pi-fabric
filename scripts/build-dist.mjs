@@ -80,9 +80,9 @@ const runStep = (root, [command, ...args]) => {
 };
 
 /**
- * Delete cached declarations whose source .ts no longer exists (tsc never
- * removes outputs of deleted inputs), then empty directories. Files named in
- * keep, directly under cacheDir, are left alone.
+ * Delete every cached file except declarations whose source .ts still exists
+ * (tsc never removes outputs of deleted inputs) and files named in keep directly
+ * under cacheDir, then remove emptied directories.
  */
 export function pruneDeclarationCache(root, cacheDir, srcDir = "src", keep = []) {
   const walk = (dir, rel) => {
@@ -361,7 +361,8 @@ export function buildDist({ root, steps, stage = join(root, `.dist-build-${proce
 
 /**
  * CI runners start with no cache, so the cache only adds a copy and a swap
- * there; CI and publish builds keep the direct emit. --no-cache forces it too.
+ * there. CI builds, the publish workflow among them, keep the direct emit, and
+ * --no-cache forces it anywhere else.
  */
 export function useDeclarationCache(options, env = process.env) {
   const ci = env.CI !== undefined && env.CI !== "" && env.CI !== "false" && env.CI !== "0";

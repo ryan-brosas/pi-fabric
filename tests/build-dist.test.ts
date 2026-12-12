@@ -359,7 +359,7 @@ describe("build-dist", () => {
       expect(names(path.join(dir, "dist"))).toEqual(["a.d.ts", "a.d.ts.map"]);
     });
 
-    it("prunes only declaration outputs and removes emptied directories", () => {
+    it("keeps only live declarations and kept files, and removes emptied directories", () => {
       const dir = project();
       const cache = path.join(dir, ".dts-cache");
       fs.mkdirSync(path.join(cache, "gone"), { recursive: true });
@@ -496,6 +496,8 @@ describe("build-dist", () => {
   it("uses the declaration cache only off CI and without --no-cache", () => {
     expect(useDeclarationCache({ "no-cache": false }, {})).toBe(true);
     expect(useDeclarationCache({ "no-cache": false }, { CI: "false" })).toBe(true);
+    expect(useDeclarationCache({ "no-cache": false }, { CI: "0" })).toBe(true);
+    expect(useDeclarationCache({ "no-cache": false }, { CI: "" })).toBe(true);
     expect(useDeclarationCache({ "no-cache": true }, {})).toBe(false);
     expect(useDeclarationCache({ "no-cache": false }, { CI: "true" })).toBe(false);
   });

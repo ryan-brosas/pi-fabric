@@ -38,8 +38,8 @@ concurrency:
 jobs:
   publish:
     # Trusted publishing is registered for this repository only, so a fork run
-    # can never mint a publish credential; it stays green and skips the job.
-    # The upstream retry path (workflow_dispatch) still works for dry runs.
+    # can never mint a publish credential. Fork pushes and tags skip the job and
+    # stay green; a manual dry run (workflow_dispatch with dry_run) runs anywhere.
     if: github.repository == 'fabric-runtime/pi-fabric' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 45
