@@ -7,6 +7,21 @@ const parseArg = (argv: string[], flag: string): string | undefined => {
   return idx >= 0 ? argv[idx + 1] : undefined;
 };
 
+const parseBoolArg = (argv: string[], flag: string): boolean | undefined => {
+  const raw = parseArg(argv, flag);
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return undefined;
+};
+
+const parseMultiArg = (argv: string[], flag: string): string[] => {
+  const values: string[] = [];
+  for (let i = 0; i < argv.length - 1; i++) {
+    if (argv[i] === flag && argv[i + 1]) values.push(argv[i + 1]!);
+  }
+  return values;
+};
+
 try {
   installWorkerSdkHooks(import.meta.url);
   const argv = process.argv.slice(2);
@@ -16,6 +31,10 @@ try {
   const defaultCwd = parseArg(argv, "--cwd");
   const contextRetentionRaw = parseArg(argv, "--context-retention-ms");
   const documentRetentionRaw = parseArg(argv, "--document-retention-ms");
+  const bridgePiExtensions = parseBoolArg(argv, "--bridge-pi-extensions");
+  const loadPiExtensions = parseBoolArg(argv, "--load-pi-extensions");
+  const piExtensionPaths = parseMultiArg(argv, "--pi-extension-path");
+  const durableExtensionPaths = parseMultiArg(argv, "--durable-extension-path");
   if (!dbPath || !agentDir) {
     throw new Error("shard-bootstrap requires --db-path and --agent-dir");
   }
@@ -27,6 +46,10 @@ try {
     ...(defaultCwd ? { defaultCwd } : {}),
     ...(contextRetentionRaw ? { contextRetentionMs: Number.parseInt(contextRetentionRaw, 10) } : {}),
     ...(documentRetentionRaw ? { documentRetentionMs: Number.parseInt(documentRetentionRaw, 10) } : {}),
+    ...(bridgePiExtensions !== undefined ? { bridgePiExtensions } : {}),
+    ...(loadPiExtensions !== undefined ? { loadPiExtensions } : {}),
+    ...(piExtensionPaths.length > 0 ? { piExtensionPaths } : {}),
+    ...(durableExtensionPaths.length > 0 ? { durableExtensionPaths } : {}),
   });
 } catch (caught) {
   const error = explainMissingInstall(caught, import.meta.url);

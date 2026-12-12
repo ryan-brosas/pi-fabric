@@ -1072,6 +1072,8 @@ export class DaemonShard {
       status = sleeping ? "sleeping" : "running";
     } else if (live?.runFailure) {
       status = live.runFailure.reason === "aborted" ? "stopped" : "failed";
+    } else if (meta.kind === "agent" && typeof meta.completedAt === "number") {
+      status = "completed";
     }
     const formattedAgentModel = formatModelRef(agent.model);
     return {
@@ -1192,7 +1194,9 @@ export class DaemonShard {
           const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, settled.answer), BACKGROUND_CONTEXT);
           text = extractAnswerText(entry);
         } else if (settled.status === "unanswered") {
-          error = `Run unanswered: ${settled.reason}`;
+          const live = await this.#harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT).catch(() => undefined);
+          const detail = typeof live?.runFailure?.detail === "string" ? live.runFailure.detail.trim() : "";
+          error = detail ? `Run unanswered: ${settled.reason} (${detail})` : `Run unanswered: ${settled.reason}`;
         }
 
         const summary = await this.getConversationSummary(externalId);
@@ -1204,6 +1208,14 @@ export class DaemonShard {
             : summary.kind === "session" || summary.kind === "actor"
               ? "idle"
               : "completed";
+        if (terminalStatus === "completed" && summary.kind === "agent") {
+          await conversation
+            .commit(async (tx) => {
+              const doc = await tx.doc(FabricMetaDoc, conversation.id);
+              doc.completedAt = Date.now();
+            }, BACKGROUND_CONTEXT)
+            .catch(() => undefined);
+        }
         this.#bridge.onConversationUpdated({
           ...summary,
           status: terminalStatus,
@@ -1244,6 +1256,9 @@ export class DaemonShard {
     }
     const summary = await this.getConversationSummary(externalId);
     this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
+    if (summary.kind === "agent" && this.#piBridge) {
+      void this.#piBridge.evictConversation(conversation.id).catch(() => undefined);
+    }
   }
 
   async configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary> {
