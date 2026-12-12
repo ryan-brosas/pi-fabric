@@ -192,6 +192,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
     loc: SharedDaemonLocator,
     reporter: FabricHostedReporter,
     matchSubmissionId?: number,
+    reconnected = false,
   ): Promise<ActiveWatch> => {
     const { applyImmutable } = await import("@earendil-works/chord/delta");
     let currentView: ConversationView | undefined;
@@ -216,7 +217,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
             : "value" in answer
               ? answer.value === "yes" || answer.value === "true"
               : false;
-        await client.answerApproval({
+        const activeClient = await getClient();
+        await activeClient.answerApproval({
           conversationId: approval.conversationId,
           taskId: approval.taskId,
           key: approval.key,
@@ -224,7 +226,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
           ...(allow ? {} : { reason: "Approval declined" }),
         });
       } catch {
-        await client
+        const activeClient = await getClient().catch(() => client);
+        await activeClient
           .answerApproval({
             conversationId: approval.conversationId,
             taskId: approval.taskId,
@@ -238,7 +241,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
 
     const handleSettled = (ev: DaemonSettlementEvent): void => {
       if (state.settled) return;
-      if (state.submissionId !== undefined && ev.submissionId !== state.submissionId) return;
+      const isShardCrash = ev.submissionId === 0 && ev.reason === "shard_exited";
+      if (state.submissionId !== undefined && !isShardCrash && ev.submissionId !== state.submissionId) return;
       state.settled = true;
       watches.delete(loc.requestId);
       void state.stop().catch(() => undefined);
@@ -276,11 +280,28 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         onApprovalRequest: (approval) => void handleApproval(approval),
         onSubmissionSettled: handleSettled,
         onEnd: (reason, error) => {
-          if (!state.settled && reason === "failed") {
-            state.settled = true;
-            watches.delete(loc.requestId);
-            reporter.fail({ error: error ?? "Shared daemon watch disconnected" });
+          if (state.settled || reason !== "failed") return;
+          const isShardCrash = typeof error === "string" && /^Shard \d+ exited/.test(error);
+          if (ownsClient && !closed && !reconnected && !isShardCrash) {
+            void getClient()
+              .then((freshClient) => attachWatch(freshClient, loc, reporter, state.submissionId, true))
+              .then((nextState) => {
+                if (state.settled) {
+                  void nextState.stop().catch(() => undefined);
+                }
+              })
+              .catch(() => {
+                if (!state.settled) {
+                  state.settled = true;
+                  watches.delete(loc.requestId);
+                  reporter.fail({ error: error ?? "Shared daemon watch disconnected" });
+                }
+              });
+            return;
           }
+          state.settled = true;
+          watches.delete(loc.requestId);
+          reporter.fail({ error: error ?? "Shared daemon watch disconnected" });
         },
       },
     );

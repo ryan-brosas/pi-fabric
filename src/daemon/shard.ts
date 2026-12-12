@@ -1072,6 +1072,8 @@ export class DaemonShard {
       status = sleeping ? "sleeping" : "running";
     } else if (live?.runFailure) {
       status = live.runFailure.reason === "aborted" ? "stopped" : "failed";
+    } else if (meta.kind === "agent" && typeof meta.completedAt === "number") {
+      status = "completed";
     }
     const formattedAgentModel = formatModelRef(agent.model);
     return {
@@ -1206,6 +1208,14 @@ export class DaemonShard {
             : summary.kind === "session" || summary.kind === "actor"
               ? "idle"
               : "completed";
+        if (terminalStatus === "completed" && summary.kind === "agent") {
+          await conversation
+            .commit(async (tx) => {
+              const doc = await tx.doc(FabricMetaDoc, conversation.id);
+              doc.completedAt = Date.now();
+            }, BACKGROUND_CONTEXT)
+            .catch(() => undefined);
+        }
         this.#bridge.onConversationUpdated({
           ...summary,
           status: terminalStatus,

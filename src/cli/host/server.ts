@@ -629,6 +629,14 @@ export class InteractiveHostServer {
             win.detached = true;
             win.socket = undefined;
             win.terminal.detachClient();
+            if (win.pendingEditor) {
+              const { pending } = win.pendingEditor;
+              win.pendingEditor = undefined;
+              pending.resolve({ status: "cancelled", message: "Client detached" });
+            }
+            if (win.onResumed) {
+              win.onResumed = undefined;
+            }
             this.#activeWindows.delete(win.windowId);
             this.#detachedWindows.set(win.windowId, win);
             this.#send(socket, {
@@ -643,7 +651,10 @@ export class InteractiveHostServer {
       }
     });
 
+    let cleaned = false;
     const cleanupConnection = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearTimeout(authTimer);
       this.#connections.delete(socket);
       disconnectedBeforeReady = true;

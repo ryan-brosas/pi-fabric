@@ -289,13 +289,13 @@ export class DaemonIndexDb {
   failActiveOnShard(shardId: number, reason: string, updatedAt = Date.now()): string[] {
     const rows = this.#db
       .prepare(
-        "SELECT id FROM conversations WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting_approval')",
+        "SELECT id FROM conversations WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting')",
       )
       .all(shardId) as unknown as Array<{ id: string }>;
     if (rows.length === 0) return [];
     this.#db
       .prepare(
-        "UPDATE conversations SET status = 'failed', last_error = ?, updated_at = ? WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting_approval')",
+        "UPDATE conversations SET status = 'failed', last_error = ?, updated_at = ? WHERE shard_id = ? AND status IN ('running', 'sleeping', 'waiting')",
       )
       .run(reason, updatedAt, shardId);
     return rows.map((row) => row.id);

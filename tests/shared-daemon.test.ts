@@ -667,4 +667,94 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(settled.status).toBe("unanswered");
     expect(settled.error).toContain("404 model boom_missing not found");
   }, 20_000);
+
+  it("deduplicates concurrent createConversation calls sharing an explicit id onto one shard", async () => {
+    const { MemoryStorage } = await import("@earendil-works/pi-durable");
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    const { client } = await startTestDaemon(offline, {
+      maxShards: 4,
+      shardSoftLimit: 1,
+      storageFactory: async (shardId) => {
+        if (shardId > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+        return new MemoryStorage();
+      },
+    });
+    const workDir = makeTempDir("pf-id-race-");
+    const sharedId = "dedup-explicit-id-race";
+
+    const created = await Promise.all(
+      Array.from({ length: 16 }, () =>
+        client.createConversation({
+          id: sharedId,
+          cwd: workDir,
+          name: "dedup-test",
+          kind: "agent",
+        }),
+      ),
+    );
+
+    const uniqueShards = new Set(created.map((c) => c.shardId));
+    expect(uniqueShards.size).toBe(1);
+    expect(new Set(created.map((c) => c.id)).size).toBe(1);
+    const status = await client.status();
+    const totalAcrossShards = status.shards.reduce((sum, s) => sum + s.totalConversations, 0);
+    expect(totalAcrossShards).toBe(1);
+  });
+
+  it("rejects oversized NDJSON frames even when terminated by newline", async () => {
+    const { NdjsonDecoder } = await import("../src/daemon/protocol.js");
+    const decoder = new NdjsonDecoder(64);
+    const hugeValidJson = `${JSON.stringify({ type: "req", id: 1, method: "ping", pad: "x".repeat(200) })}\n`;
+    expect(() => decoder.push(hugeValidJson)).toThrow(/exceeded 64 bytes/i);
+  });
+
+  it("preserves completed status for one-shot agents on getConversation and after cold restart", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("finished"));
+    const root = makeTempDir("pf-agent-completed-");
+    const workDir = makeTempDir("pf-agent-completed-work-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+
+    const server1 = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "completed01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    const client1 = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir, buildHash: "completed01" });
+    const conv = await client1!.createConversation({ cwd: workDir, name: "oneshot", kind: "agent" });
+    await client1!.submit({ conversationId: conv.id, content: "run once" });
+    const settled = await server1.waitForSettlement(conv.id, 10_000);
+    expect(settled.status).toBe("done");
+    expect((await client1!.getConversation(conv.id)).status).toBe("completed");
+    client1!.close();
+    await server1.close();
+
+    // Cold restart against the exact same stateDir!
+    const server2 = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "completed01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server2.close());
+    const client2 = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir, buildHash: "completed01" });
+    cleanups.push(() => client2!.close());
+
+    const afterRestart = await client2!.getConversation(conv.id);
+    expect(afterRestart.status).toBe("completed");
+  });
 });

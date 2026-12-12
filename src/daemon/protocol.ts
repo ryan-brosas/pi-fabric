@@ -501,8 +501,13 @@ export class NdjsonDecoder {
     for (;;) {
       const nl = this.#buffer.indexOf("\n");
       if (nl < 0) break;
-      const line = this.#buffer.slice(0, nl).trim();
+      const rawLine = this.#buffer.slice(0, nl);
       this.#buffer = this.#buffer.slice(nl + 1);
+      if (Buffer.byteLength(rawLine) > this.#maxLineBytes) {
+        this.#buffer = "";
+        throw new Error(`Daemon IPC line exceeded ${this.#maxLineBytes} bytes`);
+      }
+      const line = rawLine.trim();
       if (!line) continue;
       messages.push(JSON.parse(line) as DaemonWireMessage);
     }

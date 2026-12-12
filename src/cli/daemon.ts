@@ -382,7 +382,9 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       const aborted: string[] = [];
       if (abortAll) {
         const { conversations } = await client.listConversations({ limit: 500 });
-        const active = conversations.filter((c) => c.status === "running" || c.status === "sleeping");
+        const active = conversations.filter(
+          (c) => c.status === "running" || c.status === "sleeping" || c.status === "waiting",
+        );
         for (const c of active) {
           await client.abort(c.id).catch(() => undefined);
           aborted.push(c.id);

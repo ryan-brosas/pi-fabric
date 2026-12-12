@@ -502,6 +502,7 @@ export class FabricDaemonServer {
   readonly #shards = new Map<number, ShardHandle>();
   readonly #openingShards = new Map<number, Promise<ShardHandle>>();
   readonly #inFlightCreatesByShard = new Map<number, number>();
+  readonly #inFlightCreatesById = new Map<string, Promise<DaemonConversationSummary>>();
   #claimedShardCount = 1;
   readonly #clients = new Set<ClientConnection>();
   readonly #waiters = new Map<string, Set<(result: SettlementResult) => void>>();
@@ -619,7 +620,8 @@ export class FabricDaemonServer {
       });
 
       if (daemon.idleExitMs > 0) {
-        daemon.#idleTimer = setInterval(() => void daemon.#checkIdle(), 5_000);
+        const pollMs = Math.min(5_000, Math.max(100, daemon.idleExitMs));
+        daemon.#idleTimer = setInterval(() => void daemon.#checkIdle(), pollMs);
         daemon.#idleTimer.unref();
       }
 
@@ -860,21 +862,37 @@ export class FabricDaemonServer {
   }
 
   async createConversation(params: DaemonCreateConversationParams): Promise<DaemonConversationSummary> {
-    if (params.id) {
-      const existing = this.#indexDb.get(params.id);
+    const explicitId = params.id?.trim() || undefined;
+    if (explicitId) {
+      const existing = this.#indexDb.get(explicitId);
       if (existing) {
         const shard = await this.#ensureShard(existing.shardId);
         return shard.getConversation(existing.id);
       }
+      const inFlight = this.#inFlightCreatesById.get(explicitId);
+      if (inFlight) return inFlight;
     }
-    const shardId = this.#reserveShardForNew(params.shardId);
+
+    const createTask = (async (): Promise<DaemonConversationSummary> => {
+      const shardId = this.#reserveShardForNew(params.shardId);
+      try {
+        const shard = await this.#ensureShard(shardId);
+        const summary = await shard.createConversation(explicitId ? { ...params, id: explicitId } : params);
+        this.#indexDb.upsert(summary);
+        return summary;
+      } finally {
+        this.#releaseShardReservation(shardId);
+      }
+    })();
+
+    if (!explicitId) return createTask;
+    this.#inFlightCreatesById.set(explicitId, createTask);
     try {
-      const shard = await this.#ensureShard(shardId);
-      const summary = await shard.createConversation(params);
-      this.#indexDb.upsert(summary);
-      return summary;
+      return await createTask;
     } finally {
-      this.#releaseShardReservation(shardId);
+      if (this.#inFlightCreatesById.get(explicitId) === createTask) {
+        this.#inFlightCreatesById.delete(explicitId);
+      }
     }
   }
 
