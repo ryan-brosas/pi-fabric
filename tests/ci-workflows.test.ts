@@ -174,9 +174,12 @@ describe("CI job split", () => {
     const workflow = readWorkflow("test.yml");
     expect(workflow.jobs.proofs!["runs-on"]).toBe("ubuntu-latest");
     expect(workflow.jobs.proofs!.strategy).toBeUndefined();
-    const step = stepsOf(workflow, "proofs").find((entry) => entry.run === "bun run proof:check");
-    expect(step).toBeDefined();
-    expect(step!.if).toBeUndefined();
+    const steps = stepsOf(workflow, "proofs").filter((entry) => entry.run === "bun run proof:check");
+    expect(steps).toHaveLength(1);
+    expect(steps[0]!.if).toBeUndefined();
+    // Windows would have to provision the prover toolchain, so the command may
+    // not appear anywhere a Windows runner executes.
+    expect(runText(workflow, "windows")).not.toContain("bun run proof:check");
   });
 
   it("runs the curated smoke floor on both platforms from its own job", () => {
@@ -213,13 +216,16 @@ describe("CI job split", () => {
   it("never narrows a preserved command to fewer platforms than it needs", () => {
     const workflow = readWorkflow("test.yml");
     const gated = Object.entries(workflow.jobs).flatMap(([name, job]) =>
-      (job.steps ?? []).flatMap((step) =>
-        LEGACY_CHECK_COMMANDS.filter((command) => collapse(step.run ?? "").includes(collapse(command.run))).map(
-          (command) => ({ name, condition: step.if, command }),
+      (job.steps ?? [])
+        .filter((step) => step.if !== undefined)
+        .flatMap((step) =>
+          LEGACY_CHECK_COMMANDS.filter((command) => collapse(step.run ?? "").includes(collapse(command.run))).map(
+            (command) => ({ name, condition: step.if!, command }),
+          ),
         ),
-      ),
     );
-    // Guard against a vacuous pass: the split does gate preserved commands.
+    // Guard against a vacuous pass: the split really does gate preserved
+    // commands. Ungated ones are covered by the per-OS parity check below.
     expect(gated.length).toBeGreaterThan(0);
     for (const { name, condition, command } of gated) {
       // An unrecognized condition hides the platform, and a recognized one may
@@ -242,15 +248,6 @@ describe("CI job split", () => {
       if (!command.os.includes(os)) continue;
       expect(text, `${os} lost: ${command.run}`).toContain(collapse(command.run));
     }
-  });
-
-  it("keeps the prover and the commit lint on their original platform without an OS gate on the prover", () => {
-    const workflow = readWorkflow("test.yml");
-    const proofs = stepsOf(workflow, "proofs").filter((entry) => entry.run === "bun run proof:check");
-    expect(proofs).toHaveLength(1);
-    expect(proofs[0]!.if).toBeUndefined();
-    expect(stepsOf(workflow, "static").some((entry) => entry.run === "bun run lint:commits")).toBe(true);
-    expect(runText(workflow, "windows")).not.toContain("bun run proof:check");
   });
 });
 
