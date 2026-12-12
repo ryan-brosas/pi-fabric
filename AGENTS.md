@@ -101,10 +101,10 @@ checked-in artifact hashes without loading the prover. After a version bump the 
 
 ## Verified policy kernels
 
-The kernels are gdp-wired rules and functions in `proofs/*.ts`: one module each
-for policy, compaction, resources, lifecycle, storage, provider, authority,
-mesh grants, speculation and budget admission,
-registered in `proofs/index.ts`. Each law restates its requirement apart from
+The kernels are gdp-wired rules and functions in `proofs/*.ts` (registered in
+`proofs/index.ts`, including policy, compaction, resources, lifecycle, storage,
+provider, authority, mesh grants, speculation, budget admission, context,
+execution, and daemon). Each law restates its requirement apart from
 the rule body, and specification changes require independent review; never
 weaken a law, or delete a broken variant, to make an implementation pass. When
 a law is refused, read the verdict first: add a missing helper law beside it, or
@@ -117,15 +117,11 @@ interpreter, and compiles the shipped machines into `src/verified/generated/`
 with a SHA-256 receipt. Independent kernels and mutation batches run in at most
 four isolated workers; every kernel keeps its full invariant context. Use
 `bun run proof:check --jobs 1` for a serial diagnostic run. No verdict cache skips
-proofs. Do not hand-edit `src/verified/generated/`. After
-changing a proof module, a bridge in `src/verified/`, or the gdp-wired pin, run
-`bun run proof:generate`, `bun run proof:check`, and the targeted
-`tests/verified-kernels.test.ts`, `tests/verified-resources.test.ts`,
-`tests/verified-providers.test.ts`, `tests/verified-authority.test.ts`,
-`tests/verified-lifecycle.test.ts`, `tests/verified-storage.test.ts`,
-`tests/verified-grants.test.ts`, `tests/verified-speculation.test.ts`,
-`tests/verified-budget.test.ts`, `tests/verified-kernel-pool.test.ts`, and
-`tests/verified-artifact.test.ts` plus relevant integration tests. The prover
+proofs. Do not hand-edit `src/verified/generated/`. After changing a proof module, a bridge in `src/verified/`, or the gdp-wired
+pin, run `bun run proof:generate`, `bun run proof:check`, and
+`bunx vitest run tests/verified-*.test.ts` (every `tests/verified-*.test.ts`
+file is enforced in CI by `tests/ci-workflows.test.ts`) plus relevant
+integration tests. The prover
 is a devDependency: never import `gdp-wired` from `src/`. See
 `docs/verified-kernels.md` for the acceptance ledger and explicit host/adapter
 assumptions. Always finish with `bun run build`.
@@ -138,5 +134,6 @@ lockfile.
 
 ## Commits
 
-Use conventional commits (commitlint): `feat(scope): ...`, `fix(scope): ...`,
-`chore(release): <version>` for version bumps.
+Use conventional commits (<= 100 char header): `feat(scope): ...`,
+`fix(scope): ...`, `chore(release): <version>` for version bumps. Verify a
+branch range with `PI_TEST_BASE=main bun run lint:commits`.

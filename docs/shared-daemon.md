@@ -9,7 +9,7 @@ standalone `pi-fabric` interactive TUI and headless CLI.
 Running one isolated Pi SDK worker process per agent does not scale to hundreds
 or thousands of agents on a single machine: each isolated worker imports
 `@earendil-works/pi-coding-agent` and opens its own JSONL store, costing
-~200–300 MiB RSS and 2–3 OS processes per agent.
+~200 to 300 MiB RSS and 2 to 3 OS processes per agent.
 
 The shared daemon collapses that overhead into a small, bounded pool of Node 24
 processes (Shard 0 in-process in the coordinator, plus up to `maxShards - 1`
@@ -44,14 +44,19 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
    Runs automatically fall back to the isolated `dist/durable/worker.js` process
    when:
    - `agents.sharedDaemon.mode` is `"off"` (or `PI_FABRIC_SHARED_DAEMON=0`)
-   - Third-party Pi `ExtensionAPI` extensions are enabled (non-Fabric entries in
-     `~/.pi/agent/settings.json` or `.pi/extensions`)
+   - Third-party Pi `ExtensionAPI` extensions cannot be bridged into the shared
+     daemon (for example, when `bridgePiExtensions` is `false` or an
+     interactive session requires custom in-process TUI renderers)
    - `agents.launchWrapper`, `agents.durableWorkerRecovery`,
      `agents.durableWorkerSession`, or a custom test `workerPath` is configured
    - A different runner (`pi`, `claude`, `veda`) or a custom external hosted
      runner is selected.
 
 ### Configuration (`~/.pi/agent/fabric.json` or `.pi/fabric.json`)
+
+`agents.maxConcurrent` defaults to `4` and has a hard cap of `4096`. The
+snippet below is a high-density example for a machine that runs thousands of
+agents. It is not a default.
 
 ```json
 {
@@ -71,9 +76,10 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 
 | Field | Default | Description |
 | --- | --- | --- |
+| `agents.maxConcurrent` | `4` | Maximum concurrently running agents (`1` to `4096`). The `2000` in the example above is a high-density setting for large hosts. |
 | `mode` | `"auto"` | `"auto"` (use daemon when eligible), `"always"` (force shared daemon for `pi-durable`), `"off"` (always use isolated worker). Overridable via `PI_FABRIC_SHARED_DAEMON=auto\|always\|off\|1\|0`. |
 | `autoStart` | `true` | Automatically start the daemon on first use if not already running. |
-| `maxShards` | `8` | Maximum shard count (1–32). Shard 0 runs in the coordinator; shards `1..maxShards-1` fork lazily as load grows. |
+| `maxShards` | `8` | Maximum shard count (1 to 32). Shard 0 runs in the coordinator; shards `1..maxShards-1` fork lazily as load grows. |
 | `idleExitMs` | `120000` | Shut down cleanly after being idle with zero connected clients and zero active runs (`0` disables idle exit). |
 | `contextRetentionMs` | `60000` | Evict idle conversation contexts from RAM while keeping full history in SQLite WAL. |
 | `documentRetentionMs` | `60000` | Evict idle conversation documents from RAM. |
@@ -82,7 +88,7 @@ Existing `pi` sessions with `pi-fabric` installed require no workflow changes:
 ## Standalone `pi-fabric` CLI & TUI
 
 Bare interactive `pi-fabric` launches a **zero-heap C11 native TTY proxy**
-(`native/pi-fabric-tty.c`, ~41–71 KiB stripped, cross-compiled for `darwin-arm64`,
+(`native/pi-fabric-tty.c`, ~41 to 71 KiB stripped, cross-compiled for `darwin-arm64`,
 `darwin-x64`, `linux-x64`, and `linux-arm64` via `zig cc`) through a 35-line
 POSIX `exec` launcher (`dist/cli/pi-fabric`), so interactive windows keep **zero
 Node.js process** on the client side (~`97.4 KiB` PSS on Linux / ~`1.67 MiB` RSS
@@ -132,7 +138,7 @@ pi-fabric --mode json -p "Inspect"    # NDJSON Chord watch + settlement stream
 pi-fabric --mode rpc                  # Pi-compatible JSON-RPC loop over stdio
 
 # Daemon & UI host shard administration
-pi-fabric daemon start
+pi-fabric daemon start [--max-shards 8] [--bridge-pi-extensions true|false]
 pi-fabric daemon status [--json]
 pi-fabric daemon ls [--cwd ...] [--kind session|agent|actor] [--json]
 pi-fabric daemon abort <id|--all>
@@ -217,9 +223,15 @@ kernel's executable basename remains `pi-fabric-tty-darwin-*`).
   `<agentDir>/fabric-daemon/<buildHash>/` (`index.sqlite` + `shard-N.sqlite`).
 - **Authentication**: Clients authenticate with a per-daemon random token stored
   in `0600` `owner.json` beside a heartbeat timestamp.
-- **Crash recovery**: Every conversation transcript, metadata document, and
-  parked approval signal lives in SQLite WAL. Restarting the daemon rehydrates
-  `index.sqlite` and all shard mappings automatically.
+- **Crash recovery & shard routing**: Every conversation transcript, metadata
+  document, and parked approval signal lives in SQLite WAL. Shard selection
+  counts live non-terminal conversations plus in-flight creates and deduplicates
+  concurrent explicit-ID creates onto one shard. When a forked shard exits, the
+  coordinator marks its active runs `failed`, wakes waiters immediately with
+  `reason: "shard_exited"`, cancels pending approvals and UI prompts, and
+  respawns the shard on the next request. NDJSON IPC frames enforce a strict
+  per-line byte cap. Restarting the daemon rehydrates `index.sqlite` and
+  preserves terminal `completed` status for one-shot agents.
 
 ## Embedding & replacing components (`pi-fabric/daemon`)
 
@@ -353,11 +365,11 @@ faux provider, `supercomputer` batch `20261130-210034-icpr8l`):
 
 | Metric | `pi` + `pi-fabric` Today (isolated worker / agent) | Shared Sharded `pi-durable` Daemon (8 shards) | Improvement |
 | --- | --- | --- | --- |
-| **OS processes (2,000 agents)** | **4,000** (`2` / agent: `worker.js` + `durable/worker.js`) | **1–8** (Shard 0 in-process + up to 7 forked shards) | **500× – 4,000× fewer** |
-| **Max concurrent agents on 15.6 GiB host** | **~60** before OOM (and hard-capped at `32` by old `maxConcurrent`) | **2,000+** (`maxConcurrent` raised to `4,096`) | **33× – 62×+ higher** |
+| **OS processes (2,000 agents)** | **4,000** (`2` / agent: `worker.js` + `durable/worker.js`) | **1 to 8** (Shard 0 in-process + up to 7 forked shards) | **500× to 4,000× fewer** |
+| **Max concurrent agents on 15.6 GiB host** | **~60** before OOM (and hard-capped at `32` by old `maxConcurrent`) | **2,000+** (`maxConcurrent` raised to `4,096`) | **33× to 62×+ higher** |
 | **Peak RSS (2,000 concurrent agents)** | **~437.9 GiB** (projected from **1,793.8 MiB** for 8 concurrent, **224.2 MiB / agent**; single agent **255.0 MiB**) | **377.4 MiB** (**138.7 KiB / agent**, baseline 106.5 MiB) | **~1,650× less RAM/agent** |
 | **Idle heap after 1.5 s eviction** | N/A (each live worker keeps ~224 MiB RSS) | **52.4 MiB** JS heap (all 2,000 durable in SQLite) | Bounded & evicted |
-| **Startup / spawn latency** | **1,145.6 ms** per cold isolated agent | **33.5 ms** daemon boot; **61.8 ms** p50 conv create | **~18× – 34× faster** |
+| **Startup / spawn latency** | **1,145.6 ms** per cold isolated agent | **33.5 ms** daemon boot; **61.8 ms** p50 conv create | **~18× to 34× faster** |
 | **Throughput (2,000 turns)** | **5.74 turns/s** (8-way wave: 1.39 s, p50 1,280.9 ms -> **~348.4 s** / ~5.8 min for 2,000) | **249.6 turns/s** (2,000 turns in **8.01 s**, p50 118.3 ms) | **~43× faster** |
 | **Disk footprint (2,000 agents)** | **~67.0 MiB** (**34.3 KiB / agent** across 2,000 `runs/` dirs) | **60.7 MiB** (**31.1 KiB / agent** across 8 SQLite WAL DBs + index) | Smaller & indexed |
 
@@ -389,7 +401,7 @@ the zero-heap C11 native binary (`pi-fabric-tty-linux-x64`, `56.8 KiB` static
 musl ELF, `PFU2` Binary v2 framing) and lazily sharding across 8 UI host shards
 (`256 × 7 + 208 = 2,000` live `InteractiveMode` windows, 1 shared `ModelRuntime`
 per shard) collapses 2,000 simultaneous interactive windows from ~`98 GiB` RSS
-(`27.4 GiB` PSS) down to **`1.50–2.35 GiB` total physical RAM**.
+(`27.4 GiB` PSS) down to **`1.50 to 2.35 GiB` total physical RAM**.
 
 Reproduce with:
 
@@ -414,11 +426,11 @@ real Linux kernel `/proc/<pid>/smaps_rollup` PSS / Private Dirty and
 | Metric (2,000 simultaneous live windows) | Native C11 proxy (`--no-session`) | Native C11 proxy + per-session SQLite WAL (`--with-session`) | Pure-Node proxy (same 8 shards, projected from measured Node client) | Isolated Pi processes (projected from 6-window baseline) |
 | --- | --- | --- | --- | --- |
 | **Native proxy binary size** | `56.8 KiB` static musl ELF (`230 KiB` all 4 POSIX targets) | `56.8 KiB` static musl ELF | JS (`dist/cli/host/client.js`) | n/a |
-| **2,000 client processes (total PSS)** | **`0.186 GiB`** (`190.2 MiB`) | **`0.186 GiB`** (`190.3 MiB`) | `25.19–25.20 GiB` (`95.6–95.7 GiB` RSS sum) | n/a |
+| **2,000 client processes (total PSS)** | **`0.186 GiB`** (`190.2 MiB`) | **`0.186 GiB`** (`190.3 MiB`) | `25.19 to 25.20 GiB` (`95.6 to 95.7 GiB` RSS sum) | n/a |
 | **Avg PSS / Private Dirty per client** | **`97.4 KiB`** (`157.4 KiB` RSS) | **`97.4 KiB`** (`157.4 KiB` RSS) | `12.9 MiB` PSS (`47.8 MiB` RSS) | n/a |
-| **8 UI host shards (total PSS / RSS)** | **`1.309 GiB`** (`1.662 GiB` RSS; `+0.29 MiB`/win) | **`2.159 GiB`** (`2.523 GiB` RSS; `+0.72 MiB`/win) | `1.31–2.16 GiB` | n/a |
-| **Grand total physical RAM (PSS / RSS sum)** | **`1.495 GiB`** (`1.962 GiB` RSS) | **`2.345 GiB`** (`2.823 GiB` RSS) | `26.50–27.36 GiB` (`~97.2–98.2 GiB` RSS) | `~368–420+ GiB` |
-| **Effective physical RAM / window (PSS)** | **`0.77 MiB`** | **`1.20 MiB`** | `13.25–13.68 MiB` | `~188.6–210+ MiB` |
+| **8 UI host shards (total PSS / RSS)** | **`1.309 GiB`** (`1.662 GiB` RSS; `+0.29 MiB`/win) | **`2.159 GiB`** (`2.523 GiB` RSS; `+0.72 MiB`/win) | `1.31 to 2.16 GiB` | n/a |
+| **Grand total physical RAM (PSS / RSS sum)** | **`1.495 GiB`** (`1.962 GiB` RSS) | **`2.345 GiB`** (`2.823 GiB` RSS) | `26.50 to 27.36 GiB` (`~97.2 to 98.2 GiB` RSS) | `~368 to 420+ GiB` |
+| **Effective physical RAM / window (PSS)** | **`0.77 MiB`** | **`1.20 MiB`** | `13.25 to 13.68 MiB` | `~188.6 to 210+ MiB` |
 | **Client RAM reduction vs Node proxy** | **`135.6×`** | **`135.6×`** | `1×` | n/a |
 | **Total RAM reduction vs Node proxy** | **`17.7×`** | **`11.7×`** | `1×` | n/a |
 | **8-shard boot time** | `478.0 ms` | `530.5 ms` | n/a | n/a |
