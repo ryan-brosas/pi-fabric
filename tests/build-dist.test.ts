@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { buildDist, declarationStep, parseBuildArgs, pruneDeclarationCache, swapIntoPlace } from "../scripts/build-dist.mjs";
+import { buildDist, declarationStep, parseBuildArgs, pruneDeclarationCache, swapIntoPlace, useDeclarationCache } from "../scripts/build-dist.mjs";
 
 const temporary: string[] = [];
 afterEach(() => { for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -491,6 +491,13 @@ describe("build-dist", () => {
       expect(log(dir)).toHaveLength(runs);
       expect(fs.readFileSync(path.join(dir, "dist", "a.d.ts"), "utf8")).toBe("// export const edited = 1;");
     }, 30_000);
+  });
+
+  it("uses the declaration cache only off CI and without --no-cache", () => {
+    expect(useDeclarationCache({ "no-cache": false }, {})).toBe(true);
+    expect(useDeclarationCache({ "no-cache": false }, { CI: "false" })).toBe(true);
+    expect(useDeclarationCache({ "no-cache": true }, {})).toBe(false);
+    expect(useDeclarationCache({ "no-cache": false }, { CI: "true" })).toBe(false);
   });
 
   it("fails loudly on an unknown flag and accepts none or --no-cache", () => {

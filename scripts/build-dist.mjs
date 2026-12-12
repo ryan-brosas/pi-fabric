@@ -359,6 +359,15 @@ export function buildDist({ root, steps, stage = join(root, `.dist-build-${proce
   }
 }
 
+/**
+ * CI runners start with no cache, so the cache only adds a copy and a swap
+ * there; CI and publish builds keep the direct emit. --no-cache forces it too.
+ */
+export function useDeclarationCache(options, env = process.env) {
+  const ci = env.CI !== undefined && env.CI !== "" && env.CI !== "false" && env.CI !== "0";
+  return !options["no-cache"] && !ci;
+}
+
 /** Parse the command line; an unknown flag or argument throws. */
 export function parseBuildArgs(args) {
   return parseArgs({ args, options: { "no-cache": { type: "boolean", default: false } }, strict: true, allowPositionals: false }).values;
@@ -379,7 +388,7 @@ if (main) {
   const tsc = createRequire(import.meta.url).resolve("typescript/bin/tsc");
   const declarations = declarationStep({
     root,
-    cache: !options["no-cache"],
+    cache: useDeclarationCache(options),
     command: (outDir, infoFile) => [
       process.execPath, tsc, "-p", "tsconfig.build.json", "--emitDeclarationOnly", "--outDir", outDir,
       ...(infoFile === undefined ? [] : ["--incremental", "--tsBuildInfoFile", infoFile]),
