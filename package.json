@@ -89,7 +89,7 @@
     "proof:dist": "node scripts/smoke-verified-kernels.mjs",
     "benchmark:verification": "node scripts/benchmark-verification.mjs",
     "build": "bun run proof:artifact && node scripts/build-dist.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile .tsc-cache/typecheck.tsbuildinfo",
     "test:pi1": "bun run build && vitest run tests/pi1-sdk.test.ts tests/pi1-public-contract.test.ts tests/pi110-compaction-contract.test.ts",
     "test:jev:live": "PI_FABRIC_JEV_LIVE=1 vitest run tests/jev-live.test.ts",
     "test:jev:dist": "node scripts/smoke-jev.mjs",
