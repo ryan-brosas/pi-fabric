@@ -323,14 +323,14 @@ export class DaemonIndexDb {
       let removed = 0;
       if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
         const res = this.#db
-          .prepare(`DELETE FROM conversations WHERE status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
+          .prepare(`DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
           .run(now - maxAgeMs);
         removed += Number(res.changes ?? 0);
       }
       const res = this.#db
         .prepare(
           `DELETE FROM conversations WHERE id IN (
-            SELECT id FROM conversations WHERE status IN ${TERMINAL_STATUSES_SQL}
+            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
             ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
           )`,
         )

@@ -149,6 +149,26 @@ describe("Shared sharded pi-durable daemon", () => {
     });
     expect(badAuthErr).toContain("Invalid daemon authentication token");
 
+    const ownerJson = JSON.parse(fs.readFileSync(server.paths.ownerPath, "utf8")) as { token: string };
+    const sameLengthWrong = (ownerJson.token[0] === "0" ? "1" : "0") + ownerJson.token.slice(1);
+    const sameLenErr = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection(server.paths.socketPath);
+      const dec = new NdjsonDecoder();
+      sock.on("connect", () => {
+        sock.write(encodeWireMessage({ type: "req", id: 1, method: "hello", params: { token: sameLengthWrong, protocolVersion: 1 } }));
+      });
+      sock.on("data", (chunk) => {
+        for (const msg of dec.push(chunk)) {
+          if (msg.type === "res") {
+            sock.destroy();
+            resolve(msg.ok ? "ok" : (msg.error?.message ?? "err"));
+          }
+        }
+      });
+      sock.on("error", reject);
+    });
+    expect(sameLenErr).toContain("Invalid daemon authentication token");
+
     // 2. Create 5 conversations across shards (shardSoftLimit = 2, maxShards = 4).
     const createdIds: string[] = [];
     for (let i = 0; i < 5; i++) {
@@ -1000,11 +1020,16 @@ describe("Shared sharded pi-durable daemon", () => {
     cleanups.push(() => db.close());
 
     const base = 1_700_000_000_000;
-    const makeRow = (id: string, status: "running" | "waiting" | "completed" | "failed" | "stopped", updatedAt: number) => ({
+    const makeRow = (
+      id: string,
+      status: "running" | "waiting" | "completed" | "failed" | "stopped",
+      updatedAt: number,
+      kind: "agent" | "session" | "actor" = "agent",
+    ) => ({
       id,
       shardId: 0,
       durableId: id,
-      kind: "agent" as const,
+      kind,
       name: id,
       cwd: dbDir,
       status,
@@ -1018,6 +1043,8 @@ describe("Shared sharded pi-durable daemon", () => {
 
     db.upsert(makeRow("active-run", "running", base));
     db.upsert(makeRow("active-wait", "waiting", base + 1));
+    db.upsert(makeRow("kept-session", "stopped", base + 1, "session"));
+    db.upsert(makeRow("kept-actor", "failed", base + 1, "actor"));
     db.upsert(makeRow("done-old", "completed", base + 2));
     db.upsert(makeRow("fail-mid", "failed", base + 3));
     db.upsert(makeRow("stop-new", "stopped", base + 4));
@@ -1026,6 +1053,8 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(pruned).toBe(2);
     expect(db.get("active-run")?.status).toBe("running");
     expect(db.get("active-wait")?.status).toBe("waiting");
+    expect(db.get("kept-session")?.status).toBe("stopped");
+    expect(db.get("kept-actor")?.status).toBe("failed");
     expect(db.get("stop-new")?.status).toBe("stopped");
     expect(db.get("done-old")).toBeUndefined();
     expect(db.get("fail-mid")).toBeUndefined();
@@ -1035,5 +1064,7 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(db.get("stop-new")).toBeUndefined();
     expect(db.get("active-run")?.status).toBe("running");
     expect(db.get("active-wait")?.status).toBe("waiting");
+    expect(db.get("kept-session")?.status).toBe("stopped");
+    expect(db.get("kept-actor")?.status).toBe("failed");
   });
 });

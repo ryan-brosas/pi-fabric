@@ -1432,7 +1432,17 @@ export class FabricDaemonServer {
           return;
         case "conversation.continue": {
           const { shard, summary } = await this.#shardForConversation(String(params.conversationId ?? ""));
-          replyOk(await shard.continueConversation(summary.id));
+          const previousStatus = summary.status;
+          this.#lastSettlement.delete(summary.id);
+          this.#indexDb.patch(summary.id, { status: "running", updatedAt: Date.now() });
+          this.#stepIdle({ type: "RunStart" });
+          try {
+            replyOk(await shard.continueConversation(summary.id));
+          } catch (error) {
+            this.#indexDb.patch(summary.id, { status: previousStatus, updatedAt: Date.now() });
+            this.#stepIdle({ type: "RunEnd" });
+            throw error;
+          }
           return;
         }
         case "conversation.wait": {

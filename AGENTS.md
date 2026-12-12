@@ -136,4 +136,4 @@ lockfile.
 
 Use conventional commits (<= 100 char header): `feat(scope): ...`,
 `fix(scope): ...`, `chore(release): <version>` for version bumps. Verify a
-branch range with `PI_TEST_BASE=main bun run lint:commits`.
+branch range with `PI_TEST_BASE=origin/main bun run lint:commits`.
