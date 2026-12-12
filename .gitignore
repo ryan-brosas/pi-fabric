@@ -3,6 +3,8 @@ dist/
 .dist-build-*/
 .dist-old-*/
 .native-cache/
+.tsc-cache/
+.dts-cache/
 coverage/
 .pi/fabric-runs/
 .pi/fabric/mesh/
