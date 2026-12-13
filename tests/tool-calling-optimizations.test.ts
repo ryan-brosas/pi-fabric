@@ -169,7 +169,7 @@ describe("Safe read-only bash & direct-exec parsers", () => {
     }
   });
 
-  it("validates .git HEAD/index freshness for safe git bash speculation", async () => {
+  it("validates .git HEAD/index, branch ref, and worktree freshness for safe git bash speculation", async () => {
     const dir = makeTempDir("fabric-git-fresh-");
     execFileSync("git", ["init", "-q"], { cwd: dir });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
@@ -182,10 +182,53 @@ describe("Safe read-only bash & direct-exec parsers", () => {
     expect(checker).toBeDefined();
     expect(checker!()).toBe(true);
 
-    // Staging a new file updates .git/index -> must invalidate speculation!
+    // Unstaged pathspec diff checker invalidates when the target file changes.
+    const diffChecker = createFreshnessChecker("pi.bash", { command: "git diff a.txt" }, dir);
+    expect(diffChecker).toBeDefined();
+    expect(diffChecker!()).toBe(true);
+    fs.writeFileSync(path.join(dir, "a.txt"), "v1-edit\n");
+    expect(diffChecker!()).toBe(false);
+    fs.writeFileSync(path.join(dir, "a.txt"), "v1\n");
+
+    // Same-branch commit updates the symbolic ref file -> invalidates git log checker!
+    const logChecker = createFreshnessChecker("pi.bash", { command: 'git log --grep="init" -n 1' }, dir);
+    expect(logChecker).toBeDefined();
+    expect(logChecker!()).toBe(true);
+
+    // Staging + committing a new file updates .git/index and branch ref -> invalidates checkers!
     fs.writeFileSync(path.join(dir, "b.txt"), "v2\n");
     execFileSync("git", ["add", "b.txt"], { cwd: dir });
     expect(checker!()).toBe(false);
+    execFileSync("git", ["commit", "-q", "-m", "second"], { cwd: dir });
+    expect(logChecker!()).toBe(false);
+  });
+
+  it("allows safely quoted non-metachar args and --flag=value in safe-bash while blocking injection", () => {
+    expect(parseSafeReadOnlyBashCommand('git log --grep="fix bug" -n 5')).toEqual({
+      bin: "git",
+      args: ["log", "--grep=fix bug", "-n", "5"],
+      kind: "git-read",
+    });
+    expect(parseSafeReadOnlyBashCommand("git log --format=%H")).toEqual({
+      bin: "git",
+      args: ["log", "--format=%H"],
+      kind: "git-read",
+    });
+    expect(parseSafeReadOnlyBashCommand("git status --porcelain=v1")).toEqual({
+      bin: "git",
+      args: ["status", "--porcelain=v1"],
+      kind: "git-read",
+    });
+    for (const cmd of [
+      'git log --grep="$(whoami)"',
+      'git log --grep="a; rm -rf /"',
+      'git log --unterminated="abc',
+      "FOO=1 git status",
+      "git diff --ext-diff",
+    ]) {
+      expect(parseSafeReadOnlyBashCommand(cmd), cmd).toBeUndefined();
+    }
+    expect(parseDirectExecCommand("git log 'a b'")).toBeUndefined();
   });
 });
 
@@ -225,6 +268,44 @@ describe("Zero-VM forward bypass", () => {
     ).toMatchObject({
       kind: "single",
       call: { ref: "pi.write", args: { path: "out.txt", content: "hello" } },
+    });
+    expect(
+      detectZeroVmPlan('return await pi.grep("class Foo", "src" as string);'),
+    ).toMatchObject({
+      kind: "single",
+      call: { ref: "pi.grep", args: { pattern: "class Foo", path: "src" } },
+    });
+    expect(
+      detectZeroVmPlan('return await pi.bash("git status", { settle: false });'),
+    ).toMatchObject({
+      kind: "single",
+      call: { ref: "pi.bash", args: { command: "git status" } },
+    });
+    expect(
+      detectZeroVmPlan('return { a: await pi.read("a.ts"), b: await pi.read("b.ts") };'),
+    ).toMatchObject({
+      kind: "seq_object",
+      calls: [
+        { ref: "pi.read", args: { path: "a.ts" } },
+        { ref: "pi.read", args: { path: "b.ts" } },
+      ],
+      propertyMap: [
+        { key: "a", index: 0 },
+        { key: "b", index: 1 },
+      ],
+    });
+    expect(
+      detectZeroVmPlan('const a = await pi.read("a.ts"); const b = await pi.read("b.ts"); return { b, a };'),
+    ).toMatchObject({
+      kind: "seq_object",
+      calls: [
+        { ref: "pi.read", args: { path: "a.ts" } },
+        { ref: "pi.read", args: { path: "b.ts" } },
+      ],
+      propertyMap: [
+        { key: "b", index: 1 },
+        { key: "a", index: 0 },
+      ],
     });
   });
 
@@ -307,6 +388,41 @@ describe("Zero-VM forward bypass", () => {
       expect(res.success).toBe(true);
       expect(res.value).toEqual({ a: "content:one.ts", b: "content:two.ts" });
       expect(calls).toHaveLength(2);
+
+      // Sequential object plan executes strictly in order.
+      calls.length = 0;
+      const seqRes = await service.execute({
+        code: 'const first = await pi.read("first.ts"); const second = await pi.read("second.ts"); return { second, first };',
+        signal: undefined,
+        parentToolCallId: "tc_zvm_seq",
+        context,
+        onPartial() {},
+      });
+      expect(seqRes.success).toBe(true);
+      expect(seqRes.value).toEqual({ second: "content:second.ts", first: "content:first.ts" });
+      expect(calls.map((c) => c.args.path)).toEqual(["first.ts", "second.ts"]);
+
+      // Non-forwarding complex TS still runs through tsc precompile cache (dedup + in-flight join + LRU reuse).
+      const guestSpy = vi.spyOn(registry, "guestTypeSources");
+      const complexCode = 'const x = await pi.read("one.ts"); return `${x}:ok`;';
+      service.precompileCode("pre_1", complexCode, context);
+      service.precompileCode("pre_1_dup", complexCode, context);
+      const joined = await service.execute({
+        code: complexCode,
+        signal: undefined,
+        parentToolCallId: "pre_late_join",
+        context,
+        onPartial() {},
+      });
+      expect(joined.success).toBe(true);
+      expect(joined.value).toBe("content:one.ts:ok");
+      expect(guestSpy).toHaveBeenCalledTimes(1);
+
+      // Zero-VM bypassable code skips precompilation altogether.
+      const beforeSkip = guestSpy.mock.calls.length;
+      service.precompileCode("pre_zvm_skip", 'return await pi.read("skip.ts");', context);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(guestSpy.mock.calls.length).toBe(beforeSkip);
 
       // Missing required schema field fails validation (bails out of zero-VM bypass cleanly).
       const missingReq = await service.execute({

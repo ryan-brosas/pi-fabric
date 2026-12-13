@@ -153,4 +153,18 @@ describe("FabricSpeculationStore", () => {
     store.reset();
     expect(store.stats().pending).toBe(0);
   });
+
+  it("counts active #serving entries toward maxConcurrent while awaiting tryServe", async () => {
+    const store = new FabricSpeculationStore({ maxConcurrent: 1, maxEntries: 4, entryTtlMs: 60_000 });
+    const call = deferred<string>();
+    expect(store.launch("tc1", "pi.read", { path: "a.ts" }, () => call.promise, undefined, {}, "b1")).toBe(true);
+    const serving = store.tryServe("tc1", "pi.read", { path: "a.ts" }, "b1");
+    // Entry moved from #entries to #serving and is still awaited -> blocks second concurrent launch.
+    expect(store.launch("tc1", "pi.read", { path: "b.ts" }, () => Promise.resolve("y"), undefined, {}, "b1")).toBe(false);
+    expect(store.stats().skipped).toBe(1);
+    call.resolve("done");
+    expect(await serving).toEqual({ hit: true, value: "done", replay: {} });
+    // After settlement, slot is freed.
+    expect(store.launch("tc1", "pi.read", { path: "b.ts" }, () => Promise.resolve("y"), undefined, {}, "b1")).toBe(true);
+  });
 });
