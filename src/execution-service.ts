@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NativeCodemodeProvider, validateScriptStore } from "./native-codemode.js";
 import { nativeMcpIdentity } from "./core/native-mcp-identity.js";
 import { providerHumanWait } from "./verified/execution.js";
@@ -319,8 +320,10 @@ const fenceFreeAction = (action: ResolvedFabricAction): boolean =>
 
 import type { FabricTypeError, FabricTypeCheckResult } from "./runtime/type-checker.js";
 
+const MAX_PRECOMPILE_CACHE_ENTRIES = 8;
+
 interface PrecompiledProgramEntry {
-  toolCallId: string;
+  cacheKey: string;
   code: string;
   runtimeKind: string;
   fullCodeMode: boolean;
@@ -343,7 +346,8 @@ const nativeProviders = new WeakMap<ActionRegistry, NativeCodemodeProvider>();
 export class FabricExecutionService {
   #runtime: FabricKernelRuntime | undefined;
   #runtimeKind: string | undefined;
-  #precompiled: PrecompiledProgramEntry | undefined;
+  readonly #precompileCache = new Map<string, PrecompiledProgramEntry>();
+  #precompileInFlight: { key: string; promise: Promise<PrecompiledProgramEntry | undefined> } | undefined;
   #prewarmInFlight: Promise<void> | undefined;
   #capabilityView: FabricCommittedCapabilityView | undefined;
   #emitEvent: ((channel: string, data: unknown) => void) | undefined;
@@ -474,6 +478,43 @@ export class FabricExecutionService {
     this.#prewarmInFlight = task;
   }
 
+  #buildPrecompileKey(params: {
+    code: string;
+    runtimeKind: string;
+    fullCodeMode: boolean;
+    codemodeProfile: "additive" | "native";
+    typeCheckMode: "full" | "fast";
+    unavailable: readonly string[];
+    cwd: string;
+    coreOverrideNames: readonly string[];
+  }): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          params.code,
+          params.runtimeKind,
+          params.fullCodeMode,
+          params.codemodeProfile,
+          params.typeCheckMode,
+          [...params.unavailable].sort(),
+          params.cwd,
+          this.#capabilityView ? `${this.#capabilityView.id}:${this.#capabilityView.digest}` : "",
+          [...params.coreOverrideNames].sort(),
+        ]),
+      )
+      .digest("hex");
+  }
+
+  #touchPrecompileCache(key: string, entry: PrecompiledProgramEntry): void {
+    this.#precompileCache.delete(key);
+    this.#precompileCache.set(key, entry);
+    while (this.#precompileCache.size > MAX_PRECOMPILE_CACHE_ENTRIES) {
+      const oldest = this.#precompileCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.#precompileCache.delete(oldest);
+    }
+  }
+
   /**
    * Pre-compile a completed `fabric_exec` program on `toolcall_end` (while
    * trailing tokens or sibling tool calls stream before `message_end`).
@@ -485,56 +526,113 @@ export class FabricExecutionService {
     const effectiveFullCodeMode = this.config.fullCodeMode || enforce;
     const codemodeProfile = this.config.executor.codemodeProfile;
     const typeCheckMode = this.config.executor.typeCheck;
-    void (async () => {
-      let runtime = this.#runtimeKind === runtimeKind ? this.#runtime : undefined;
-      if (!runtime) {
-        const { TypeScriptKernelRuntime } = await import("./runtime/typescript-kernel.js");
-        runtime = new TypeScriptKernelRuntime(enforce ? "quickjs" : this.config.executor.runtime, { standby: true });
-        this.#runtime = runtime;
-        this.#runtimeKind = runtimeKind;
-      }
-      const unavailable = this.registry.unavailableProviders().map((entry) => entry.name);
-      const coreOverrides = this.capturedTools?.list().map((entry) => ({
-        name: entry.name, inputSchema: entry.definition.parameters,
-      })) ?? [];
-      const guestTypeSources = await this.registry.guestTypeSources({
-        cwd: context.cwd,
-        signal: undefined,
-        parentToolCallId: toolCallId,
-        nestedToolCallId: `${toolCallId}_precompile`,
-        extensionContext: context,
-        update() {},
-        ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
-      }, { code: sourceCode });
-      const providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
-      const { code: preparedCode, checked } = (runtime as TypeScriptKernelRuntime).prepare(
-        sourceCode,
-        effectiveFullCodeMode,
-        unavailable,
-        guestTypeSources,
-        coreOverrides,
-        false,
-        codemodeProfile,
-        typeCheckMode,
-      );
-      this.#precompiled = {
-        toolCallId,
-        code: sourceCode,
-        runtimeKind,
-        fullCodeMode: effectiveFullCodeMode,
-        codemodeProfile,
-        typeCheckMode,
-        preparedCode,
-        checked,
-        guestTypeSources,
-        providerGlobals,
-      };
-    })().catch(() => undefined);
+    const unavailable = this.registry.unavailableProviders().map((entry) => entry.name);
+    const coreOverrides = this.capturedTools?.list().map((entry) => ({
+      name: entry.name, inputSchema: entry.definition.parameters,
+    })) ?? [];
+    const cacheKey = this.#buildPrecompileKey({
+      code: sourceCode,
+      runtimeKind,
+      fullCodeMode: effectiveFullCodeMode,
+      codemodeProfile,
+      typeCheckMode,
+      unavailable,
+      cwd: context.cwd,
+      coreOverrideNames: coreOverrides.map((entry) => entry.name),
+    });
+    if (this.#precompileCache.has(cacheKey) || this.#precompileInFlight?.key === cacheKey) return;
+
+    const inFlight: { key: string; promise: Promise<PrecompiledProgramEntry | undefined> } = {
+      key: cacheKey,
+      promise: (async (): Promise<PrecompiledProgramEntry | undefined> => {
+        if (this.config.executor.zeroVmBypass !== false && codemodeProfile === "additive") {
+          const piToolCanonicalFields = Object.fromEntries(
+            coreOverrides
+              .filter((entry) => PI_CORE_TOOL_NAME_SET.has(entry.name))
+              .map((entry) => [entry.name, Object.keys((entry.inputSchema as { properties?: object }).properties ?? {})]),
+          );
+          const prelimGlobals = this.registry.providerGlobals({
+            cwd: context.cwd,
+            signal: undefined,
+            parentToolCallId: toolCallId,
+            nestedToolCallId: `${toolCallId}_precompile_zvm`,
+            extensionContext: context,
+            update() {},
+            ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+          });
+          const unavailableSet = new Set(unavailable);
+          if (!effectiveFullCodeMode) {
+            unavailableSet.add("pi");
+            unavailableSet.add("extensions");
+          }
+          const { detectZeroVmPlan } = await loadZeroVmBypass();
+          if (
+            detectZeroVmPlan(sourceCode, {
+              unavailableProviders: unavailableSet,
+              providerGlobals: prelimGlobals,
+              piToolCanonicalFields,
+            })
+          ) {
+            return undefined;
+          }
+        }
+        let runtime = this.#runtimeKind === runtimeKind ? this.#runtime : undefined;
+        if (!runtime) {
+          const { TypeScriptKernelRuntime } = await import("./runtime/typescript-kernel.js");
+          runtime = new TypeScriptKernelRuntime(enforce ? "quickjs" : this.config.executor.runtime, { standby: true });
+          if (this.#runtime && this.#runtime !== runtime) {
+            (this.#runtime as { dispose?(): void }).dispose?.();
+          }
+          this.#runtime = runtime;
+          this.#runtimeKind = runtimeKind;
+        }
+        const guestTypeSources = await this.registry.guestTypeSources({
+          cwd: context.cwd,
+          signal: undefined,
+          parentToolCallId: toolCallId,
+          nestedToolCallId: `${toolCallId}_precompile`,
+          extensionContext: context,
+          update() {},
+          ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+        }, { code: sourceCode });
+        const providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
+        const { code: preparedCode, checked } = (runtime as TypeScriptKernelRuntime).prepare(
+          sourceCode,
+          effectiveFullCodeMode,
+          unavailable,
+          guestTypeSources,
+          coreOverrides,
+          false,
+          codemodeProfile,
+          typeCheckMode,
+        );
+        const entry: PrecompiledProgramEntry = {
+          cacheKey,
+          code: sourceCode,
+          runtimeKind,
+          fullCodeMode: effectiveFullCodeMode,
+          codemodeProfile,
+          typeCheckMode,
+          preparedCode,
+          checked,
+          guestTypeSources,
+          providerGlobals,
+        };
+        this.#touchPrecompileCache(cacheKey, entry);
+        return entry;
+      })()
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.#precompileInFlight === inFlight) this.#precompileInFlight = undefined;
+        }),
+    };
+    this.#precompileInFlight = inFlight;
   }
 
   /** Dispose standby runtime workers/contexts cleanly on session reset/shutdown. */
   dispose(): void {
-    this.#precompiled = undefined;
+    this.#precompileCache.clear();
+    this.#precompileInFlight = undefined;
     (this.#runtime as { dispose?(): void } | undefined)?.dispose?.();
   }
 
@@ -658,7 +756,6 @@ export class FabricExecutionService {
       });
       if (candidate) {
         const calls = candidate.kind === "single" ? [candidate.call] : candidate.calls;
-        let validForBypass = true;
         const probeCtx = {
           cwd: options.context.cwd,
           signal: options.signal,
@@ -668,38 +765,42 @@ export class FabricExecutionService {
           update() {},
           ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
         };
-        for (const call of calls) {
-          try {
-            const desc = await this.registry.describe(call.ref, probeCtx);
-            const effSchema = effectiveInputSchema(desc.ref, desc.inputSchema) as Record<string, unknown>;
-            if (validationMessage(effSchema, call.args) !== undefined) {
-              validForBypass = false;
-              break;
+        const validations = await Promise.all(
+          calls.map(async (call) => {
+            try {
+              const desc = await this.registry.describe(call.ref, probeCtx);
+              const effSchema = effectiveInputSchema(desc.ref, desc.inputSchema) as Record<string, unknown>;
+              return validationMessage(effSchema, call.args) === undefined;
+            } catch {
+              return false;
             }
-          } catch {
-            validForBypass = false;
-            break;
-          }
-        }
-        if (validForBypass) {
+          }),
+        );
+        if (validations.every(Boolean)) {
           zeroVmPlan = candidate;
           providerGlobals = prelimGlobals;
         }
       }
     }
     if (!python && !zeroVmPlan) {
-      // Reuse pre-compiled result from `toolcall_end` when identical, otherwise compile now.
-      const pre = this.#precompiled;
-      if (
-        pre &&
-        pre.toolCallId === options.parentToolCallId &&
-        pre.code === options.code &&
-        pre.runtimeKind === runtimeKind &&
-        pre.fullCodeMode === effectiveFullCodeMode &&
-        pre.codemodeProfile === codemodeProfile &&
-        pre.typeCheckMode === this.config.executor.typeCheck
-      ) {
-        this.#precompiled = undefined;
+      // Reuse pre-compiled result from `toolcall_end` cache or join an in-flight precompile.
+      const unavailableNames = [...unavailable.keys()];
+      const precompileKey = this.#buildPrecompileKey({
+        code: options.code,
+        runtimeKind,
+        fullCodeMode: effectiveFullCodeMode,
+        codemodeProfile,
+        typeCheckMode: this.config.executor.typeCheck,
+        unavailable: unavailableNames,
+        cwd: options.context.cwd,
+        coreOverrideNames: coreOverrides.map((entry) => entry.name),
+      });
+      let pre = this.#precompileCache.get(precompileKey);
+      if (!pre && this.#precompileInFlight?.key === precompileKey) {
+        pre = await this.#precompileInFlight.promise;
+      }
+      if (pre) {
+        this.#touchPrecompileCache(precompileKey, pre);
         guestTypeSources = pre.guestTypeSources;
         providerGlobals = pre.providerGlobals;
         code = pre.preparedCode;
@@ -720,7 +821,7 @@ export class FabricExecutionService {
         ({ code, checked } = (runtime as TypeScriptKernelRuntime).prepare(
           options.code,
           effectiveFullCodeMode,
-          [...unavailable.keys()],
+          unavailableNames,
           guestTypeSources,
           coreOverrides,
           false,
@@ -1107,11 +1208,18 @@ export class FabricExecutionService {
         .map(provider => this.registry.list({provider, limit: 1_000}, context)))).flat();
       const refs = new Set(actions.map(action => action.ref));
       // Host registrations beyond the Fabric discovery page remain reachable.
+      const missingRefs: string[] = [];
       for (const definition of definitions) {
         const ref = nativeToolRef(definition, nativeMcpIdentity);
         if (refs.has(ref)) continue;
         refs.add(ref);
-        try { actions.push(await this.registry.describe(ref, context)); } catch { /* hidden or unavailable */ }
+        missingRefs.push(ref);
+      }
+      const describedMissing = await Promise.all(
+        missingRefs.map((ref) => this.registry.describe(ref, context).catch(() => undefined)),
+      );
+      for (const action of describedMissing) {
+        if (action) actions.push(action);
       }
       // Registered host definitions may resolve to Pi-owned MCP actions even
       // when pi/extensions list no actions. Resolve them before the fallback
@@ -1385,7 +1493,13 @@ export class FabricExecutionService {
           } else if (plan.kind === "all") {
             value = await Promise.all(plan.calls.map(runOne));
           } else {
-            const values = await Promise.all(plan.calls.map(runOne));
+            let values: unknown[];
+            if (plan.kind === "all_object") {
+              values = await Promise.all(plan.calls.map(runOne));
+            } else {
+              values = [];
+              for (const call of plan.calls) values.push(await runOne(call));
+            }
             const resultObj: Record<string, unknown> = {};
             for (const { key, index } of plan.propertyMap) {
               resultObj[key] = values[index];
