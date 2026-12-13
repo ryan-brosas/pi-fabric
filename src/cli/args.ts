@@ -5,7 +5,17 @@ import type { FabricThinking } from "../thinking.js";
 export type CliMode = "tui" | "text" | "json" | "rpc" | "compat-pi";
 
 export interface ParsedFabricCliArgs {
-  subcommand?: "mesh" | "decisions" | "daemon" | "attach" | "help" | "version";
+  subcommand?:
+    | "mesh"
+    | "decisions"
+    | "daemon"
+    | "attach"
+    | "doctor"
+    | "status"
+    | "programs"
+    | "memory"
+    | "help"
+    | "version";
   subcommandArgv: string[];
   mode?: "text" | "json" | "rpc";
   print: boolean;
@@ -48,7 +58,7 @@ const VALID_THINKING = new Set<FabricThinking>([
   "max",
 ]);
 
-const SUBCOMMANDS = new Set(["mesh", "decisions", "daemon", "attach"]);
+const SUBCOMMANDS = new Set(["mesh", "decisions", "daemon", "attach", "doctor", "status", "programs", "memory"]);
 
 export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
   const result: ParsedFabricCliArgs = {
@@ -68,8 +78,8 @@ export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
   };
 
   const first = argv[0];
-  if (first === "mesh" || first === "decisions" || first === "daemon" || first === "attach") {
-    result.subcommand = first;
+  if (first && SUBCOMMANDS.has(first)) {
+    result.subcommand = first as Exclude<ParsedFabricCliArgs["subcommand"], undefined>;
     result.subcommandArgv = argv.slice(1);
     return result;
   }
@@ -304,6 +314,10 @@ export function formatCliUsage(): string {
     "  attach <conversation-id>                  Attach the lightweight TUI to a running daemon conversation",
     "  mesh <subcommand>                         Inspect or publish to the Fabric project mesh",
     "  decisions <subcommand>                    Manage routed human decisions",
+    "  doctor                                    Check runtime, SQLite FTS5, config, and daemon readiness",
+    "  status                                    Show daemon, program store, and memory index overview",
+    "  programs <list|show>                      Inspect saved Fabric programs across scopes",
+    "  memory <status|observations>              Inspect memory FTS index and saved observations",
     "  auth | config | install | update | mcp    Forwarded directly to Pi's CLI",
     "",
     "Interactive Mode (default in a TTY):",

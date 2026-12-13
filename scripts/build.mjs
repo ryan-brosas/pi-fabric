@@ -89,6 +89,7 @@ const lazyEntryPoints = [
   "src/cli/daemon.ts",
   "src/cli/headless.ts",
   "src/cli/tui.ts",
+  "src/cli/inspect.ts",
   "src/cli/compat-pi.ts",
   "src/cli/host/client.ts",
   "src/cli/host/server.ts",

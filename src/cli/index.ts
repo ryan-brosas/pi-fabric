@@ -13,8 +13,8 @@ import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
  *   actors through the shared sharded `pi-durable` daemon.
  * - `-p` / `--mode text|json|rpc` / piped stdin runs headlessly directly over the
  *   shared daemon socket without importing `@earendil-works/pi-coding-agent`.
- * - `daemon`, `attach`, `--thin-tui`, `mesh`, and `decisions` dispatch to
- *   dedicated lightweight modules.
+ * - `daemon`, `attach`, `--thin-tui`, `mesh`, `decisions`, `doctor`, `status`,
+ *   `programs`, and `memory` dispatch to dedicated lightweight modules.
  */
 type FabricCliCommand = (argv: string[]) => Promise<number>;
 
@@ -22,6 +22,10 @@ const commands: Record<string, () => Promise<FabricCliCommand>> = {
   mesh: async () => (await import("./mesh.js")).runMeshCli,
   decisions: async () => (await import("./decisions.js")).runDecisionsCli,
   daemon: async () => (await import("./daemon.js")).runDaemonCli,
+  doctor: async () => (await import("./inspect.js")).runDoctorCli,
+  status: async () => (await import("./inspect.js")).runStatusCli,
+  programs: async () => (await import("./inspect.js")).runProgramsCli,
+  memory: async () => (await import("./inspect.js")).runMemoryCli,
 };
 
 const PI_PASSTHROUGH_COMMANDS = new Set(["auth", "config", "install", "remove", "update", "list", "mcp"]);
@@ -60,7 +64,7 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     process.stdout.write(`${formatCliUsage()}\n`);
     return 0;
   }
-  if (first === "mesh" || first === "decisions" || first === "daemon") {
+  if (first && Object.hasOwn(commands, first)) {
     const load = commands[first]!;
     return (await load())(argv.slice(1));
   }

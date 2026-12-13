@@ -59,6 +59,7 @@ const lazy = [
   "cli/daemon.js",
   "cli/headless.js",
   "cli/tui.js",
+  "cli/inspect.js",
   "cli/compat-pi.js",
   "cli/host/client.js",
   "cli/host/server.js",
@@ -375,6 +376,7 @@ for (const file of [
   ...staticClosure([join(dist, "cli/daemon.js")]),
   ...staticClosure([join(dist, "cli/headless.js")]),
   ...staticClosure([join(dist, "cli/tui.js")]),
+  ...staticClosure([join(dist, "cli/inspect.js")]),
   ...staticClosure([join(dist, "cli/host/client.js")]),
 ]) {
   if (file === join(dist, "index.js") || readFileSync(file, "utf8").includes("src/fabric-runtime-state.ts")) {
