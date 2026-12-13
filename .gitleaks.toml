@@ -25,3 +25,11 @@ paths = ['''^tests/actor-context-payload\.test\.ts$''']
 regexes = [
   '''token-should-not-persist''',
 ]
+
+[[allowlists]]
+description = "Synthetic redaction test fixtures in security-hardening tests"
+paths = ['''^tests/security-hardening\.test\.ts$''']
+regexes = [
+  '''sk_live_1234567890abcdef''',
+  '''xoxb-123456789012-123456789012''',
+]
