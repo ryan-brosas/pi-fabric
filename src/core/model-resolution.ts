@@ -267,6 +267,48 @@ export const resolveFabricModel = (
   return { kind: "not-found", query };
 };
 
+/**
+ * Resolve every available target in an alias's configured chain in priority order.
+ * Returns `[]` when `query` does not match an alias.
+ */
+export const resolveAliasFailoverTargets = (
+  query: string,
+  options: {
+    aliases: FabricModelAliases;
+    available: readonly FabricModelCandidate[];
+    exclude?: ReadonlySet<string>;
+  },
+): FabricModelCandidate[] => {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return [];
+  const aliasKey = Object.keys(options.aliases).find(
+    (key) => key.toLowerCase() === normalized,
+  );
+  if (aliasKey === undefined) return [];
+  const excluded = new Set(
+    [...(options.exclude ?? [])].map((entry) => entry.trim().toLowerCase()),
+  );
+  const seen = new Set<string>();
+  const targets: FabricModelCandidate[] = [];
+  for (const target of options.aliases[aliasKey]?.targets ?? []) {
+    const separator = target.indexOf("/");
+    if (separator <= 0 || separator === target.length - 1) continue;
+    const provider = target.slice(0, separator).toLowerCase();
+    const id = target.slice(separator + 1).toLowerCase();
+    const match = options.available.find(
+      (model) =>
+        model.provider.toLowerCase() === provider &&
+        model.id.toLowerCase() === id,
+    );
+    if (!match) continue;
+    const key = modelKey(match).toLowerCase();
+    if (excluded.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    targets.push(match);
+  }
+  return targets;
+};
+
 const unavailablePiModelError = (
   query: string,
   registryError: unknown,

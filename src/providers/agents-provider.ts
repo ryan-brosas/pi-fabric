@@ -78,6 +78,7 @@ import {
   FUZZY_RESOLUTION_MARKERS,
   aliasThinking,
   assertExactModelRequest,
+  resolveAliasFailoverTargets,
   resolvePiModelSelector,
   resolveFabricModel,
   type FabricModelCandidate,
@@ -511,6 +512,28 @@ export class AgentsProvider implements FabricProvider {
     return `${resolved.provider}/${resolved.id}`;
   }
 
+  #resolvePiFailoverModels(
+    model: string,
+    resolved: string,
+    context: FabricInvocationContext,
+  ): string[] {
+    let available: FabricModelCandidate[] = [];
+    try {
+      available = context.extensionContext.modelRegistry.getAvailable().map((candidate) => ({
+        provider: String(candidate.provider),
+        id: String(candidate.id),
+        ...(typeof candidate.name === "string" ? { name: candidate.name } : {}),
+      }));
+    } catch {
+      return [];
+    }
+    return resolveAliasFailoverTargets(model, {
+      aliases: this.modelsConfig().aliases,
+      available,
+      exclude: new Set([resolved]),
+    }).map((candidate) => `${candidate.provider}/${candidate.id}`);
+  }
+
   /** Roots for named agent files. Project files load only for a project the host trusts. */
   #agentFileRoots(context: FabricInvocationContext) {
     const trusted = context.extensionContext?.isProjectTrusted;
@@ -564,10 +587,14 @@ export class AgentsProvider implements FabricProvider {
       ? args.thinking
       : aliasThinking(this.modelsConfig().aliases, model);
     const resolved = this.#resolvePiModel(model, context);
+    const fallbackModels = Array.isArray(args.fallbackModels)
+      ? args.fallbackModels
+      : this.#resolvePiFailoverModels(model, resolved, context);
     return {
       ...args,
       ...(thinking ? { thinking } : {}),
       ...(resolved === model ? {} : { model: resolved }),
+      ...(fallbackModels.length > 0 ? { fallbackModels } : {}),
     };
   }
 
@@ -733,7 +760,7 @@ export class AgentsProvider implements FabricProvider {
             runArgs,
             this.#applySeed(
               runArgs,
-              runRequest(this.#resolvePiModelArgs(runArgs, context), context, this.manager, this.modelsConfig()),
+              runRequest(this.#resolvePiModelArgs({ ...runArgs, autoQueue: false }, context), context, this.manager, this.modelsConfig()),
               context,
             ),
             context,
@@ -1108,6 +1135,25 @@ export class AgentsProvider implements FabricProvider {
         return this.residency?.hasAgent(id)
           ? this.residency.cleanupAgent(id, args.deleteBranch === true)
           : this.manager.cleanup(id, args.deleteBranch === true);
+      }
+      case "diff": {
+        const id = String(args.id);
+        return this.manager.diffWorktree(id, {
+          ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+          ...(Array.isArray(args.files) ? { files: args.files as string[] } : {}),
+        });
+      }
+      case "merge": {
+        const id = String(args.id);
+        return this.manager.mergeWorktree(id, {
+          ...(args.strategy === "ff-only" || args.strategy === "merge" || args.strategy === "squash"
+            ? { strategy: args.strategy }
+            : {}),
+          ...(typeof args.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+          ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
+          ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
+          ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
+        });
       }
       case "create": {
         await this.manager.ensureRunnerModules?.(

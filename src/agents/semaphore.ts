@@ -13,6 +13,14 @@ export class Semaphore {
     if (!Number.isInteger(limit) || limit < 1) throw new Error("Semaphore limit must be positive");
   }
 
+  get active(): number {
+    return this.#active;
+  }
+
+  get isAtCapacity(): boolean {
+    return this.#active >= this.limit;
+  }
+
   acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) return Promise.reject(new Error("Operation aborted"));
     if (this.#active < this.limit) {

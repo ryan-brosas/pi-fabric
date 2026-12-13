@@ -5,6 +5,7 @@ import {
   aliasThinking,
   assertExactModelRequest,
   normalizeModelAliases,
+  resolveAliasFailoverTargets,
   resolveAvailablePiModel,
   resolveExactAvailablePiModel,
   resolvePiModelSelector,
@@ -457,5 +458,21 @@ describe("resolveFabricModel", () => {
       query: "anything",
     });
     expect(resolveFabricModel("   ", options())).toEqual({ kind: "not-found", query: "   " });
+  });
+
+  it("returns ordered failover targets for configured aliases", () => {
+    const aliases = normalizeModelAliases({
+      fast: ["cohere/command-r", "openai/gpt-5-mini", "google/gemini-2.5-flash", "openai/gpt-5-mini"],
+    });
+    expect(
+      resolveAliasFailoverTargets("fast", {
+        aliases,
+        available: AVAILABLE,
+        exclude: new Set(["openai/gpt-5-mini"]),
+      }),
+    ).toEqual([
+      { provider: "google", id: "gemini-2.5-flash", name: "Gemini 2.5 Flash" },
+    ]);
+    expect(resolveAliasFailoverTargets("sonnet", { aliases, available: AVAILABLE })).toEqual([]);
   });
 });

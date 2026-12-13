@@ -104,6 +104,12 @@ const runProperties = {
     maxItems: 32,
     description: "Pi only: confine write/edit to these directories (relative to the child cwd; default the cwd). Shell is refused unless shell: \"unconfined\".",
   },
+  deniedReadRoots: {
+    type: "array",
+    items: { type: "string", maxLength: 4096 },
+    maxItems: 32,
+    description: "Pi only: deny read/grep/find/ls/write/edit access under these paths or directories.",
+  },
   scope: {
     type: "object",
     properties: {
@@ -194,7 +200,12 @@ const spawnSchema = {
     queue: {
       type: "boolean",
       description:
-        "Return a handle with status \"queued\" at once instead of waiting inside this call for a free agents.maxConcurrent slot. The run starts when a slot frees, even after this program ends; wait, status, list, and stop accept the id meanwhile, and stop cancels it without launching. Validation errors still reject the call. Omitted or false keeps the default: spawn waits for a slot.",
+        'Return a handle with status "queued" at once instead of waiting inside this call for a free agents.maxConcurrent slot. The run starts when a slot frees, even after this program ends; wait, status, list, and stop accept the id meanwhile, and stop cancels it without launching. Validation errors still reject the call.',
+    },
+    autoQueue: {
+      type: "boolean",
+      description:
+        'Queue automatically when all agents.maxConcurrent slots are occupied instead of waiting inside agents.spawn. Set false to override agents.autoQueue: true.',
     },
   },
 };
@@ -496,6 +507,39 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
       type: "object",
       properties: {
         id: { type: "string" },
+        deleteBranch: { type: "boolean" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    risk: "write",
+  },
+  {
+    name: "diff",
+    description: "Inspect the git diff stat, patch, and changed/untracked files for an active child worktree",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 500000 },
+        files: { type: "array", items: { type: "string", minLength: 1 } },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    risk: "read",
+  },
+  {
+    name: "merge",
+    description: "Safely merge a settled child agent's committed worktree branch into target HEAD with preflight conflict detection",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        strategy: { type: "string", enum: ["ff-only", "merge", "squash"] },
+        commitMessage: { type: "string", minLength: 1 },
+        dryRun: { type: "boolean" },
+        cleanup: { type: "boolean" },
         deleteBranch: { type: "boolean" },
       },
       required: ["id"],
