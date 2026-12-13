@@ -1453,8 +1453,8 @@ export class FabricRuntimeState {
         onFabricExecStart: (_toolCallId, context) => {
           this.#execution?.prewarmRuntime(context);
         },
-        onFabricExecEnd: (toolCallId, code, context) => {
-          this.#execution?.precompileCode(toolCallId, code, context);
+        onFabricExecEnd: (toolCallId, code, context, strings) => {
+          this.#execution?.precompileCode(toolCallId, code, context, strings);
         },
       },
     );

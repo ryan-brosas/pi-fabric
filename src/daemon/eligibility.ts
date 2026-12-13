@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { resolveAgentDir } from "../core/agent-dir.js";
 import {
   decideSharedDaemonEligibility,
@@ -8,6 +10,26 @@ import { DAEMON_ENV_SHARED, resolveDaemonPaths } from "./protocol.js";
 import { readLiveDaemonOwner } from "./client.js";
 
 export type FabricSharedDaemonMode = "auto" | "always" | "off";
+
+const MAX_ELIGIBILITY_CACHE = 64;
+const thirdPartyProbeCache = new Map<string, { fingerprint: string; requiresFallback: boolean }>();
+
+const statFingerprint = (target: string): string => {
+  try {
+    const st = fs.statSync(target);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "missing";
+  }
+};
+
+const probeFingerprint = (cwd: string, agentDir: string): string =>
+  [
+    statFingerprint(path.join(agentDir, "settings.json")),
+    statFingerprint(path.join(cwd, ".pi", "settings.json")),
+    statFingerprint(path.join(agentDir, "extensions")),
+    statFingerprint(path.join(cwd, ".pi", "extensions")),
+  ].join("|");
 
 export interface SharedDaemonEligibilityInput {
   mode: FabricSharedDaemonMode;
@@ -41,10 +63,29 @@ export function hasThirdPartyPiExtensions(
   agentDir = resolveAgentDir(),
   options?: { bridgePiExtensions?: boolean; isInteractive?: boolean },
 ): boolean {
-  return discoverAndClassifyPiExtensions(cwd, agentDir, {
-    bridgeEnabled: options?.bridgePiExtensions ?? true,
-    isInteractive: options?.isInteractive ?? false,
+  const bridgeEnabled = options?.bridgePiExtensions ?? true;
+  const isInteractive = options?.isInteractive ?? false;
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedAgentDir = path.resolve(agentDir);
+  const key = `${resolvedCwd}\0${resolvedAgentDir}\0${bridgeEnabled ? 1 : 0}\0${isInteractive ? 1 : 0}`;
+  const fingerprint = probeFingerprint(resolvedCwd, resolvedAgentDir);
+  const cached = thirdPartyProbeCache.get(key);
+  if (cached && cached.fingerprint === fingerprint) {
+    thirdPartyProbeCache.delete(key);
+    thirdPartyProbeCache.set(key, cached);
+    return cached.requiresFallback;
+  }
+  const requiresFallback = discoverAndClassifyPiExtensions(cwd, agentDir, {
+    bridgeEnabled,
+    isInteractive,
   }).requiresFallback;
+  thirdPartyProbeCache.set(key, { fingerprint, requiresFallback });
+  while (thirdPartyProbeCache.size > MAX_ELIGIBILITY_CACHE) {
+    const oldest = thirdPartyProbeCache.keys().next().value;
+    if (oldest === undefined) break;
+    thirdPartyProbeCache.delete(oldest);
+  }
+  return requiresFallback;
 }
 
 const readEnvOverride = (): VerifiedDaemonEnvOverride => {

@@ -488,6 +488,7 @@ export class FabricExecutionService {
     unavailable: readonly string[];
     cwd: string;
     coreOverrideNames: readonly string[];
+    strings?: Record<string, string>;
   }): string {
     return createHash("sha256")
       .update(
@@ -501,6 +502,7 @@ export class FabricExecutionService {
           params.cwd,
           this.#capabilityView ? `${this.#capabilityView.id}:${this.#capabilityView.digest}` : "",
           [...params.coreOverrideNames].sort(),
+          params.strings ? Object.entries(params.strings).sort(([a], [b]) => a.localeCompare(b)) : null,
         ]),
       )
       .digest("hex");
@@ -520,7 +522,12 @@ export class FabricExecutionService {
    * Pre-compile a completed `fabric_exec` program on `toolcall_end` (while
    * trailing tokens or sibling tool calls stream before `message_end`).
    */
-  precompileCode(toolCallId: string, sourceCode: string, context: ExtensionContext): void {
+  precompileCode(
+    toolCallId: string,
+    sourceCode: string,
+    context: ExtensionContext,
+    strings?: Record<string, string>,
+  ): void {
     if (this.config.executor.kernel === "python") return;
     const enforce = this.config.schema.mode === "enforce";
     const runtimeKind = `typescript:${enforce ? "quickjs" : this.config.executor.runtime}`;
@@ -540,27 +547,28 @@ export class FabricExecutionService {
       unavailable,
       cwd: context.cwd,
       coreOverrideNames: coreOverrides.map((entry) => entry.name),
+      ...(strings ? { strings } : {}),
     });
     if (this.#precompileCache.has(cacheKey) || this.#precompileInFlight?.key === cacheKey) return;
 
     const inFlight: { key: string; promise: Promise<PrecompiledProgramEntry | undefined> } = {
       key: cacheKey,
       promise: (async (): Promise<PrecompiledProgramEntry | undefined> => {
-        if (this.config.executor.zeroVmBypass !== false && codemodeProfile === "additive") {
+        const prelimGlobals = this.registry.providerGlobals({
+          cwd: context.cwd,
+          signal: undefined,
+          parentToolCallId: toolCallId,
+          nestedToolCallId: `${toolCallId}_precompile_zvm`,
+          extensionContext: context,
+          update() {},
+          ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+        });
+        if (this.config.executor.zeroVmBypass !== false) {
           const piToolCanonicalFields = Object.fromEntries(
             coreOverrides
               .filter((entry) => PI_CORE_TOOL_NAME_SET.has(entry.name))
               .map((entry) => [entry.name, Object.keys((entry.inputSchema as { properties?: object }).properties ?? {})]),
           );
-          const prelimGlobals = this.registry.providerGlobals({
-            cwd: context.cwd,
-            signal: undefined,
-            parentToolCallId: toolCallId,
-            nestedToolCallId: `${toolCallId}_precompile_zvm`,
-            extensionContext: context,
-            update() {},
-            ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
-          });
           const unavailableSet = new Set(unavailable);
           if (!effectiveFullCodeMode) {
             unavailableSet.add("pi");
@@ -569,6 +577,7 @@ export class FabricExecutionService {
           const { detectZeroVmPlan } = await loadZeroVmBypass();
           if (
             detectZeroVmPlan(sourceCode, {
+              ...(strings ? { strings } : {}),
               unavailableProviders: unavailableSet,
               providerGlobals: prelimGlobals,
               piToolCanonicalFields,
@@ -587,26 +596,44 @@ export class FabricExecutionService {
           this.#runtime = runtime;
           this.#runtimeKind = runtimeKind;
         }
-        const guestTypeSources = await this.registry.guestTypeSources({
-          cwd: context.cwd,
-          signal: undefined,
-          parentToolCallId: toolCallId,
-          nestedToolCallId: `${toolCallId}_precompile`,
-          extensionContext: context,
-          update() {},
-          ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
-        }, { code: sourceCode });
-        const providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
-        const { code: preparedCode, checked } = (runtime as TypeScriptKernelRuntime).prepare(
+        const tsRuntime = runtime as TypeScriptKernelRuntime;
+        const fastPrepared = tsRuntime.prepareFast(
           sourceCode,
-          effectiveFullCodeMode,
           unavailable,
-          guestTypeSources,
-          coreOverrides,
+          prelimGlobals,
           false,
           codemodeProfile,
           typeCheckMode,
         );
+        let guestTypeSources: FabricGuestTypeSources = {};
+        let providerGlobals = prelimGlobals;
+        let preparedCode: string;
+        let checked: FabricTypeCheckResult;
+        if (fastPrepared) {
+          preparedCode = fastPrepared.code;
+          checked = fastPrepared.checked;
+        } else {
+          guestTypeSources = await this.registry.guestTypeSources({
+            cwd: context.cwd,
+            signal: undefined,
+            parentToolCallId: toolCallId,
+            nestedToolCallId: `${toolCallId}_precompile`,
+            extensionContext: context,
+            update() {},
+            ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+          }, { code: sourceCode });
+          providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
+          ({ code: preparedCode, checked } = tsRuntime.prepare(
+            sourceCode,
+            effectiveFullCodeMode,
+            unavailable,
+            guestTypeSources,
+            coreOverrides,
+            false,
+            codemodeProfile,
+            typeCheckMode,
+          ));
+        }
         const entry: PrecompiledProgramEntry = {
           cacheKey,
           code: sourceCode,
@@ -731,8 +758,7 @@ export class FabricExecutionService {
     if (
       !python &&
       this.config.executor.zeroVmBypass !== false &&
-      offered === undefined &&
-      codemodeProfile === "additive"
+      offered === undefined
     ) {
       const prelimGlobals = this.registry.providerGlobals({
         cwd: options.context.cwd,
@@ -795,6 +821,7 @@ export class FabricExecutionService {
         unavailable: unavailableNames,
         cwd: options.context.cwd,
         coreOverrideNames: coreOverrides.map((entry) => entry.name),
+        ...(options.strings ? { strings: options.strings } : {}),
       });
       let pre = this.#precompileCache.get(precompileKey);
       if (!pre && this.#precompileInFlight?.key === precompileKey) {
@@ -807,28 +834,52 @@ export class FabricExecutionService {
         code = pre.preparedCode;
         checked = pre.checked;
       } else {
-        // TypeScript alone consumes live schemas as compiler declarations. Python
-        // compiles in CPython; both kernels share authoritative registry validation.
-        guestTypeSources = await this.registry.guestTypeSources({
+        const tsRuntime = runtime as TypeScriptKernelRuntime;
+        const prelimGlobals = this.registry.providerGlobals({
           cwd: options.context.cwd,
           signal: options.signal,
           parentToolCallId: options.parentToolCallId,
-          nestedToolCallId: `${options.parentToolCallId}_typedecls`,
+          nestedToolCallId: `${options.parentToolCallId}_fast_globals`,
           extensionContext: options.context,
           update() {},
           ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
-        }, { code: options.code });
-        providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
-        ({ code, checked } = (runtime as TypeScriptKernelRuntime).prepare(
+        });
+        const fastPrepared = tsRuntime.prepareFast(
           options.code,
-          effectiveFullCodeMode,
           unavailableNames,
-          guestTypeSources,
-          coreOverrides,
+          prelimGlobals,
           false,
           codemodeProfile,
           this.config.executor.typeCheck,
-        ));
+        );
+        if (fastPrepared) {
+          providerGlobals = prelimGlobals;
+          code = fastPrepared.code;
+          checked = fastPrepared.checked;
+        } else {
+          // TypeScript alone consumes live schemas as compiler declarations. Python
+          // compiles in CPython; both kernels share authoritative registry validation.
+          guestTypeSources = await this.registry.guestTypeSources({
+            cwd: options.context.cwd,
+            signal: options.signal,
+            parentToolCallId: options.parentToolCallId,
+            nestedToolCallId: `${options.parentToolCallId}_typedecls`,
+            extensionContext: options.context,
+            update() {},
+            ...(this.#capabilityView ? { capabilityView: this.#capabilityView } : {}),
+          }, { code: options.code });
+          providerGlobals = guestTypeSources.providers?.map((source) => source.provider) ?? [];
+          ({ code, checked } = tsRuntime.prepare(
+            options.code,
+            effectiveFullCodeMode,
+            unavailableNames,
+            guestTypeSources,
+            coreOverrides,
+            false,
+            codemodeProfile,
+            this.config.executor.typeCheck,
+          ));
+        }
       }
     } else if (python) {
       providerGlobals = this.registry.providerGlobals({

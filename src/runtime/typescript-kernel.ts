@@ -7,6 +7,7 @@ import { repairFabricGuestCode } from "./guest-code-repair.js";
 import {
   fastTypeCheckFabricCode,
   prewarmTypeChecker,
+  tryFastTypeCheckFabricCode,
   typeCheckFabricCode,
   wrapFabricGuestCode,
   type FabricTypeCheckResult,
@@ -26,6 +27,32 @@ export class TypeScriptKernelRuntime implements FabricKernelRuntime {
       : runtime === "bun-process"
         ? new BunProcessRuntime(options)
         : new QuickJsRuntime();
+  }
+
+  /**
+   * Prepare guest code without loading dynamic schema declarations when native
+   * mode or fast type stripping applies. Returns undefined if full declarations
+   * are required for TypeScript fallback checking.
+   */
+  prepareFast(
+    source: string,
+    unavailable: string[],
+    providerGlobals: string[],
+    includeTypeCorrectness = false,
+    codemodeProfile: "additive" | "native" = "additive",
+    typeCheckMode: FabricExecutorTypeCheckMode = "full",
+  ): { code: string; checked: FabricTypeCheckResult } | undefined {
+    if (codemodeProfile === "native") {
+      return { code: source, checked: { errors: [], javascript: wrapFabricGuestCode(source) } };
+    }
+    if (typeCheckMode !== "fast" || includeTypeCorrectness) return undefined;
+    const code = repairFabricGuestCode(source);
+    const checked = tryFastTypeCheckFabricCode(code, {
+      unavailableGlobals: unavailable,
+      providerGlobals,
+      includeTypeCorrectness,
+    });
+    return checked ? { code, checked } : undefined;
   }
 
   prepare(

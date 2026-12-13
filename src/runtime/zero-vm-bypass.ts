@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { normalizePiArguments } from "../core/pi-arguments.js";
+import { parseCachedGuestSource } from "./parsed-source.js";
 import { wrapFabricGuestCode } from "./transpile.js";
 
 // Built-in Fabric provider namespaces that dispatch directly to ActionRegistry.invoke()
@@ -337,13 +338,7 @@ export const detectZeroVmPlan = (
   if (code.length > 16_384) return undefined;
   let sf: ts.SourceFile;
   try {
-    sf = ts.createSourceFile(
-      "zero-vm.ts",
-      wrapFabricGuestCode(code),
-      ts.ScriptTarget.ES2022,
-      true,
-      ts.ScriptKind.TS,
-    );
+    sf = parseCachedGuestSource(wrapFabricGuestCode(code), "zero-vm.ts");
   } catch {
     return undefined;
   }

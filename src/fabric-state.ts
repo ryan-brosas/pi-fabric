@@ -19,7 +19,7 @@ import {
   type FabricResultFormat,
   type FabricSchemaMode,
 } from "./config.js";
-import { FabricSessionApprovals } from "./core/approval-controller.js";
+import { FabricSessionApprovals } from "./core/session-approvals.js";
 import { ACTION_POLICY_HOOK_NAME_PATTERN, FabricActionPolicyHooks } from "./core/action-policy-hooks.js";
 import { readChildToolAllowlist } from "./core/child-tool-allowlist.js";
 import { NO_FOREGROUND, resolveForegroundTools, type FabricForegroundResolution } from "./core/foreground-tools.js";

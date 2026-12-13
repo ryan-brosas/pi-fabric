@@ -23,6 +23,31 @@ import type { DaemonWorkspaceCache } from "./repo-index.js";
 const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MUTATING_TOOLS = new Set(["write", "edit", "bash", "powershell", "fabric_exec"]);
 const CONTEXT_FILE_NAMES = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
+const CONTEXT_CACHE_TTL_MS = 5_000;
+const MAX_POLICY_CACHE_ENTRIES = 128;
+
+interface CachedContextFiles {
+  cachedAt: number;
+  files: Array<{ path: string; content: string; mtimeMs: number; size: number }>;
+}
+
+interface CachedSkillCatalog {
+  stats: Array<{ path: string; exists: boolean; mtimeMs: number; size: number }>;
+  xml: string | undefined;
+}
+
+const projectContextCache = new Map<string, CachedContextFiles>();
+const childSkillsCache = new Map<string, CachedSkillCatalog>();
+
+const touchBounded = <K, V>(cache: Map<K, V>, key: K, value: V, limit = MAX_POLICY_CACHE_ENTRIES): void => {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+};
 
 export interface DaemonConversationMeta {
   externalId: string;
@@ -104,7 +129,30 @@ export const DaemonApprovalSignal: SignalToken<DaemonApprovalValue> = defineSign
 /** Load AGENTS.md / CLAUDE.md files walking up from cwd to projectRoot/filesystem root. */
 function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: string; content: string }> {
   if (!cwd) return [];
-  const results: Array<{ path: string; content: string }> = [];
+  const cacheKey = `${path.resolve(cwd)}\0${stopAt ? path.resolve(stopAt) : ""}`;
+  const now = Date.now();
+  const cached = projectContextCache.get(cacheKey);
+  if (cached && now - cached.cachedAt <= CONTEXT_CACHE_TTL_MS) {
+    let valid = true;
+    for (const file of cached.files) {
+      try {
+        const st = fs.statSync(file.path);
+        if (!st.isFile() || st.mtimeMs !== file.mtimeMs || st.size !== file.size) {
+          valid = false;
+          break;
+        }
+      } catch {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      touchBounded(projectContextCache, cacheKey, cached);
+      return cached.files.map(({ path: filePath, content }) => ({ path: filePath, content }));
+    }
+  }
+
+  const results: Array<{ path: string; content: string; mtimeMs: number; size: number }> = [];
   const seen = new Set<string>();
   const resolvedStop = stopAt ? path.resolve(stopAt) : undefined;
   let dir = path.resolve(cwd);
@@ -116,7 +164,12 @@ function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: st
         const stat = fs.statSync(candidate);
         if (!stat.isFile() || stat.size > 256 * 1024) continue;
         seen.add(candidate);
-        results.unshift({ path: candidate, content: fs.readFileSync(candidate, "utf8").trim() });
+        results.unshift({
+          path: candidate,
+          content: fs.readFileSync(candidate, "utf8").trim(),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+        });
         break;
       } catch {
         // Missing or unreadable context file.
@@ -127,7 +180,8 @@ function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: st
     if (parent === dir) break;
     dir = parent;
   }
-  return results;
+  touchBounded(projectContextCache, cacheKey, { cachedAt: now, files: results });
+  return results.map(({ path: filePath, content }) => ({ path: filePath, content }));
 }
 
 /** Escape XML character data inside generated `<available_skills>` blocks. */
@@ -174,12 +228,41 @@ function parseSkillFrontmatter(content: string): { name?: string; description?: 
 
 /** Format explicit child skill catalog into `<available_skills>` section XML. */
 function formatChildSkillsSection(catalog: readonly string[]): string | undefined {
+  if (catalog.length === 0) return undefined;
+  const cacheKey = catalog.join("\0");
+  const cached = childSkillsCache.get(cacheKey);
+  if (cached) {
+    let valid = true;
+    for (const stEntry of cached.stats) {
+      try {
+        const st = fs.statSync(stEntry.path);
+        if (!stEntry.exists || st.mtimeMs !== stEntry.mtimeMs || st.size !== stEntry.size) {
+          valid = false;
+          break;
+        }
+      } catch {
+        if (stEntry.exists) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (valid) {
+      touchBounded(childSkillsCache, cacheKey, cached);
+      return cached.xml;
+    }
+  }
+
+  const stats: CachedSkillCatalog["stats"] = [];
   const entries: Array<{ name: string; description: string; location: string }> = [];
   for (const filePath of catalog) {
     let source: string;
     try {
+      const st = fs.statSync(filePath);
+      stats.push({ path: filePath, exists: true, mtimeMs: st.mtimeMs, size: st.size });
       source = fs.readFileSync(filePath, "utf8");
     } catch {
+      stats.push({ path: filePath, exists: false, mtimeMs: 0, size: 0 });
       continue;
     }
     const meta = parseSkillFrontmatter(source);
@@ -190,18 +273,40 @@ function formatChildSkillsSection(catalog: readonly string[]): string | undefine
       location: filePath,
     });
   }
-  if (entries.length === 0) return undefined;
-  const lines = ["<available_skills>"];
-  for (const entry of entries) {
-    lines.push("  <skill>");
-    lines.push(`    <name>${escapeSkillXml(entry.name)}</name>`);
-    if (entry.description) lines.push(`    <description>${escapeSkillXml(entry.description)}</description>`);
-    lines.push(`    <location>${escapeSkillXml(entry.location)}</location>`);
-    lines.push("  </skill>");
+  let xml: string | undefined;
+  if (entries.length > 0) {
+    const lines = ["<available_skills>"];
+    for (const entry of entries) {
+      lines.push("  <skill>");
+      lines.push(`    <name>${escapeSkillXml(entry.name)}</name>`);
+      if (entry.description) lines.push(`    <description>${escapeSkillXml(entry.description)}</description>`);
+      lines.push(`    <location>${escapeSkillXml(entry.location)}</location>`);
+      lines.push("  </skill>");
+    }
+    lines.push("</available_skills>");
+    xml = lines.join("\n");
   }
-  lines.push("</available_skills>");
-  return lines.join("\n");
+  touchBounded(childSkillsCache, cacheKey, { stats, xml });
+  return xml;
 }
+
+const readFabricMetaCoalesced = <CId>(
+  inFlightMetaSnapshots: Map<string, Promise<DaemonConversationMeta | undefined>>,
+  readSnapshot: (doc: typeof FabricMetaDoc, conversationId: CId, context: never) => Promise<Readonly<JsonObject> | undefined>,
+  conversationId: CId,
+  context: never,
+): Promise<DaemonConversationMeta | undefined> => {
+  const key = String(conversationId);
+  const existing = inFlightMetaSnapshots.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve(readSnapshot(FabricMetaDoc, conversationId, context))
+    .then((raw) => readFabricMeta(raw))
+    .finally(() => {
+      if (inFlightMetaSnapshots.get(key) === promise) inFlightMetaSnapshots.delete(key);
+    });
+  inFlightMetaSnapshots.set(key, promise);
+  return promise;
+};
 
 export interface PolicyExtensionCallbacks {
   onApprovalRequested?: (approval: DaemonPendingApproval) => void;
@@ -216,11 +321,17 @@ export interface PolicyExtensionCallbacks {
  * - Injects `AGENTS.md` / `CLAUDE.md` project context + custom system prompts via sections
  */
 export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks = {}): Extension {
+  const inFlightMetaSnapshots = new Map<string, Promise<DaemonConversationMeta | undefined>>();
   return defineExtension({
     name: "fabric-daemon-policy",
     sections: [
       section("environment", async (input, context) => {
-        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+        const meta = await readFabricMetaCoalesced(
+          inFlightMetaSnapshots,
+          (doc, id, ctx) => input.read.snapshot(doc, id, ctx),
+          input.conversationId,
+          context as never,
+        );
         const cwd = input.agent.cwd ?? meta?.cwd;
         const lines: string[] = [];
         if (cwd) lines.push(`Current working directory: ${cwd}`);
@@ -238,7 +349,12 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
         return lines.length > 0 ? lines.join("\n") : undefined;
       }),
       section("project_context", async (input, context) => {
-        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+        const meta = await readFabricMetaCoalesced(
+          inFlightMetaSnapshots,
+          (doc, id, ctx) => input.read.snapshot(doc, id, ctx),
+          input.conversationId,
+          context as never,
+        );
         // Only inject repo AGENTS.md/CLAUDE.md for interactive sessions unless explicitly requested.
         if (!meta || meta.kind !== "session") return undefined;
         const cwd = input.agent.cwd ?? meta.cwd;
@@ -247,7 +363,12 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
         return files.map((file) => `## ${file.path}\n\n${file.content}`).join("\n\n");
       }),
       section("skills", async (input, context) => {
-        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+        const meta = await readFabricMetaCoalesced(
+          inFlightMetaSnapshots,
+          (doc, id, ctx) => input.read.snapshot(doc, id, ctx),
+          input.conversationId,
+          context as never,
+        );
         if (!meta?.childSkills || meta.childSkills.catalog.length === 0) return undefined;
         return formatChildSkillsSection(meta.childSkills.catalog);
       }),

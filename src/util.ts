@@ -89,8 +89,14 @@ const INLINE_ENV_ASSIGN = /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|
 const INLINE_CLI_FLAG = /(--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|cookie))(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi;
 const INLINE_URL_CREDS = /(https?:\/\/)[^\s/:@]+:[^\s/@]+@/gi;
 
-export const redactInlineSecrets = (value: string): string =>
-  value
+// Combined quick pre-check matching any trigger for the 8 inline patterns below
+// so ordinary text skips 8 regex allocations/scans in a single test.
+const INLINE_SECRET_HINT =
+  /bearer\s|basic\s|-----begin\s|sk[-_]|pk[-_]|ghp[-_]|github_pat[-_]|xox[baprs][-_]|akia|:|=|--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|cookie)\b/i;
+
+export const redactInlineSecrets = (value: string): string => {
+  if (!INLINE_SECRET_HINT.test(value)) return value;
+  return value
     .replace(INLINE_PEM_BLOCK, "[redacted private key]")
     .replace(INLINE_BEARER, "Bearer [redacted]")
     .replace(INLINE_BASIC, "Basic [redacted]")
@@ -99,6 +105,7 @@ export const redactInlineSecrets = (value: string): string =>
     .replace(INLINE_ENV_ASSIGN, "$1=[redacted]")
     .replace(INLINE_CLI_FLAG, "$1=[redacted]")
     .replace(INLINE_URL_CREDS, "$1[redacted]@");
+};
 
 const MAX_WALK_DEPTH = 16;
 
@@ -122,22 +129,36 @@ export const redactSecretsInValue = (
   if (seen.has(value)) return "[circular reference]";
   if (Array.isArray(value)) {
     seen.add(value);
-    let changed = false;
-    const out = value.map((item) => {
+    let out: unknown[] | undefined;
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
       const next = redactSecretsInValue(item, depth + 1, seen);
-      if (next !== item) changed = true;
-      return next;
-    });
-    return changed ? out : value;
+      if (out) {
+        out.push(next);
+      } else if (next !== item) {
+        out = value.slice(0, i);
+        out.push(next);
+      }
+    }
+    return out ?? value;
   }
   if (!isPlainObject(value)) return value;
   seen.add(value);
-  let changed = false;
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
+  let out: Record<string, unknown> | undefined;
+  const entries = Object.entries(value);
+  for (let i = 0; i < entries.length; i++) {
+    const [key, entry] = entries[i]!;
     const next = redactSecretsInValue(entry, depth + 1, seen);
-    if (next !== entry) changed = true;
-    out[key] = next;
+    if (out) {
+      out[key] = next;
+    } else if (next !== entry) {
+      out = {};
+      for (let j = 0; j < i; j++) {
+        const [prevKey, prevVal] = entries[j]!;
+        out[prevKey] = prevVal;
+      }
+      out[key] = next;
+    }
   }
-  return changed ? out : value;
+  return out ?? value;
 };

@@ -14,6 +14,7 @@ interface StreamState {
   extractor: PartialCodeFieldExtractor;
   scanner?: CallScanner;
   scannedLength: number;
+  lastParseAt: number;
   startNotified: boolean;
 }
 
@@ -30,7 +31,12 @@ export interface FabricSpeculationTapOptions {
   /** Fires once when a `fabric_exec` tool call begins streaming, for runtime/compiler pre-warming. */
   onFabricExecStart?(toolCallId: string, context: ExtensionContext): void;
   /** Fires when a `fabric_exec` tool call finishes streaming, for pre-compilation before `message_end`. */
-  onFabricExecEnd?(toolCallId: string, code: string, context: ExtensionContext): void;
+  onFabricExecEnd?(
+    toolCallId: string,
+    code: string,
+    context: ExtensionContext,
+    strings?: Record<string, string>,
+  ): void;
   /** Fires when a non-`fabric_exec` direct tool call finishes streaming before `message_end`. */
   onDirectToolCallEnd?(
     toolCallId: string,
@@ -92,7 +98,6 @@ export class FabricSpeculationStreamTap {
   // before the factory lands are caught up in full (extractors buffer the
   // whole decoded prefix, so no candidate is lost, only delayed).
   #createScanner: (() => CallScanner) | undefined;
-  #lastParseAt = 0;
 
   constructor(options: FabricSpeculationTapOptions) {
     this.#options = options;
@@ -140,7 +145,6 @@ export class FabricSpeculationStreamTap {
   reset(): void {
     this.#streams.clear();
     this.#pendingCatchUp.length = 0;
-    this.#lastParseAt = 0;
   }
 
   handleMessageUpdate(event: MessageUpdateEvent, context: ExtensionContext): void {
@@ -162,6 +166,7 @@ export class FabricSpeculationStreamTap {
           isFabricExec,
           extractor: new PartialCodeFieldExtractor(this.#options.maxBufferBytes()),
           scannedLength: 0,
+          lastParseAt: 0,
           startNotified,
           ...(this.#createScanner ? { scanner: this.#createScanner() } : {}),
         });
@@ -205,7 +210,21 @@ export class FabricSpeculationStreamTap {
             this.#scan(stream, code, context, true);
           }
           if (id && code !== undefined) {
-            this.#options.onFabricExecEnd?.(id, code, context);
+            const rawPayloads = args?.payloads ?? args?.strings;
+            let strings: Record<string, string> | undefined;
+            if (rawPayloads && typeof rawPayloads === "object" && !Array.isArray(rawPayloads)) {
+              const out: Record<string, string> = {};
+              let hasEntry = false;
+              for (const [k, v] of Object.entries(rawPayloads)) {
+                if (typeof v === "string") {
+                  out[k] = v;
+                  hasEntry = true;
+                }
+              }
+              if (hasEntry) strings = out;
+            }
+            if (strings) this.#options.onFabricExecEnd?.(id, code, context, strings);
+            else this.#options.onFabricExecEnd?.(id, code, context);
           }
           return;
         }
@@ -220,11 +239,11 @@ export class FabricSpeculationStreamTap {
 
   #scan(stream: StreamState, code: string, context: ExtensionContext, force: boolean): void {
     const now = Date.now();
-    if (!force && now - this.#lastParseAt < PARSE_INTERVAL_MS) return;
+    if (!force && now - stream.lastParseAt < PARSE_INTERVAL_MS) return;
     if (!stream.scanner) return;
     if (!force && stream.scannedLength >= EAGER_PARSE_CHARS &&
         code.length >= stream.scannedLength && code.length < Math.ceil(stream.scannedLength * 1.25)) return;
-    this.#lastParseAt = now;
+    stream.lastParseAt = now;
     stream.scannedLength = code.length;
     const candidates = stream.scanner.push(code);
     for (const candidate of candidates) {

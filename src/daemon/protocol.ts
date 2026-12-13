@@ -493,7 +493,8 @@ export class NdjsonDecoder {
 
   push(chunk: Buffer | string): DaemonWireMessage[] {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    this.#buffer += text;
+    const buf = this.#buffer ? this.#buffer + text : text;
+    this.#buffer = buf;
     const assertWithinLimit = (value: string): void => {
       if (Buffer.byteLength(value) > this.#maxLineBytes) {
         this.#buffer = "";
@@ -501,17 +502,20 @@ export class NdjsonDecoder {
       }
     };
     const messages: DaemonWireMessage[] = [];
+    let offset = 0;
     for (;;) {
-      const nl = this.#buffer.indexOf("\n");
+      const nl = buf.indexOf("\n", offset);
       if (nl < 0) break;
-      const rawLine = this.#buffer.slice(0, nl);
-      this.#buffer = this.#buffer.slice(nl + 1);
+      const rawLine = buf.slice(offset, nl);
+      offset = nl + 1;
       assertWithinLimit(rawLine);
       const line = rawLine.trim();
       if (!line) continue;
       messages.push(JSON.parse(line) as DaemonWireMessage);
     }
-    assertWithinLimit(this.#buffer);
+    const tail = offset > 0 ? buf.slice(offset) : buf;
+    this.#buffer = tail;
+    assertWithinLimit(tail);
     return messages;
   }
 }

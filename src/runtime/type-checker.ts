@@ -2,6 +2,7 @@ import * as nodeModule from "node:module";
 import path from "node:path";
 import ts from "typescript";
 import { collectGuestPayloadKeys, mayReferencePayloads } from "./guest-payload-refs.js";
+import { parseCachedGuestSource } from "./parsed-source.js";
 import { wrapFabricGuestCode } from "./transpile.js";
 
 type StripTypesFn = (code: string, options?: { mode?: "strip" | "transform" }) => string;
@@ -317,30 +318,27 @@ const stripStringsAndComments = (source: string): string => {
 };
 
 /**
- * Fast TypeScript preparation using Node 22.13+'s built-in C++ SWC
- * `module.stripTypeScriptTypes` + a lightweight lexical root guard.
- * Falls back cleanly to full `typeCheckFabricCode` on any syntax error,
- * unsupported TS construct (enums/namespaces/parameter properties), or
- * suspect/unavailable global reference so diagnostics stay 100% faithful.
+ * Non-falling-back fast TypeScript preparation using Node's C++ SWC
+ * `module.stripTypeScriptTypes` plus lexical root validation. Returns
+ * `undefined` whenever full TypeScript checking should run instead.
  */
-export const fastTypeCheckFabricCode = (
+export const tryFastTypeCheckFabricCode = (
   code: string,
-  declarations: string,
   options: {
     unavailableGlobals?: readonly string[];
     providerGlobals?: readonly string[];
     includeTypeCorrectness?: boolean;
   } = {},
-): FabricTypeCheckResult => {
+): FabricTypeCheckResult | undefined => {
   if (!stripTypeScriptTypesFn || options.includeTypeCorrectness === true) {
-    return typeCheckFabricCode(code, declarations, options.includeTypeCorrectness ?? false);
+    return undefined;
   }
   const wrapped = wrapFabricGuestCode(code);
   let javascript: string;
   try {
     javascript = stripTypeScriptTypesFn(wrapped, { mode: "strip" });
   } catch {
-    return typeCheckFabricCode(code, declarations, false);
+    return undefined;
   }
   const unavailable = new Set(options.unavailableGlobals ?? []);
   const allowedGlobals = new Set(KNOWN_STANDARD_GLOBALS);
@@ -375,7 +373,7 @@ export const fastTypeCheckFabricCode = (
   while ((m = identRe.exec(scrubbed)) !== null) {
     const id = m[1]!;
     if (FORBIDDEN_HOST_GLOBALS.has(id) && !locals.has(id)) {
-      return typeCheckFabricCode(code, declarations, false);
+      return undefined;
     }
   }
 
@@ -384,7 +382,7 @@ export const fastTypeCheckFabricCode = (
   while ((m = dottedRootRe.exec(scrubbed)) !== null) {
     const root = m[1]!;
     if (!JS_KEYWORDS.has(root) && !allowedGlobals.has(root) && !locals.has(root)) {
-      return typeCheckFabricCode(code, declarations, false);
+      return undefined;
     }
   }
 
@@ -393,12 +391,31 @@ export const fastTypeCheckFabricCode = (
   while ((m = bareCallRe.exec(scrubbed)) !== null) {
     const callee = m[1]!;
     if (!JS_KEYWORDS.has(callee) && !allowedGlobals.has(callee) && !locals.has(callee)) {
-      return typeCheckFabricCode(code, declarations, false);
+      return undefined;
     }
   }
 
   const payloadKeys = mayReferencePayloads(code)
-    ? collectGuestPayloadKeys(ts.createSourceFile("fabric-exec.ts", wrapped, ts.ScriptTarget.ES2022, false, ts.ScriptKind.TS))
+    ? collectGuestPayloadKeys(parseCachedGuestSource(wrapped, "fabric-exec.ts"))
     : [];
   return { errors: [], javascript, payloadKeys };
 };
+
+/**
+ * Fast TypeScript preparation using Node 22.13+'s built-in C++ SWC
+ * `module.stripTypeScriptTypes` + a lightweight lexical root guard.
+ * Falls back cleanly to full `typeCheckFabricCode` on any syntax error,
+ * unsupported TS construct (enums/namespaces/parameter properties), or
+ * suspect/unavailable global reference so diagnostics stay 100% faithful.
+ */
+export const fastTypeCheckFabricCode = (
+  code: string,
+  declarations: string,
+  options: {
+    unavailableGlobals?: readonly string[];
+    providerGlobals?: readonly string[];
+    includeTypeCorrectness?: boolean;
+  } = {},
+): FabricTypeCheckResult =>
+  tryFastTypeCheckFabricCode(code, options) ??
+  typeCheckFabricCode(code, declarations, options.includeTypeCorrectness ?? false);

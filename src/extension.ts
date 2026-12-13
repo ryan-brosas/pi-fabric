@@ -102,7 +102,9 @@ import {
   type FabricToolPlacementMode,
 } from "./protocol.js";
 import type { AgentToolResultMessage } from "./agents/types.js";
-import { FabricUiController } from "./ui/controller.js";
+import type { FabricUiController as FabricUiControllerType } from "./ui/controller.js";
+import type { FabricConversationTranscriptRendererOptions } from "./ui/conversation-render.js";
+import type { CodePreviewSettings } from "./ui/code-preview.js";
 import { installFabricEscapeHalt } from "./ui/escape-halt.js";
 import { installFabricShellHangKeys } from "./ui/shell-hang-keys.js";
 import { FabricToolDisplayController } from "./ui/tool-display.js";
@@ -119,6 +121,89 @@ import { installFabricCrashGuard } from "./core/crash-guard.js";
 export const FABRIC_MANAGED_HOST_VERSION = 2;
 export type { FabricManagedHostOptions } from "./managed-host.js";
 import type { FabricManagedHostOptions } from "./managed-host.js";
+
+const createLazyFabricUi = (
+  state: FabricState,
+  codePreviewSettings: CodePreviewSettings,
+  conversationRenderers: FabricConversationTranscriptRendererOptions,
+): FabricUiControllerType => {
+  let loaded: FabricUiControllerType | undefined;
+  let pending: Promise<FabricUiControllerType> | undefined;
+  let stopped = false;
+  const load = (): Promise<FabricUiControllerType> => {
+    if (loaded) return Promise.resolve(loaded);
+    return (pending ??= import("./ui/controller.js").then(({ FabricUiController }) => {
+      const instance = new FabricUiController(state, codePreviewSettings, conversationRenderers);
+      loaded = instance;
+      return instance;
+    }));
+  };
+  return {
+    get ownsInput() {
+      return loaded?.ownsInput ?? false;
+    },
+    start(context: ExtensionContext) {
+      stopped = false;
+      if (!state.config.ui.enabled || context.mode !== "tui") {
+        loaded?.stop();
+        return;
+      }
+      void load().then((ui) => {
+        if (!stopped) ui.start(context);
+      });
+    },
+    stop() {
+      stopped = true;
+      loaded?.stop();
+    },
+    focusWidget(context: ExtensionContext) {
+      stopped = false;
+      void load().then((ui) => {
+        if (!stopped) ui.focusWidget(context);
+      });
+    },
+    openDashboard(context: ExtensionContext) {
+      stopped = false;
+      return load().then((ui) => ui.openDashboard(context));
+    },
+    openConversation(context: ExtensionContext, target?: string) {
+      stopped = false;
+      return load().then((ui) => ui.openConversation(context, target));
+    },
+    openTasks(context: ExtensionContext, id?: string) {
+      stopped = false;
+      return load().then((ui) => ui.openTasks(context, id));
+    },
+    snapshot() {
+      if (loaded) return loaded.snapshot();
+      const now = Date.now();
+      return {
+        now,
+        runs: [],
+        main: {
+          id: "main",
+          name: "Main",
+          kind: "main",
+          status: "idle",
+          runner: "pi",
+          transport: "host",
+          cwd: process.cwd(),
+          startedAt: now,
+          updatedAt: now,
+          pendingMessages: false,
+          local: true,
+        },
+        peers: [],
+        agents: [],
+        actors: [],
+        componentGraph: { components: [], edges: [], cycles: [] },
+        globalActors: [],
+        state: [],
+        events: [],
+      };
+    },
+  } as unknown as FabricUiControllerType;
+};
 
 // Pi 1.2 also fires before_agent_start for a run that a custom message starts
 // (pi.sendMessage(..., { triggerTurn: true }) while idle). That event carries
@@ -290,7 +375,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   );
   const pendingHandoffs = new Map<string, PendingFabricHandoff>();
   const toolOwnership = new FabricToolOwnership(pi);
-  const fabricUi = new FabricUiController(state, codePreviewSettings, {
+  const fabricUi = createLazyFabricUi(state, codePreviewSettings, {
     getToolDefinition: (name) => name === "fabric_exec" ? fabricTool : capturedTools.get(name)?.definition,
     get markdownTransformers() { return capturedTools.runner?.getMarkdownTransformers(); },
     getMessageRenderer: (type) => capturedTools.runner?.getMessageRenderer(type),
