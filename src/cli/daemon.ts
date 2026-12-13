@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { FabricDaemonClient } from "../daemon/client.js";
+import { DecisionStore } from "../decisions/store.js";
+import { MeshStore } from "../mesh/store.js";
 import {
   resolveDaemonPaths,
   type DaemonConversationKind,
@@ -28,7 +30,7 @@ function formatDuration(ms: number): string {
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|schedules|actors> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|schedules|actors|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -41,19 +43,30 @@ function daemonUsage(): string {
     "  jobs             List daemon factory background jobs",
     "  schedules        List daemon factory schedules",
     "  actors           List daemon factory durable actors",
+    "  service          Manage systemd --user unit (<install|uninstall|status>)",
+    "  omarchy          Manage Omarchy integration & widget (<status|install-plugin|uninstall-plugin>)",
+    "  widget           Emit a compact snapshot for bar widgets (daemon + factory + open decisions)",
     "",
     "Options:",
     "  --json                        Emit JSON output",
     "  --all                         Abort every active conversation (abort)",
-    "  --dry-run                     Preview GC changes without deleting (gc)",
+    "  --dry-run                     Preview GC or service/plugin changes without writing",
     "  --older-than-days <n>         Prune terminal items older than N days (gc, default 30)",
     "  --prune-legacy-dirs           Remove non-v1 sibling directories in state parent (gc)",
-    "  --max-shards <n>              Max shard processes (start)",
-    "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start)",
+    "  --max-shards <n>              Max shard processes (start, service install)",
+    "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start, service install)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
     "  --document-retention-ms <ms>  Inactive document eviction window (start)",
     "  --bridge-pi-extensions <bool> Enable/disable Pi ExtensionAPI bridging (start)",
-    "  --cwd <dir>                   Filter conversations/actors by cwd (ls, actors)",
+    "  --desktop-notifications [b]   Opt-in Linux desktop notifications on job settlement (start, service)",
+    "  --no-enable                   Do not run systemctl --user enable/disable (service)",
+    "  --no-reload                   Do not run omarchy-shell shell reloadPlugins (omarchy)",
+    "  --put-bar                     Place widget on the Omarchy bar on install (omarchy install-plugin)",
+    "  --section <left|center|right> Bar section when using --put-bar (default right)",
+    "  --unit-dir <dir>              Override systemd --user unit directory (service)",
+    "  --target-dir <dir>            Override Omarchy plugin target directory (omarchy)",
+    "  --mesh-root <dir>             Override Fabric mesh root for open decision count (widget)",
+    "  --cwd <dir>                   Filter conversations/actors by cwd (ls, actors, widget)",
     "  --kind <session|agent|actor>  Filter conversations by kind (ls)",
     "  --status <status>             Filter conversations or jobs by status (ls, jobs)",
     "  --limit <n>                   Max rows to list (ls, jobs, default 50)",
@@ -76,6 +89,14 @@ interface DaemonSubOptions {
   contextRetentionMs?: number;
   documentRetentionMs?: number;
   bridgePiExtensions?: boolean;
+  desktopNotifications?: boolean;
+  noEnable: boolean;
+  noReload: boolean;
+  putBar: boolean;
+  section?: "left" | "center" | "right";
+  unitDir?: string;
+  targetDir?: string;
+  meshRoot?: string;
   cwd?: string;
   kind?: DaemonConversationKind;
   status?: string;
@@ -87,7 +108,17 @@ interface DaemonSubOptions {
 }
 
 function parseDaemonOptions(argv: string[]): DaemonSubOptions {
-  const opts: DaemonSubOptions = { json: false, all: false, dryRun: false, pruneLegacyDirs: false, limit: 50, lines: 50 };
+  const opts: DaemonSubOptions = {
+    json: false,
+    all: false,
+    dryRun: false,
+    pruneLegacyDirs: false,
+    noEnable: false,
+    noReload: false,
+    putBar: false,
+    limit: 50,
+    lines: 50,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const take = (): string => {
@@ -131,6 +162,44 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
         opts.bridgePiExtensions = val === "true";
         break;
       }
+      case "--desktop-notifications": {
+        const next = argv[i + 1];
+        if (next === "true" || next === "false") {
+          opts.desktopNotifications = next === "true";
+          i += 1;
+        } else if (!next || next.startsWith("-")) {
+          opts.desktopNotifications = true;
+        } else {
+          throw new Error(`Invalid --desktop-notifications value: ${next} (expected true or false)`);
+        }
+        break;
+      }
+      case "--no-enable":
+        opts.noEnable = true;
+        break;
+      case "--no-reload":
+        opts.noReload = true;
+        break;
+      case "--put-bar":
+        opts.putBar = true;
+        break;
+      case "--section": {
+        const section = take();
+        if (section !== "left" && section !== "center" && section !== "right") {
+          throw new Error(`Invalid --section value: ${section} (expected left, center, or right)`);
+        }
+        opts.section = section;
+        break;
+      }
+      case "--unit-dir":
+        opts.unitDir = path.resolve(take());
+        break;
+      case "--target-dir":
+        opts.targetDir = path.resolve(take());
+        break;
+      case "--mesh-root":
+        opts.meshRoot = path.resolve(take());
+        break;
       case "--cwd":
         opts.cwd = path.resolve(take());
         break;
@@ -187,6 +256,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       ...(opts.contextRetentionMs !== undefined ? { contextRetentionMs: opts.contextRetentionMs } : {}),
       ...(opts.documentRetentionMs !== undefined ? { documentRetentionMs: opts.documentRetentionMs } : {}),
       ...(opts.bridgePiExtensions !== undefined ? { bridgePiExtensions: opts.bridgePiExtensions } : {}),
+      ...(opts.desktopNotifications !== undefined ? { desktopNotifications: opts.desktopNotifications } : {}),
     });
     try {
       const status = await client.status();
@@ -548,6 +618,218 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     } finally {
       client.close();
     }
+  }
+
+  if (sub === "service") {
+    const action = opts.targetId ?? "status";
+    const omarchy = await import("../linux/omarchy.js");
+    if (action === "status") {
+      const host = omarchy.detectLinuxHost();
+      const service = omarchy.getSystemdUserServiceStatus({ ...(opts.unitDir ? { unitDir: opts.unitDir } : {}) });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ ...service, isLinux: host.isLinux, isOmarchy: host.isOmarchy, hasSystemctl: host.hasSystemctl }, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `pi-fabric systemd user service: ${service.installed ? "installed" : "not installed"} (${service.unitPath})` +
+          `${service.enabledState ? ` enabled=${service.enabledState}` : ""}` +
+          `${service.activeState ? ` active=${service.activeState}` : ""}\n`,
+        );
+      }
+      return 0;
+    }
+    if (action === "install") {
+      const res = omarchy.installSystemdUserService({
+        ...(opts.unitDir ? { unitDir: opts.unitDir } : {}),
+        ...pathOpts,
+        ...(opts.maxShards !== undefined ? { maxShards: opts.maxShards } : {}),
+        ...(opts.idleExitMs !== undefined ? { idleExitMs: opts.idleExitMs } : {}),
+        ...(opts.desktopNotifications !== undefined ? { desktopNotifications: opts.desktopNotifications } : {}),
+        enable: !opts.noEnable,
+        dryRun: opts.dryRun,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `pi-fabric systemd user service ${opts.dryRun ? "dry-run" : res.written ? "installed" : "unchanged"}: ${res.unitPath} (enabled=${res.enabled})\n`,
+        );
+        for (const w of res.warnings) process.stderr.write(`warning: ${w}\n`);
+      }
+      return 0;
+    }
+    if (action === "uninstall") {
+      const res = omarchy.uninstallSystemdUserService({
+        ...(opts.unitDir ? { unitDir: opts.unitDir } : {}),
+        disable: !opts.noEnable,
+        dryRun: opts.dryRun,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `pi-fabric systemd user service ${opts.dryRun ? "dry-run" : res.removed ? "removed" : "not installed"}: ${res.unitPath}\n`,
+        );
+        for (const w of res.warnings) process.stderr.write(`warning: ${w}\n`);
+      }
+      return 0;
+    }
+    process.stderr.write(`pi-fabric daemon service: unknown action ${JSON.stringify(action)} (expected install|uninstall|status)\n`);
+    return 2;
+  }
+
+  if (sub === "omarchy") {
+    const action = opts.targetId ?? "status";
+    const omarchy = await import("../linux/omarchy.js");
+    if (action === "status") {
+      const host = omarchy.detectLinuxHost();
+      const plugin = omarchy.getOmarchyShellPluginStatus({ ...(opts.targetDir ? { targetDir: opts.targetDir } : {}) });
+      const service = omarchy.getSystemdUserServiceStatus({ ...(opts.unitDir ? { unitDir: opts.unitDir } : {}) });
+      const payload = { host, plugin, service };
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          [
+            `pi-fabric Omarchy status:`,
+            `  OS:             ${host.osRelease.prettyName ?? (host.osRelease.id || host.platform)} (omarchy=${host.isOmarchy}, archLike=${host.isArchLike})`,
+            `  Session:        wayland=${host.wayland} hyprland=${host.hyprland} uwsm=${host.uwsm}`,
+            `  Tools:          omarchy=${host.hasOmarchyCli} shell=${host.hasOmarchyShell} notify=${host.hasOmarchyNotify} systemctl=${host.hasSystemctl} bwrap=${host.hasBwrap}`,
+            `  Service unit:   ${service.installed ? "installed" : "not installed"} (${service.unitPath})`,
+            `  Bar plugin:     ${plugin.installed ? `installed (${plugin.targetDir})` : `not installed (${plugin.targetDir})`}`,
+          ].join("\n") + "\n",
+        );
+      }
+      return 0;
+    }
+    if (action === "install-plugin") {
+      const res = omarchy.installOmarchyShellPlugin({
+        ...(opts.targetDir ? { targetDir: opts.targetDir } : {}),
+        reload: !opts.noReload,
+        putOnBar: opts.putBar,
+        ...(opts.section ? { section: opts.section } : {}),
+        dryRun: opts.dryRun,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Omarchy plugin ${res.pluginId} ${opts.dryRun ? "dry-run" : "installed"} at ${res.targetDir} (reloaded=${res.reloaded}, bar=${res.addedToBar})\n`,
+        );
+        for (const w of res.warnings) process.stderr.write(`warning: ${w}\n`);
+      }
+      return 0;
+    }
+    if (action === "uninstall-plugin") {
+      const res = omarchy.uninstallOmarchyShellPlugin({
+        ...(opts.targetDir ? { targetDir: opts.targetDir } : {}),
+        reload: !opts.noReload,
+        dryRun: opts.dryRun,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Omarchy plugin ${res.pluginId} ${opts.dryRun ? "dry-run" : res.removed ? "removed" : "not installed"} (${res.targetDir})\n`,
+        );
+        for (const w of res.warnings) process.stderr.write(`warning: ${w}\n`);
+      }
+      return 0;
+    }
+    process.stderr.write(`pi-fabric daemon omarchy: unknown action ${JSON.stringify(action)} (expected status|install-plugin|uninstall-plugin)\n`);
+    return 2;
+  }
+
+  if (sub === "widget") {
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    let running = false;
+    let pid: number | undefined;
+    let uptimeMs = 0;
+    let shards = 0;
+    let maxShards = 0;
+    let activeConversations = 0;
+    let totalConversations = 0;
+    let activeJobs = 0;
+    let queuedJobs = 0;
+    let retryWaitJobs = 0;
+    let deadLetterJobs = 0;
+    let enabledSchedules = 0;
+    let enabledActors = 0;
+    if (client) {
+      try {
+        const status = await client.status();
+        running = true;
+        pid = status.pid;
+        uptimeMs = status.uptimeMs;
+        shards = status.shards.length;
+        maxShards = status.maxShards;
+        activeConversations = status.activeConversations;
+        totalConversations = status.totalConversations;
+        if (status.factory) {
+          activeJobs = status.factory.activeJobs;
+          queuedJobs = status.factory.jobs.Queued ?? 0;
+          retryWaitJobs = status.factory.jobs.RetryWait ?? 0;
+          deadLetterJobs = status.factory.jobs.DeadLetter ?? 0;
+          enabledSchedules = status.factory.enabledSchedules;
+          enabledActors = status.factory.enabledActors;
+        }
+      } finally {
+        client.close();
+      }
+    }
+
+    const meshRootCandidate =
+      opts.meshRoot ??
+      process.env.PI_FABRIC_MESH_ROOT ??
+      path.join(opts.cwd ?? process.cwd(), ".pi", "fabric", "mesh");
+    let openDecisions = 0;
+    if (fs.statSync(meshRootCandidate, { throwIfNoEntry: false })?.isDirectory()) {
+      try {
+        const decisionStore = new DecisionStore(
+          new MeshStore(path.resolve(meshRootCandidate), 256 * 1024, 500),
+          { id: "widget:reader", name: "widget", kind: "main" },
+        );
+        const open = await decisionStore.list({ status: "open", limit: 200 });
+        openDecisions = open.length;
+      } catch {
+        openDecisions = 0;
+      }
+    }
+
+    let isOmarchy = false;
+    if (process.platform === "linux") {
+      try {
+        const omarchy = await import("../linux/omarchy.js");
+        isOmarchy = omarchy.detectLinuxHost().isOmarchy;
+      } catch {
+        isOmarchy = false;
+      }
+    }
+
+    const snapshot = {
+      running,
+      ...(pid !== undefined ? { pid } : {}),
+      uptimeMs,
+      shards,
+      maxShards,
+      activeConversations,
+      totalConversations,
+      activeJobs,
+      queuedJobs,
+      retryWaitJobs,
+      deadLetterJobs,
+      enabledSchedules,
+      enabledActors,
+      openDecisions,
+      isOmarchy,
+    };
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(snapshot)}\n`);
+    } else {
+      process.stdout.write(
+        `${running ? `running(pid=${pid})` : "stopped"} jobs=${activeJobs} queued=${queuedJobs} deadLetter=${deadLetterJobs} actors=${enabledActors} decisions=${openDecisions}\n`,
+      );
+    }
+    return 0;
   }
 
   process.stderr.write(`pi-fabric daemon: unknown subcommand ${JSON.stringify(sub)}\n${daemonUsage()}\n`);

@@ -128,6 +128,8 @@ export interface DaemonServerOptions {
   maxAgentDepth?: number;
   /** Soft budget ceiling in USD per root conversation for nested agents (0 disables, default 0). */
   budgetUsd?: number;
+  /** Opt-in: dispatch desktop notifications on Linux when factory jobs settle. */
+  desktopNotifications?: boolean;
 }
 
 interface ShardHandle {
@@ -609,6 +611,7 @@ export class FabricDaemonServer {
   #closing = false;
   #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
+  #desktopNotificationsEnabled = false;
 
   private constructor(
     paths: DaemonPaths,
@@ -632,6 +635,10 @@ export class FabricDaemonServer {
     this.budgetUsd = typeof options.budgetUsd === "number" && Number.isFinite(options.budgetUsd) && options.budgetUsd > 0
       ? options.budgetUsd
       : 0;
+    const envDesktopNotify =
+      process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === "1" ||
+      process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS?.toLowerCase() === "true";
+    this.#desktopNotificationsEnabled = options.desktopNotifications ?? envDesktopNotify;
     this.#factoryEngine = new DaemonFactoryEngine({
       store: factoryStore,
       stateDir: paths.stateDir,
@@ -645,6 +652,9 @@ export class FabricDaemonServer {
         if (!this.#closing && pins !== this.#idleState.factoryPins) {
           this.#stepIdle({ type: "SetFactoryPins", pins });
         }
+      },
+      onJobSettled: (job) => {
+        void this.#notifyFactoryJobSettled(job);
       },
     });
   }
@@ -693,6 +703,13 @@ export class FabricDaemonServer {
         );
         if (startupConfig.agents.runnerModules?.length) {
           await loadRunnerModules(startupConfig.agents.runnerModules);
+        }
+        if (
+          options.desktopNotifications === undefined &&
+          process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === undefined &&
+          startupConfig.agents.sharedDaemon?.desktopNotifications === true
+        ) {
+          daemon.#desktopNotificationsEnabled = true;
         }
       } catch (error) {
         process.stderr.write(
@@ -2099,6 +2116,34 @@ export class FabricDaemonServer {
     const shouldClose = this.#stepIdle({ type: "Tick", now: Date.now() });
     if (shouldClose) {
       await this.close();
+    }
+  }
+
+  async #notifyFactoryJobSettled(job: DaemonFactoryJob): Promise<void> {
+    if (!this.#desktopNotificationsEnabled || process.platform !== "linux") return;
+    if (job.status !== "Completed" && job.status !== "DeadLetter") return;
+    try {
+      const { sendDesktopNotification } = await import("../linux/omarchy.js");
+      if (job.status === "Completed") {
+        sendDesktopNotification({
+          appName: "pi-fabric",
+          title: `Factory ${job.kind} completed`,
+          body: `${job.id} (${path.basename(job.cwd) || job.cwd})`,
+          urgency: "normal",
+          glyph: "󰄬",
+          transient: true,
+        });
+      } else {
+        sendDesktopNotification({
+          appName: "pi-fabric",
+          title: `Factory ${job.kind} failed`,
+          body: `${job.id}: ${job.error ?? "exceeded retry budget"}`,
+          urgency: "critical",
+          glyph: "󰅚",
+        });
+      }
+    } catch {
+      // Best-effort notification: never disrupt daemon execution.
     }
   }
 

@@ -1,0 +1,28 @@
+{
+  "title": "pi-fabric Daemon",
+  "status.running": "Running (PID %1)",
+  "status.stopped": "Stopped",
+  "status.unavailable": "pi-fabric CLI not found on PATH",
+  "tooltip.stopped": "pi-fabric daemon: stopped",
+  "tooltip.unavailable": "pi-fabric daemon: CLI unavailable",
+  "tooltip.running": "pi-fabric daemon (PID %1): %2 active, %3 queued, %4 dead-letter, %5 open decisions",
+  "metric.conversations": "Conversations: %1 active / %2 total",
+  "metric.jobs": {
+    "one": "%1 active job (%2 queued, %3 dead-letter)",
+    "other": "%1 active jobs (%2 queued, %3 dead-letter)"
+  },
+  "metric.actors": {
+    "one": "%1 active actor, %2 schedules",
+    "other": "%1 active actors, %2 schedules"
+  },
+  "metric.decisions": {
+    "one": "%1 open decision waiting",
+    "other": "%1 open decisions waiting"
+  },
+  "action.start": "Start Daemon",
+  "action.stop": "Stop Daemon",
+  "action.refresh": "Refresh",
+  "action.status": "Open Status",
+  "action.autoRefreshOn": "Auto-refresh: On",
+  "action.autoRefreshOff": "Auto-refresh: Off"
+}

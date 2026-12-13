@@ -24,6 +24,7 @@ export interface DaemonFactoryEngineOptions {
   runActorTurn(actor: DaemonFactoryActor, job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown }>;
   deleteActorConversation?(actorId: string): Promise<void>;
   onPinsChanged?(pins: number): void;
+  onJobSettled?(job: DaemonFactoryJob): void;
 }
 
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -263,6 +264,14 @@ export class DaemonFactoryEngine {
     });
   }
 
+  #notifyJobSettled(job: DaemonFactoryJob): void {
+    try {
+      this.#options.onJobSettled?.(job);
+    } catch {
+      // Never let notification observers break engine completion.
+    }
+  }
+
   #settleWaiters(job: DaemonFactoryJob): void {
     if (job.status !== "Completed" && job.status !== "DeadLetter" && job.status !== "Cancelled") return;
     const waiters = this.#jobWaiters.get(job.id);
@@ -332,7 +341,10 @@ export class DaemonFactoryEngine {
           outcome = await this.#options.runPromptJob(running);
         }
         const completed = this.#store.completeJob(running.id, outcome.result, outcome.conversationId);
-        if (completed) this.#settleWaiters(completed);
+        if (completed) {
+          this.#settleWaiters(completed);
+          if (completed.status === "Completed") this.#notifyJobSettled(completed);
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         const failed = this.#store.failJob(
@@ -340,7 +352,10 @@ export class DaemonFactoryEngine {
           msg,
           (attempts) => Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.max(0, attempts - 1)),
         );
-        if (failed) this.#settleWaiters(failed);
+        if (failed) {
+          this.#settleWaiters(failed);
+          if (failed.status === "DeadLetter") this.#notifyJobSettled(failed);
+        }
       } finally {
         this.#activeJobs.delete(job.id);
         if (job.pool !== "default") this.#activePools.delete(job.pool);

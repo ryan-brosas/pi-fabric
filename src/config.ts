@@ -322,6 +322,8 @@ export interface FabricSharedDaemonConfig {
   documentRetentionMs: number;
   /** Automatically bridge compatible Pi ExtensionAPI extensions (providers, tools, hooks) inside the shared daemon. */
   bridgePiExtensions?: boolean;
+  /** Opt-in: dispatch desktop notifications on Linux (Omarchy / libnotify) when factory jobs settle. */
+  desktopNotifications?: boolean;
 }
 
 export interface FabricAgentConfig {
@@ -1504,6 +1506,9 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           contextRetentionMs: boundedInteger(raw.contextRetentionMs, defaults.contextRetentionMs, 0, 86_400_000),
           documentRetentionMs: boundedInteger(raw.documentRetentionMs, defaults.documentRetentionMs, 0, 86_400_000),
           bridgePiExtensions: booleanValue(raw.bridgePiExtensions, defaults.bridgePiExtensions ?? true),
+          ...(raw.desktopNotifications !== undefined
+            ? { desktopNotifications: booleanValue(raw.desktopNotifications, false) }
+            : {}),
         };
       })(),
       notifyOnComplete: booleanValue(

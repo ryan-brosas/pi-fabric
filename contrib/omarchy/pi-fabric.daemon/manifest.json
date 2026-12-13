@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "pi-fabric.daemon",
+  "name": "pi-fabric Daemon",
+  "version": "1.0.0",
+  "author": "pi-fabric",
+  "description": "Monitor and control the shared pi-fabric factory daemon, jobs, actors, and open decisions",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "pi-fabric Daemon",
+    "description": "Shows pi-fabric daemon status, active factory jobs, actors, and open decisions",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

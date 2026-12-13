@@ -92,6 +92,7 @@ const lazyEntryPoints = [
   "src/cli/tui.ts",
   "src/cli/inspect.ts",
   "src/cli/compat-pi.ts",
+  "src/linux/omarchy.ts",
   "src/cli/host/client.ts",
   "src/cli/host/server.ts",
   "src/cli/host/socket-terminal.ts",

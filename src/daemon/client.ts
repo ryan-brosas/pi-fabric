@@ -72,6 +72,7 @@ export interface DaemonClientOptions {
   contextRetentionMs?: number;
   documentRetentionMs?: number;
   bridgePiExtensions?: boolean;
+  desktopNotifications?: boolean;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
 }
@@ -277,6 +278,7 @@ export class FabricDaemonClient {
     if (options.contextRetentionMs !== undefined) args.push("--context-retention-ms", String(options.contextRetentionMs));
     if (options.documentRetentionMs !== undefined) args.push("--document-retention-ms", String(options.documentRetentionMs));
     if (options.bridgePiExtensions !== undefined) args.push("--bridge-pi-extensions", String(options.bridgePiExtensions));
+    if (options.desktopNotifications !== undefined) args.push("--desktop-notifications", String(options.desktopNotifications));
 
     const logFd = fs.openSync(paths.logPath, "a", 0o600);
     try {

@@ -296,7 +296,7 @@ export async function runDoctorCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
       observationsError = error instanceof Error ? error.message : String(error);
     }
 
-    const checks = [
+    const checks: Array<{ name: string; ok: boolean } & Record<string, unknown>> = [
       nodeCheck,
       sqliteCheck,
       { name: "globalConfig", ...globalConfig },
@@ -325,6 +325,54 @@ export async function runDoctorCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
         ...(observationsError ? { error: observationsError } : {}),
       },
     ];
+
+    let linuxHostSummary:
+      | {
+          osId: string;
+          isArchLike: boolean;
+          isOmarchy: boolean;
+          wayland: boolean;
+          hyprland: boolean;
+          hasSystemctl: boolean;
+          hasOmarchyNotify: boolean;
+          hasBwrap: boolean;
+          systemdServiceInstalled: boolean;
+          systemdServiceActive?: string;
+          omarchyPluginInstalled: boolean;
+        }
+      | undefined;
+    if (process.platform === "linux") {
+      try {
+        const omarchy = await import("../linux/omarchy.js");
+        const envOpt = io.env ? { env: io.env } : {};
+        const host = omarchy.detectLinuxHost(envOpt);
+        const service = omarchy.getSystemdUserServiceStatus(envOpt);
+        const plugin = omarchy.getOmarchyShellPluginStatus(envOpt);
+        linuxHostSummary = {
+          osId: host.osRelease.id || "linux",
+          isArchLike: host.isArchLike,
+          isOmarchy: host.isOmarchy,
+          wayland: host.wayland,
+          hyprland: host.hyprland,
+          hasSystemctl: host.hasSystemctl,
+          hasOmarchyNotify: host.hasOmarchyNotify,
+          hasBwrap: host.hasBwrap,
+          systemdServiceInstalled: service.installed,
+          ...(service.activeState ? { systemdServiceActive: service.activeState } : {}),
+          omarchyPluginInstalled: plugin.installed,
+        };
+        checks.push({
+          name: "linuxHost",
+          ok: true,
+          ...host,
+          systemdServiceInstalled: service.installed,
+          ...(service.activeState ? { systemdServiceActive: service.activeState } : {}),
+          omarchyPluginInstalled: plugin.installed,
+        });
+      } catch {
+        // Non-fatal informational check.
+      }
+    }
 
     const warnings: string[] = [];
     if (globalConfig.legacyPiRunner) {
@@ -366,6 +414,11 @@ export async function runDoctorCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
           : `  daemon:        stopped (${daemonInfo.socketPath})\n`,
       );
       io.stdout.write(`  memory:        observations=${observationsTotal} fts=${fts.exists ? `${fts.bytes}B` : "none"}\n`);
+      if (linuxHostSummary) {
+        io.stdout.write(
+          `  linux/omarchy: os=${linuxHostSummary.osId} omarchy=${linuxHostSummary.isOmarchy} wayland=${linuxHostSummary.wayland} hyprland=${linuxHostSummary.hyprland} service=${linuxHostSummary.systemdServiceInstalled ? (linuxHostSummary.systemdServiceActive ?? "installed") : "none"} widget=${linuxHostSummary.omarchyPluginInstalled ? "installed" : "none"}\n`,
+        );
+      }
       for (const warning of warnings) {
         io.stdout.write(`  warning:       ${warning}\n`);
       }
