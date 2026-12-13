@@ -512,6 +512,8 @@ globalThis.agents = Object.freeze({
   models: (args = {}) => __call("agents.models", args),
   stop: (args) => __call("agents.stop", args),
   cleanup: (args) => __call("agents.cleanup", args),
+  diff: (args) => __call("agents.diff", args),
+  merge: (args) => __call("agents.merge", args),
   sleep: (args) => __call("agents.sleep", args),
   wake: (args) => __call("agents.wake", args),
   create: __createActor,
