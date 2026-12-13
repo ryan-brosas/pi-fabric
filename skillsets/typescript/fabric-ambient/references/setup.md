@@ -1,6 +1,6 @@
 # Ambient actor setup
 
-Pass `strings.name`, `strings.instructions`, JSON `strings.events`, `strings.triggerTurn` (`"true"`/`"false"`), and `strings.model` (key/substring; empty when unset).
+Pass `payloads.name`, `payloads.instructions`, JSON `payloads.events`, `payloads.triggerTurn` (`"true"`/`"false"`), and `payloads.model` (key/substring; empty when unset; legacy `strings.*` aliases map to the same `π.*` fields).
 
 ```ts
 const events = JSON.parse(π.events) as FabricActorHostEvent[];
