@@ -7,11 +7,14 @@ import type { DigestShard, Shard } from "../src/memory/index.js";
 import {
   appendObservation,
   listObservations,
+  MAX_OBSERVATION_TAGS,
+  recordAutoObservation,
   supersedeObservation,
 } from "../src/memory/observations.js";
+import { FABRIC_BUILTIN_READ_REFS } from "../src/core/host-policy.js";
 import { searchMemoryIndex } from "../src/memory/search.js";
 import { closePooledMemoryFtsIndexes, fuseRrfRankings, openMemoryFtsIndex } from "../src/memory/sqlite-fts.js";
-import { MemoryProvider } from "../src/providers/memory-provider.js";
+import { memoryActionSchemas, MemoryProvider } from "../src/providers/memory-provider.js";
 import type { FabricInvocationContext } from "../src/protocol.js";
 
 const tempDirs: string[] = [];
@@ -319,5 +322,98 @@ describe("cross-session observational and correction memory", () => {
     )) as { total: number; observations: Array<{ content: string }> };
     expect(listed.total).toBe(1);
     expect(listed.observations[0]!.content).toContain("41 files");
+  });
+
+  it("deduplicates and caps recordAutoObservation and surfaces matching observations in memory.recall", async () => {
+    const root = makeTempDir("pi-fabric-auto-obs-");
+    const agentDir = path.join(root, "agent");
+    const cwd = path.join(root, "work");
+    const indexDir = path.join(root, "index");
+    const sessionDir = path.join(agentDir, "sessions", "--work--");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+    const sessionFile = path.join(sessionDir, "2026-01-01T00-00-00-000Z_s1.jsonl");
+    fs.writeFileSync(
+      sessionFile,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-01-01T00:00:00.000Z", cwd }),
+        JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: "Verify typecheck rules" } }),
+      ].join("\n") + "\n",
+    );
+
+    const first = recordAutoObservation({
+      agentDir,
+      cwd,
+      kind: "fact",
+      scope: "project",
+      content: "  Always run   bun run typecheck after edits.  ",
+      tags: ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9"],
+      maxActiveAuto: 2,
+    });
+    expect(first).toBeDefined();
+    expect(first!.tags).toContain("auto");
+    expect(first!.tags!.length).toBeLessThanOrEqual(MAX_OBSERVATION_TAGS);
+
+    const dup = recordAutoObservation({
+      agentDir,
+      cwd,
+      kind: "fact",
+      scope: "project",
+      content: "always run bun run typecheck after edits.",
+      maxActiveAuto: 2,
+    });
+    expect(dup).toBeUndefined();
+
+    const second = recordAutoObservation({
+      agentDir,
+      cwd,
+      kind: "pattern",
+      scope: "project",
+      content: "Keep compaction summaries deterministic.",
+      maxActiveAuto: 2,
+    });
+    expect(second).toBeDefined();
+
+    const third = recordAutoObservation({
+      agentDir,
+      cwd,
+      kind: "fact",
+      scope: "project",
+      content: "Third auto observation exceeds cap.",
+      maxActiveAuto: 2,
+    });
+    expect(third).toBeUndefined();
+
+    expect(FABRIC_BUILTIN_READ_REFS.has("memory.observations")).toBe(true);
+    expect(memoryActionSchemas.observe.inputSchema).toBeDefined();
+    expect(memoryActionSchemas.observations.inputSchema).toBeDefined();
+
+    const provider = new MemoryProvider({
+      agentDir,
+      cwd,
+      sessionId: "s1",
+      sessionFile,
+      config: { ...DEFAULT_FABRIC_CONFIG.memory, indexDir },
+    });
+    const ctx: FabricInvocationContext = {
+      cwd,
+      signal: undefined,
+      parentToolCallId: "t1",
+      nestedToolCallId: "n1",
+      extensionContext: {} as FabricInvocationContext["extensionContext"],
+      update() {},
+    };
+    const recalled = (await provider.invoke("recall", { query: "typecheck", scope: "session" }, ctx)) as {
+      hits: unknown[];
+      observations?: Array<{ content: string }>;
+    };
+    expect(recalled.hits.length).toBeGreaterThan(0);
+    expect(recalled.observations).toHaveLength(1);
+    expect(recalled.observations![0]!.content).toContain("bun run typecheck");
+
+    const recalledNoMatch = (await provider.invoke("recall", { query: "nonexistenttokenxyz", scope: "session" }, ctx)) as {
+      observations?: unknown[];
+    };
+    expect(recalledNoMatch.observations).toBeUndefined();
   });
 });

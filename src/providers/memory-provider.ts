@@ -168,6 +168,11 @@ const recallOutputSchema: Record<string, unknown> = {
       description: "When non-null, call tools.call(next).",
     },
     coverage: coverageOutputSchema,
+    observations: {
+      type: "array",
+      description: "Matching active cross-session observations when query is non-empty.",
+      items: { type: "object" },
+    },
     error: errorOutputSchema,
   },
   required: ["total", "hits", "next", "coverage"],
@@ -698,16 +703,23 @@ export const memoryActionSchemas: {
   expand: { inputSchema: object; outputSchema: object };
   outline: { inputSchema: object; outputSchema: object };
   sessions: { inputSchema: object; outputSchema: object };
+  observe: { inputSchema: object; outputSchema?: object };
+  observations: { inputSchema: object; outputSchema?: object };
 } = Object.fromEntries(
   descriptors.map((descriptor) => [
     descriptor.name,
-    { inputSchema: descriptor.inputSchema, outputSchema: descriptor.outputSchema },
+    {
+      inputSchema: descriptor.inputSchema,
+      ...(descriptor.outputSchema !== undefined ? { outputSchema: descriptor.outputSchema } : {}),
+    },
   ]),
 ) as {
   recall: { inputSchema: object; outputSchema: object };
   expand: { inputSchema: object; outputSchema: object };
   outline: { inputSchema: object; outputSchema: object };
   sessions: { inputSchema: object; outputSchema: object };
+  observe: { inputSchema: object; outputSchema?: object };
+  observations: { inputSchema: object; outputSchema?: object };
 };
 
 export class MemoryProvider implements FabricProvider {
@@ -755,8 +767,24 @@ export class MemoryProvider implements FabricProvider {
       : this.context;
     try {
       switch (actionName) {
-        case "recall":
-          return await processMemoryRecall(args, invocationContext, context, this.cache);
+        case "recall": {
+          const result = await processMemoryRecall(args, invocationContext, context, this.cache);
+          const query = typeof args.query === "string" ? args.query.trim() : "";
+          const hasSource = typeof args.source === "string" && args.source.length > 0;
+          if (query && !hasSource && result && typeof result === "object" && !Array.isArray(result)) {
+            const matched = listObservations({
+              agentDir: context.agentDir,
+              cwd: context.cwd,
+              scope: "all",
+              query,
+              limit: 5,
+            });
+            if (matched.observations.length > 0) {
+              return { ...(result as Record<string, unknown>), observations: matched.observations };
+            }
+          }
+          return result;
+        }
         case "expand":
           return await processMemoryExpand(args, context, this.cache, invocationContext.signal);
         case "outline":

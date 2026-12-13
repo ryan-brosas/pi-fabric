@@ -25,6 +25,7 @@ export const FABRIC_BUILTIN_READ_REFS: ReadonlySet<string> = new Set([
   "components.list",
   "components.status",
   "memory.expand",
+  "memory.observations",
   "memory.recall",
   "memory.sessions",
   "programs.get",
