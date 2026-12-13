@@ -304,6 +304,107 @@ const discoveryTerms = (value: string): string[] =>
   [...value.normalize("NFKC").matchAll(/[\p{L}\p{N}]+/gu)]
     .map((match) => match[0].toLowerCase());
 
+interface ActionSearchFeatures {
+  ref: string;
+  name: string;
+  description: string;
+  providerBody: string;
+  schema: string;
+  tokenSets: {
+    ref: Set<string>;
+    name: Set<string>;
+    description: Set<string>;
+    provider: Set<string>;
+    providerBody: Set<string>;
+    namespace: Set<string>;
+    schema: Set<string>;
+  };
+  allTerms: Set<string>;
+  docLength: number;
+}
+
+const extractActionSearchFeatures = (
+  action: {
+    ref: string;
+    name: string;
+    description: string;
+    provider: string;
+    namespace?: string;
+    inputSchema: unknown;
+  },
+  providerDescription = "",
+): ActionSearchFeatures => {
+  const ref = action.ref.normalize("NFKC").toLowerCase();
+  const name = action.name.normalize("NFKC").toLowerCase();
+  const description = action.description.normalize("NFKC").toLowerCase();
+  const provider = action.provider.normalize("NFKC").toLowerCase();
+  const providerBody = providerDescription.normalize("NFKC").toLowerCase();
+  const namespace = (action.namespace ?? "").normalize("NFKC").toLowerCase();
+  const schema = JSON.stringify(action.inputSchema ?? {}).normalize("NFKC").toLowerCase();
+  const refTokens = discoveryTerms(ref);
+  const nameTokens = discoveryTerms(name);
+  const descriptionTokens = discoveryTerms(description);
+  const providerTokens = discoveryTerms(provider);
+  const providerBodyTokens = discoveryTerms(providerBody);
+  const namespaceTokens = discoveryTerms(namespace);
+  const schemaTokens = discoveryTerms(schema);
+  const tokenSets = {
+    ref: new Set(refTokens),
+    name: new Set(nameTokens),
+    description: new Set(descriptionTokens),
+    provider: new Set(providerTokens),
+    providerBody: new Set(providerBodyTokens),
+    namespace: new Set(namespaceTokens),
+    schema: new Set(schemaTokens),
+  };
+  const allTerms = new Set<string>();
+  for (const field of Object.values(tokenSets)) {
+    for (const term of field) allTerms.add(term);
+  }
+  const docLength = Math.max(1, allTerms.size);
+  return { ref, name, description, providerBody, schema, tokenSets, allTerms, docLength };
+};
+
+const scoreExtractedAction = (
+  normalizedQuery: string,
+  queryTerms: readonly string[],
+  features: ActionSearchFeatures,
+  idfByTerm?: ReadonlyMap<string, number>,
+  avgDocLength = 1,
+): number => {
+  const { ref, name, description, providerBody, schema, tokenSets, docLength } = features;
+  let score = 0;
+  if (ref === normalizedQuery) score += 1_000;
+  if (name === normalizedQuery) score += 800;
+  if (ref.startsWith(normalizedQuery)) score += 300;
+  else if (ref.includes(normalizedQuery)) score += 120;
+  if (description.includes(normalizedQuery)) score += 40;
+  if (providerBody.includes(normalizedQuery)) score += 20;
+  if (schema.includes(normalizedQuery)) score += 10;
+
+  const normDenom = idfByTerm
+    ? 1 + 1.2 * (0.25 + 0.75 * (docLength / Math.max(1, avgDocLength)))
+    : 1;
+  const normFactor = idfByTerm ? 2.2 / normDenom : 1;
+
+  let matchedTerms = 0;
+  for (const term of queryTerms) {
+    if (!features.allTerms.has(term)) continue;
+    matchedTerms += 1;
+    let termScore = 0;
+    if (tokenSets.ref.has(term) || tokenSets.name.has(term)) termScore += 30;
+    if (tokenSets.provider.has(term)) termScore += 20;
+    if (tokenSets.description.has(term)) termScore += 8;
+    if (tokenSets.providerBody.has(term)) termScore += 4;
+    if (tokenSets.namespace.has(term)) termScore += 6;
+    if (tokenSets.schema.has(term)) termScore += 2;
+    const idf = idfByTerm?.get(term) ?? 1;
+    score += termScore * idf * normFactor;
+  }
+  if (queryTerms.length > 0 && matchedTerms === queryTerms.length) score += 15;
+  return score;
+};
+
 export const scoreActionSearch = (
   query: string,
   action: {
@@ -319,45 +420,53 @@ export const scoreActionSearch = (
   const normalizedQuery = query.normalize("NFKC").trim().toLowerCase();
   if (!normalizedQuery) return 0;
   const queryTerms = [...new Set(discoveryTerms(normalizedQuery))];
-  const ref = action.ref.normalize("NFKC").toLowerCase();
-  const name = action.name.normalize("NFKC").toLowerCase();
-  const description = action.description.normalize("NFKC").toLowerCase();
-  const provider = action.provider.normalize("NFKC").toLowerCase();
-  const providerBody = providerDescription.normalize("NFKC").toLowerCase();
-  const namespace = (action.namespace ?? "").normalize("NFKC").toLowerCase();
-  const schema = JSON.stringify(action.inputSchema ?? {}).normalize("NFKC").toLowerCase();
-  const tokenSets = {
-    ref: new Set(discoveryTerms(ref)),
-    name: new Set(discoveryTerms(name)),
-    description: new Set(discoveryTerms(description)),
-    provider: new Set(discoveryTerms(provider)),
-    providerBody: new Set(discoveryTerms(providerBody)),
-    namespace: new Set(discoveryTerms(namespace)),
-    schema: new Set(discoveryTerms(schema)),
-  };
-  const fields = Object.values(tokenSets);
-  let score = 0;
-  if (ref === normalizedQuery) score += 1_000;
-  if (name === normalizedQuery) score += 800;
-  if (ref.startsWith(normalizedQuery)) score += 300;
-  else if (ref.includes(normalizedQuery)) score += 120;
-  if (description.includes(normalizedQuery)) score += 40;
-  if (providerBody.includes(normalizedQuery)) score += 20;
-  if (schema.includes(normalizedQuery)) score += 10;
-  let matchedTerms = 0;
-  for (const term of queryTerms) {
-    const matched = fields.some((field) => field.has(term));
-    if (!matched) continue;
-    matchedTerms += 1;
-    if (tokenSets.ref.has(term) || tokenSets.name.has(term)) score += 30;
-    if (tokenSets.provider.has(term)) score += 20;
-    if (tokenSets.description.has(term)) score += 8;
-    if (tokenSets.providerBody.has(term)) score += 4;
-    if (tokenSets.namespace.has(term)) score += 6;
-    if (tokenSets.schema.has(term)) score += 2;
+  const features = extractActionSearchFeatures(action, providerDescription);
+  return scoreExtractedAction(normalizedQuery, queryTerms, features);
+};
+
+/** BM25-weighted IDF scoring over a corpus of actions so rare terms outweigh ubiquitous verbs. */
+export const scoreActionSearchCorpus = <
+  T extends {
+    ref: string;
+    name: string;
+    description: string;
+    provider: string;
+    namespace?: string;
+    inputSchema: unknown;
+  },
+>(
+  query: string,
+  actions: readonly T[],
+  providerDescriptionOf: (action: T) => string = () => "",
+): Array<{ action: T; score: number }> => {
+  const normalizedQuery = query.normalize("NFKC").trim().toLowerCase();
+  if (!normalizedQuery || actions.length === 0) return [];
+  const queryTerms = [...new Set(discoveryTerms(normalizedQuery))];
+  const extracted = actions.map((action) => ({
+    action,
+    features: extractActionSearchFeatures(action, providerDescriptionOf(action)),
+  }));
+  const df = new Map<string, number>();
+  let totalDocLength = 0;
+  for (const item of extracted) {
+    totalDocLength += item.features.docLength;
+    for (const term of queryTerms) {
+      if (item.features.allTerms.has(term)) {
+        df.set(term, (df.get(term) ?? 0) + 1);
+      }
+    }
   }
-  if (queryTerms.length > 0 && matchedTerms === queryTerms.length) score += 15;
-  return score;
+  const corpusSize = extracted.length;
+  const avgDocLength = Math.max(1, totalDocLength / corpusSize);
+  const idfByTerm = new Map<string, number>();
+  for (const term of queryTerms) {
+    const docFreq = df.get(term) ?? 0;
+    idfByTerm.set(term, Math.log(1 + (corpusSize - docFreq + 0.5) / (docFreq + 0.5)));
+  }
+  return extracted.map(({ action, features }) => ({
+    action,
+    score: scoreExtractedAction(normalizedQuery, queryTerms, features, idfByTerm, avgDocLength),
+  }));
 };
 
 const conflictBetween = (
@@ -896,15 +1005,11 @@ export class ActionRegistry {
     const normalizedQuery = query.normalize("NFKC").trim().toLowerCase();
     if (!normalizedQuery) return [];
     const listed = await this.list({ limit: 1_000 }, context);
-    return listed
-      .map((action) => ({
-        action,
-        score: scoreActionSearch(
-          normalizedQuery,
-          action,
-          this.#providerBindings.current(action.provider)?.provider.description ?? "",
-        ),
-      }))
+    return scoreActionSearchCorpus(
+      normalizedQuery,
+      listed,
+      (action) => this.#providerBindings.current(action.provider)?.provider.description ?? "",
+    )
       .filter((entry) => entry.score > 0)
       .sort(
         (left, right) =>
