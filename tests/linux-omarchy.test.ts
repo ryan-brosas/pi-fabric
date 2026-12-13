@@ -206,9 +206,15 @@ describe("systemd --user service & Omarchy plugin helpers", () => {
   it("renders a Hyprland-safe, bwrap-compatible systemd unit with escaped args", () => {
     const root = makeTempDir("pf-systemd-");
     const stateDir = path.join(root, "state 100%");
+    const bootstrapPath = path.join(root, "pi fabric", "bootstrap.js");
+    const expectedBootstrap = path
+      .resolve(bootstrapPath)
+      .replace(/%/g, "%%")
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"');
     const unit = renderSystemdUserServiceUnit({
       nodeExecutable: "/usr/bin/node",
-      bootstrapPath: "/opt/pi fabric/bootstrap.js",
+      bootstrapPath,
       stateDir,
       maxShards: 4,
       desktopNotifications: true,
@@ -220,7 +226,7 @@ describe("systemd --user service & Omarchy plugin helpers", () => {
     expect(unit).toContain("--idle-exit-ms 0");
     expect(unit).toContain("--max-shards 4");
     expect(unit).toContain("--desktop-notifications");
-    expect(unit).toContain('"/opt/pi fabric/bootstrap.js"');
+    expect(unit).toContain(`"${expectedBootstrap}"`);
     expect(unit).toContain("100%%");
     expect(unit).not.toContain("PartOf=graphical-session.target");
     expect(unit).not.toContain("NoNewPrivileges=yes");
