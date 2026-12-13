@@ -86,6 +86,7 @@ interface FabricAgentRequest {
   /** Pi only write confinement; bash needs shell: "unconfined". */
   readOnly?: boolean;
   writableRoots?: string[];
+  deniedReadRoots?: string[];
   shell?: "deny" | "unconfined";
   /** Narrow the host-issued scope; omitted inherits it. Refused when this session is unscoped. */
   scope?: { grants: { resource: string; actions: ("read" | "write" | "execute")[] }[] };
@@ -98,8 +99,10 @@ interface FabricAgentRequest {
   instructions?: string;
   timeout_ms?: number;
   residency?: FabricParticipantResidency;
-  /** agents.spawn only: return a "queued" handle at once; the run starts when a concurrency slot frees. */
+  /** agents.spawn only: return a "queued" handle at once instead of waiting for a free agents.maxConcurrent slot. */
   queue?: boolean;
+  /** agents.spawn only: queue automatically when all agents.maxConcurrent slots are busy. Set false to override agents.autoQueue: true. */
+  autoQueue?: boolean;
   /** Opt in to session persistence for hook-based observability and external trace ingestion. */
   persistSession?: boolean;
 }
@@ -783,6 +786,26 @@ interface FabricAgentDefinition {
   /** Set when the file cannot be used; name is then the file name without .md. */
   error?: string;
 }
+interface FabricAgentWorktreeDiffResult {
+  path: string;
+  branch?: string;
+  baseRef?: string;
+  stat: string;
+  patch: string;
+  changedFiles: string[];
+  untrackedFiles: string[];
+  truncated: boolean;
+}
+interface FabricAgentWorktreeMergeResult {
+  merged: boolean;
+  strategy: "ff-only" | "merge" | "squash";
+  branch: string;
+  targetBranch: string;
+  targetHead?: string;
+  conflicts?: string[];
+  cleanedUp?: boolean;
+  dryRun?: boolean;
+}
 interface FabricAgentsApi {
   run(args: FabricAgentRequest): Promise<FabricAgentResult>;
   /** Hosted capability only; resumes a paused direct child without exposing its checkpoint. */
@@ -837,6 +860,14 @@ interface FabricAgentsApi {
   models(args?: { runner?: FabricAgentRunner; refresh?: boolean; model?: string }): Promise<FabricModelInfo[]>;
   stop(args: FabricAgentTargetArgs): Promise<FabricAgentResult | FabricActorInfo | FabricRemoteControlResult>;
   cleanup(args: FabricAgentTargetArgs & { deleteBranch?: boolean; delete_branch?: boolean }): Promise<{ cleaned: boolean }>;
+  diff(args: FabricAgentTargetArgs & { maxChars?: number; files?: string[] }): Promise<FabricAgentWorktreeDiffResult>;
+  merge(args: FabricAgentTargetArgs & {
+    strategy?: "ff-only" | "merge" | "squash";
+    commitMessage?: string;
+    dryRun?: boolean;
+    cleanup?: boolean;
+    deleteBranch?: boolean;
+  }): Promise<FabricAgentWorktreeMergeResult>;
   /** Park an idle hosted run of this session; the runner must declare the sleep capability. */
   sleep(args: { id: string }): Promise<{ id: string; requested: "sleep" }>;
   /** Resume a hosted run that agents.sleep parked. */
@@ -1630,7 +1661,10 @@ interface FabricPrewalkApi {
     steps: string[];
     verification: string[];
     risks: string;
-  }): Promise<{ recorded: true; readiness: "ready"; plan: string }>;
+    files?: string[];
+    verifyCommands?: string[];
+    handoffNow?: boolean;
+  }): Promise<{ recorded: true; readiness: "ready"; plan: string; handoffScheduled?: boolean }>;
   status(): Promise<{
     state: "idle" | "armed" | "handing_off" | "continuation_pending";
     planRequired: boolean;

@@ -115,6 +115,7 @@ export class PrewalkController {
   #claimSeq = new Map<string, number>();
   #borrowed: FabricPrewalkBorrowedMain | undefined;
   #requirePlan = false;
+  #handoffOnPlan = false;
   #plan: PrewalkPlan | undefined;
   #planPrompts = 0;
   #pendingMessage: PrewalkContinuationMessage | undefined;
@@ -130,6 +131,7 @@ export class PrewalkController {
     task?: string;
     alwaysRearm?: boolean;
     requirePlan?: boolean;
+    handoffOnPlan?: boolean;
     thinking?: FabricThinking;
   }): FabricPrewalkStatus {
     const model = input.model.trim();
@@ -141,6 +143,7 @@ export class PrewalkController {
     this.#settling.clear();
     // Each arm cycle owes its own plan checkpoint: a re-arm is a new task.
     this.#requirePlan = input.requirePlan === true;
+    this.#handoffOnPlan = input.handoffOnPlan === true;
     this.#plan = undefined;
     this.#planPrompts = 0;
     this.#pendingMessage = undefined;
@@ -199,6 +202,10 @@ export class PrewalkController {
 
   planReady(sessionId?: string): boolean {
     return this.isArmed(sessionId) && this.#plan !== undefined;
+  }
+
+  handoffsOnPlan(sessionId?: string): boolean {
+    return this.isArmed(sessionId) && this.#handoffOnPlan;
   }
 
   // Bounded readiness snapshot for status surfaces and the prewalk.status action.
@@ -424,9 +431,13 @@ export class PrewalkController {
       this.completeTask();
       return undefined;
     }
-    const mutation = audits.find(
-      (audit) => PREWALK_TRIGGER_REFS.has(audit.ref) && audit.success === true,
-    );
+    const mutation =
+      audits.find(
+        (audit) => PREWALK_TRIGGER_REFS.has(audit.ref) && audit.success === true,
+      ) ??
+      (this.#plan !== undefined && (this.#handoffOnPlan || this.#plan.handoffNow === true)
+        ? audits.find((audit) => audit.ref === "prewalk.plan" && audit.success === true)
+        : undefined);
     if (!mutation) return undefined;
     const arm = this.#snapshotArm();
     if (!arm) return undefined;
@@ -500,6 +511,7 @@ export class PrewalkController {
   cancel(): void {
     this.#settling.clear();
     this.#requirePlan = false;
+    this.#handoffOnPlan = false;
     this.#plan = undefined;
     this.#planPrompts = 0;
     this.#pendingMessage = undefined;

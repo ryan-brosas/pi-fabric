@@ -100,8 +100,18 @@ export class PrewalkProvider implements FabricProvider {
           kind: "custom",
           name: "Prewalk plan recorded",
         });
-        context.update("Prewalk plan recorded; the next mutation hands off to the executor");
-        return { recorded: true, readiness: "ready", plan: prewalkPlanText(plan) };
+        const handoffScheduled = plan.handoffNow === true || this.controller.handoffsOnPlan(sessionId);
+        context.update(
+          handoffScheduled
+            ? "Prewalk plan recorded; handing off to the executor at this boundary"
+            : "Prewalk plan recorded; the next mutation hands off to the executor",
+        );
+        return {
+          recorded: true,
+          readiness: "ready",
+          plan: prewalkPlanText(plan),
+          ...(handoffScheduled ? { handoffScheduled: true } : {}),
+        };
       }
       case "status": {
         const status = this.controller.status();

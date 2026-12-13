@@ -166,6 +166,26 @@ const clipUtf8 = (text: string, maxBytes: number): string => {
   return out;
 };
 
+const DECISION_OR_FILE_HIGHLIGHT =
+  /\b(?:decid\w*|plan|approach|instead|however|avoid|risk|bug|root cause|conclusion|verify|must|key)\b|(?:^|[\s(`'"])(?:src|tests|lib|scripts|docs)\/[\w./-]+/i;
+
+const extractThinkingSummary = (text: string): string => {
+  const first = firstLineOf(text).trim();
+  if (!first) return "";
+  const seen = new Set<string>([first]);
+  const highlights: string[] = [];
+  for (const rawLine of text.split("\n").slice(1)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    if (!DECISION_OR_FILE_HIGHLIGHT.test(trimmed)) continue;
+    seen.add(trimmed);
+    highlights.push(truncate(trimmed, MAX_DIGEST_LINE));
+    if (highlights.length >= 2) break;
+  }
+  if (highlights.length === 0) return truncate(first, MAX_DIGEST_LINE);
+  return truncate([truncate(first, MAX_DIGEST_LINE), ...highlights].join(" | "), 180);
+};
+
 // Bounded continuity bridge for executors whose reasoning channel cannot
 // accept prior thinking: the current task's newest few first-lines, cited by
 // stable entry id. Custom checkpoint/continuation messages are not new tasks.
@@ -198,7 +218,7 @@ export const buildThinkingDigest = (
     for (const part of message.content as unknown[]) {
       if (!isThinkingPart(part)) continue;
       const text = typeof part.thinking === "string" ? part.thinking : "";
-      const line = truncate(firstLineOf(text).trim(), MAX_DIGEST_LINE);
+      const line = extractThinkingSummary(text);
       if (line) blocks.push({ entryId: entry.id, line });
     }
   }

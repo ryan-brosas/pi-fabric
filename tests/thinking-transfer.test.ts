@@ -246,4 +246,26 @@ describe("thinking continuity digest", () => {
     expect(digest!.content).toContain("deliberation, not commitments");
     expect(Buffer.byteLength(digest!.content, "utf8")).toBeLessThanOrEqual(2048);
   });
+
+  it("extracts key decision and file highlights from multi-line thinking blocks within budget", () => {
+    const digest = buildThinkingDigest([
+      user("u1", "fix race"),
+      assistant("a-multi", [
+        {
+          type: "thinking",
+          thinking: [
+            "Inspecting manager startup timing.",
+            "Chatter line that adds nothing special.",
+            "Decision: modify src/agents/manager.ts instead of spawning early.",
+            "Risk: avoid leaking child handles across retries.",
+          ].join("\n"),
+        },
+      ]),
+    ], kimi);
+    expect(digest).toBeDefined();
+    expect(digest!.content).toContain("Inspecting manager startup timing.");
+    expect(digest!.content).toContain("src/agents/manager.ts");
+    expect(digest!.content).toContain("avoid leaking child handles");
+    expect(Buffer.byteLength(digest!.content, "utf8")).toBeLessThanOrEqual(2048);
+  });
 });
