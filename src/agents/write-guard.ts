@@ -10,10 +10,13 @@ export interface FabricWritePolicy {
   /** Canonical absolute roots; empty with readOnly. */
   writableRoots: string[];
   shell: "deny" | "unconfined";
+  /** Canonical absolute roots denied for read/list/search and write tools. */
+  deniedReadRoots?: string[];
 }
 
 const DENY_ALL: FabricWritePolicy = { readOnly: true, writableRoots: [], shell: "deny" };
 const WRITE_TOOLS = new Set(["write", "edit"]);
+const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 
 /** Malformed policy text fails closed to read-only with shell denied. */
@@ -24,13 +27,20 @@ export const readWritePolicy = (
   try {
     const value = JSON.parse(raw) as Partial<FabricWritePolicy>;
     const roots = value.writableRoots;
+    const denied = value.deniedReadRoots;
     if (
       typeof value.readOnly !== "boolean" ||
       (value.shell !== "deny" && value.shell !== "unconfined") ||
       !Array.isArray(roots) ||
-      roots.some((root) => typeof root !== "string" || !path.isAbsolute(root))
+      roots.some((root) => typeof root !== "string" || !path.isAbsolute(root)) ||
+      (denied !== undefined && (!Array.isArray(denied) || denied.some((root) => typeof root !== "string" || !path.isAbsolute(root))))
     ) return DENY_ALL;
-    return { readOnly: value.readOnly, writableRoots: value.readOnly ? [] : roots, shell: value.shell };
+    return {
+      readOnly: value.readOnly,
+      writableRoots: value.readOnly ? [] : roots,
+      shell: value.shell,
+      ...(denied && denied.length > 0 ? { deniedReadRoots: denied } : {}),
+    };
   } catch {
     return DENY_ALL;
   }
@@ -82,9 +92,24 @@ export const writePolicyDenial = (
       ? undefined
       : `Fabric write policy refuses ${toolName}: shell commands cannot be confined; the parent must request shell: "unconfined"`;
   }
+  const args = typeof input === "object" && input !== null ? input as Record<string, unknown> : {};
+  const deniedReads = policy.deniedReadRoots;
+  if (deniedReads && deniedReads.length > 0 && (READ_TOOLS.has(toolName) || WRITE_TOOLS.has(toolName))) {
+    const rawReadTarget = [args.path, args.file_path, args.filePath, args.cwd, args.dir, args.directory].find(
+      (value) => typeof value === "string" && value.length > 0,
+    ) as string | undefined;
+    try {
+      const lexical = resolveToolPath(rawReadTarget ?? cwd, cwd);
+      const real = nearestRealPath(lexical);
+      if (deniedReads.some((root) => isInside(root, lexical) || isInside(root, real))) {
+        return `Fabric write policy refuses ${toolName} inside denied read root: ${rawReadTarget ?? cwd}`;
+      }
+    } catch {
+      return `Fabric write policy refuses ${toolName} inside denied read root: ${rawReadTarget ?? cwd}`;
+    }
+  }
   if (!WRITE_TOOLS.has(toolName)) return undefined;
   if (policy.readOnly) return `Fabric write policy refuses ${toolName}: this agent is read-only`;
-  const args = typeof input === "object" && input !== null ? input as Record<string, unknown> : {};
   const raw = [args.path, args.file_path, args.filePath].find((value) => typeof value === "string");
   if (typeof raw !== "string" || raw === "") return `Fabric write policy refuses ${toolName}: no path argument`;
   try {

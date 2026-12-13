@@ -36,11 +36,15 @@ export const readAgentLineage = (
 export interface AgentWritePolicyRequest {
   readOnly?: boolean;
   writableRoots?: string[];
+  deniedReadRoots?: string[];
   shell?: "deny" | "unconfined";
 }
 
 export const requestsWritePolicy = (request: AgentWritePolicyRequest): boolean =>
-  request.readOnly !== undefined || request.writableRoots !== undefined || request.shell !== undefined;
+  request.readOnly !== undefined ||
+  request.writableRoots !== undefined ||
+  request.deniedReadRoots !== undefined ||
+  request.shell !== undefined;
 
 /** Shape checks that must pass before admission or worktree side effects. */
 export const checkWritePolicyRequest = (request: AgentWritePolicyRequest): void => {
@@ -49,6 +53,15 @@ export const checkWritePolicyRequest = (request: AgentWritePolicyRequest): void 
   }
   if (request.shell !== undefined && request.shell !== "deny" && request.shell !== "unconfined") {
     throw new Error('shell must be "deny" or "unconfined"');
+  }
+  if (request.deniedReadRoots !== undefined) {
+    if (
+      !Array.isArray(request.deniedReadRoots) ||
+      request.deniedReadRoots.length > MAX_WRITABLE_ROOTS ||
+      request.deniedReadRoots.some((root) => typeof root !== "string" || !root.trim() || root.length > MAX_ROOT_CHARS)
+    ) {
+      throw new Error(`deniedReadRoots must be at most ${MAX_WRITABLE_ROOTS} non-empty paths`);
+    }
   }
   const roots = request.writableRoots;
   if (roots === undefined) return;
@@ -93,7 +106,20 @@ export const resolveChildWritePolicy = (
   if (parent?.shell === "deny" && shell === "unconfined") {
     throw new Error('A shell-confined agent cannot launch a child with shell: "unconfined"');
   }
-  if (readOnly) return { readOnly, writableRoots: [], shell };
+  const deniedSet = new Set<string>(parent?.deniedReadRoots ?? []);
+  for (const denied of request.deniedReadRoots ?? []) {
+    const absolute = path.resolve(cwd, denied);
+    deniedSet.add(fs.existsSync(absolute) ? fs.realpathSync(absolute) : nearestExisting(absolute));
+  }
+  const deniedReadRoots = [...deniedSet].sort();
+  if (readOnly) {
+    return {
+      readOnly,
+      writableRoots: [],
+      shell,
+      ...(deniedReadRoots.length > 0 ? { deniedReadRoots } : {}),
+    };
+  }
   const realCwd = fs.realpathSync(cwd);
   const within = (target: string): boolean => !parent || parent.writableRoots.some((root) => isInside(root, target));
   const roots = request.writableRoots ?? (parent ? parent.writableRoots : [cwd]);
@@ -113,5 +139,10 @@ export const resolveChildWritePolicy = (
     if (!within(real)) throw new Error(`Writable root is outside the caller's writable roots: ${root}`);
     resolved.add(real);
   }
-  return { readOnly, writableRoots: [...resolved].sort(), shell };
+  return {
+    readOnly,
+    writableRoots: [...resolved].sort(),
+    shell,
+    ...(deniedReadRoots.length > 0 ? { deniedReadRoots } : {}),
+  };
 };

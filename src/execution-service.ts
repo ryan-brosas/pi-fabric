@@ -65,6 +65,7 @@ import {
   sanitizeFabricMediaText,
   sanitizeFabricMediaValue,
 } from "./core/media-sanitize.js";
+import { redactInlineSecrets, redactSecretsInValue } from "./util.js";
 import { fabricExecTitleHintCached } from "./ui/fabric-title-hint.js";
 import type {
   FabricHostCall,
@@ -1133,6 +1134,7 @@ export class FabricExecutionService {
       }
       const participants = this.#participants;
       const separator = ref.indexOf(".");
+      let invokedAction: ResolvedFabricAction | undefined;
       const value = await this.registry.invoke(ref, args, {
         ...callContext,
         // Trusted providers may pause only while awaiting a human decision.
@@ -1171,6 +1173,7 @@ export class FabricExecutionService {
             }
           : {}),
         approve: async (action, preparedArgs, signal = callContext.signal) => {
+          invokedAction = action;
           if (action.ref === "schema.commit") {
             await approval.approve({ ...action, risk: "write" }, preparedArgs, approvalWait, signal);
             await approval.approve({ ...action, risk: "execute" }, preparedArgs, approvalWait, signal);
@@ -1189,6 +1192,14 @@ export class FabricExecutionService {
         traceOperation,
         observeInvocation,
       });
+      if (
+        invokedAction?.provider === "mcp" ||
+        invokedAction?.risk === "network" ||
+        ref.startsWith("mcp.") ||
+        ref.startsWith("web.")
+      ) {
+        this.sessionApprovals.markTainted(ref);
+      }
       if (journal && callContext.journalSeq !== undefined && sessionRedoRefs.has(ref)) {
         const mark = sessionMark(options.context);
         if (mark) sessionMarks.set(callContext.journalSeq, mark);
@@ -1995,8 +2006,10 @@ export class FabricExecutionService {
     return {
       success: succeeded,
       kernel: python ? "python" : "typescript",
-      value: (sanitizedValue.value as { value: unknown }).value,
-      logs: [...sandboxResult.logs, ...nestedLogs, ...imageArtifacts].map(sanitizeFabricMediaText),
+      value: redactSecretsInValue((sanitizedValue.value as { value: unknown }).value),
+      logs: [...sandboxResult.logs, ...nestedLogs, ...imageArtifacts].map(
+        (line) => redactInlineSecrets(sanitizeFabricMediaText(line)),
+      ),
       ...(sanitizedValue.images.length > 0 ? { media: sanitizedValue.images } : {}),
       audits,
       phases,
@@ -2005,7 +2018,9 @@ export class FabricExecutionService {
       trace: traceRecorder.seal(runOutcome, phases),
       ...(assessment ? { assessment: assessment.seal(runOutcome) } : {}),
       elapsedMs: performance.now() - startedAt,
-      ...(sandboxResult.error ? { error: sanitizeFabricMediaText(sandboxResult.error) } : {}),
+      ...(sandboxResult.error
+        ? { error: redactInlineSecrets(sanitizeFabricMediaText(sandboxResult.error)) }
+        : {}),
       ...(handoffRequest ? { handoffRequest } : {}),
       ...(ownedWork.length > 0 ? { ownedWork } : {}),
       ...(classifierUsages.length > 0

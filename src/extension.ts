@@ -1027,6 +1027,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (interrupted) state.compact.cancel();
     const settledInPlace = await settleInPlacePrewalk(state.prewalk, pi, context, {
       compactOnReturn: !interrupted && state.config.prewalk.compactOnReturn,
+      ...(state.config.prewalk.compactOnReturnMinTokens !== undefined
+        ? { compactOnReturnMinTokens: state.config.prewalk.compactOnReturnMinTokens }
+        : {}),
       compact: state.compact,
     });
     if (!settledInPlace && state.prewalk.settleTask(sessionId)) {
@@ -1280,11 +1283,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     unsubscribeExtractiveConfig();
   });
   pi.on("before_agent_start", async (event, context) => {
+    const prompt = userPromptText(event);
+    if (prompt !== undefined) state.sessionApprovals.clearTaint();
     if (!extractiveConfig()?.enabled) { invalidateExtractive(true); return; }
     // A custom message has no prompt to rank against, and the view anchors
     // before the last user message, which here is an earlier turn. Drop any
     // prepared view but keep the annotation cache for the next user run.
-    const prompt = userPromptText(event);
     if (prompt === undefined) { invalidateExtractive(); return; }
     const epoch = ++extractiveEpoch;
     const sessionId = context.sessionManager.getSessionId();

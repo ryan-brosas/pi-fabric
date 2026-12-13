@@ -79,3 +79,65 @@ export const truncateMiddle = (value: string, maxChars: number): string => {
   if (kept <= 0) return value.slice(0, safeSliceEnd(value, limit));
   return `${value.slice(0, headEnd)}${marker}${value.slice(tailStart)}`;
 };
+
+const INLINE_BEARER = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+const INLINE_BASIC = /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi;
+const INLINE_KNOWN_TOKEN = /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,}|sk_live_[A-Za-z0-9_-]{12,}|(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16})\b/g;
+const INLINE_PEM_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const INLINE_HEADER = /\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-Api-Key)\s*:\s*[^\r\n;]+/gi;
+const INLINE_ENV_ASSIGN = /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|COOKIE)[A-Z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi;
+const INLINE_CLI_FLAG = /(--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|cookie))(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi;
+const INLINE_URL_CREDS = /(https?:\/\/)[^\s/:@]+:[^\s/@]+@/gi;
+
+export const redactInlineSecrets = (value: string): string =>
+  value
+    .replace(INLINE_PEM_BLOCK, "[redacted private key]")
+    .replace(INLINE_BEARER, "Bearer [redacted]")
+    .replace(INLINE_BASIC, "Basic [redacted]")
+    .replace(INLINE_KNOWN_TOKEN, "[redacted]")
+    .replace(INLINE_HEADER, "$1: [redacted]")
+    .replace(INLINE_ENV_ASSIGN, "$1=[redacted]")
+    .replace(INLINE_CLI_FLAG, "$1=[redacted]")
+    .replace(INLINE_URL_CREDS, "$1[redacted]@");
+
+const MAX_WALK_DEPTH = 16;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+/**
+ * Recursively redact inline secrets across strings, arrays, and plain objects
+ * without mutating the input or breaking non-plain objects / cycles.
+ */
+export const redactSecretsInValue = (
+  value: unknown,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): unknown => {
+  if (typeof value === "string") return redactInlineSecrets(value);
+  if (depth >= MAX_WALK_DEPTH || typeof value !== "object" || value === null) return value;
+  if (seen.has(value)) return "[circular reference]";
+  if (Array.isArray(value)) {
+    seen.add(value);
+    let changed = false;
+    const out = value.map((item) => {
+      const next = redactSecretsInValue(item, depth + 1, seen);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  if (!isPlainObject(value)) return value;
+  seen.add(value);
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const next = redactSecretsInValue(entry, depth + 1, seen);
+    if (next !== entry) changed = true;
+    out[key] = next;
+  }
+  return changed ? out : value;
+};
