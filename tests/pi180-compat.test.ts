@@ -51,7 +51,7 @@ describe("Pi 1.8.0 compatibility", () => {
       customManager.appendMessage({ role: "user", content: "custom", timestamp: Date.now() });
       const customFile = customManager.getSessionFile()!;
       expect(formatHostedResumeCommand(customManager, agentDir, agentDir)).toBe(
-        `pi-fabric --session-dir ${JSON.stringify(customDir)} --session ${customManager.getSessionId()}`,
+        `pi-fabric --session-dir ${shellQuoteArg(customDir)} --session ${customManager.getSessionId()}`,
       );
 
       // Pi 1.8.0: SessionManager.open(file) without sessionDir uses cwd's default
@@ -60,7 +60,7 @@ describe("Pi 1.8.0 compatibility", () => {
       expect(openedExternal.getCustomSessionDir()).toBeUndefined();
       expect(openedExternal.usesDefaultSessionDir()).toBe(true);
       const externalCmd = formatHostedResumeCommand(openedExternal, agentDir, agentDir);
-      expect(externalCmd).toBe(`pi-fabric --session ${JSON.stringify(customFile)}`);
+      expect(externalCmd).toBe(`pi-fabric --session ${shellQuoteArg(customFile)}`);
     } finally {
       if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

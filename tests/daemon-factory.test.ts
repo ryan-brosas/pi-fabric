@@ -373,7 +373,8 @@ describe("FabricDaemonServer + FabricDaemonClient factory integration", () => {
     client2!.close();
 
     // Daemon should exit cleanly once idleExitMs elapses with 0 pins and 0 clients.
-    await new Promise((r) => setTimeout(r, 750));
+    // Observe owner.json removal passively so we never reconnect and reset the idle timer.
+    await waitFor(() => (!fs.existsSync(restarted.paths.ownerPath) ? true : undefined), 5_000);
     const afterIdleClient = await FabricDaemonClient.connectExisting({
       agentDir,
       runtimeDir,
