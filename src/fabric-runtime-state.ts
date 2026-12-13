@@ -132,7 +132,7 @@ import { CompactProvider } from "./providers/compact-provider.js";
 import { CacheProvider } from "./providers/cache-provider.js";
 import { ThinkingProvider } from "./providers/thinking-provider.js";
 import { ProgramsProvider } from "./providers/programs-provider.js";
-import { globalProgramsDirectory, ProgramStore, programsDirectory } from "./programs/store.js";
+import { createGlobalProgramStore, ProgramStore, programsDirectory } from "./programs/store.js";
 import { FabricThinkingController } from "./thinking-control.js";
 import { PrewalkProvider } from "./providers/prewalk-provider.js";
 import { ComponentsProvider } from "./providers/components-provider.js";
@@ -723,7 +723,7 @@ export class FabricRuntimeState {
         new ProgramStore(programsDirectory(context.cwd)),
         () => (this.#config ?? DEFAULT_FABRIC_CONFIG).executor.kernel,
         (parentToolCallId) => this.#execution?.nestedProgramRunner(parentToolCallId),
-        new ProgramStore(globalProgramsDirectory()),
+        createGlobalProgramStore(),
       ),
     }));
     const fabricSessionId = process.env.PI_FABRIC_SESSION_ID?.trim() || sessionId;

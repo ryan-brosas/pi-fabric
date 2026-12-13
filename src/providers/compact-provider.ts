@@ -171,6 +171,9 @@ const foldSchema = Type.Object({
   clear: Type.Optional(Type.Boolean({
     description: "Clear all recorded folds when true",
   })),
+  inspect: Type.Optional(Type.Boolean({
+    description: "Include inspectable message indices and previews when listing folds",
+  })),
 }, { additionalProperties: false });
 
 const descriptors: FabricActionDescriptor[] = [
@@ -310,6 +313,17 @@ const branchOf = (context: FabricInvocationContext) => {
   }
 };
 
+const messagesOf = (context: FabricInvocationContext): readonly unknown[] | undefined => {
+  try {
+    const built = (context.extensionContext?.sessionManager as {
+      buildSessionContext?: () => { messages?: unknown };
+    } | undefined)?.buildSessionContext?.();
+    return Array.isArray(built?.messages) ? built.messages : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export class CompactProvider implements FabricProvider {
   readonly name = "compact";
   readonly description =
@@ -348,25 +362,48 @@ export class CompactProvider implements FabricProvider {
     args: Record<string, unknown>,
     context: FabricInvocationContext,
   ): Promise<unknown> {
-    const allowedKeys = new Set(["start", "end", "summary", "restore", "clear"]);
+    const allowedKeys = new Set(["start", "end", "summary", "restore", "clear", "inspect"]);
     for (const key of Object.keys(args)) {
       if (!allowedKeys.has(key)) throw new Error(`Invalid compact.fold arguments: unknown field ${key}`);
     }
+    if (args.inspect !== undefined && typeof args.inspect !== "boolean") {
+      throw new Error("Invalid compact.fold arguments: inspect must be a boolean");
+    }
+    const hasMutationField = args.start !== undefined
+      || args.end !== undefined
+      || args.summary !== undefined
+      || args.restore !== undefined
+      || args.clear !== undefined;
+    if (args.inspect !== undefined && hasMutationField) {
+      throw new Error("Invalid compact.fold arguments: inspect cannot be combined with create, restore, or clear");
+    }
     const branch = branchOf(context);
+    const messages = messagesOf(context);
     const {
       COMPACTION_FOLD_ENTRY_TYPE,
       mutateCompactionFolds,
       readCompactionFoldLedger,
+      summarizeFoldableMessages,
     } = await import("../compaction/fold.js");
     const ledger = branch ? readCompactionFoldLedger(branch) : { folds: [], maxId: 0 };
     const observedOwner = ownerFromContext(context.extensionContext);
     const owner = this.options.foldOwner?.() ?? (observedOwner !== "none" ? observedOwner : undefined);
     const result = mutateCompactionFolds(ledger.folds, args, {
+      ...(messages !== undefined ? { messageCount: messages.length, messages } : {}),
       prevMaxId: ledger.maxId,
       ...(owner ? { owner } : {}),
     });
     if (!result.mutated && result.restored === undefined && result.cleared === undefined) {
-      return { folds: result.folds };
+      const shouldInspect = Object.keys(args).length === 0 || args.inspect === true;
+      return {
+        folds: result.folds,
+        ...(shouldInspect && messages !== undefined
+          ? {
+              messageCount: messages.length,
+              messages: summarizeFoldableMessages(messages, result.folds),
+            }
+          : {}),
+      };
     }
     if (result.mutated) {
       if (!branch || !this.options.appendEntry) {

@@ -527,11 +527,15 @@ export class FabricUiController {
           worktreeMerge: async (id) => {
             const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
             const agentId = actor?.worker?.id ?? id;
-            const result = await this.state.agents.mergeWorktree(agentId);
+            const result = await this.state.agents.mergeWorktree(agentId, {
+              autoCommit: true,
+              parkOnDirtyParent: true,
+            });
             if (epoch === this.#epoch) this.#refresh();
             if (!result.merged) {
-              const conflicts = result.conflicts?.length ? ` · conflicts: ${result.conflicts.join(", ")}` : "";
-              return { summary: `Merge not completed for ${result.branch} → ${result.targetBranch}${conflicts}` };
+              const parked = result.parked ? ` · parked (${result.parkReason ?? "blocked"})` : "";
+              const conflicts = result.conflicts?.length ? ` · ${result.conflicts.join(", ")}` : "";
+              return { summary: `Merge not completed for ${result.branch} → ${result.targetBranch}${parked}${conflicts}` };
             }
             return { summary: `Merged ${result.branch} into ${result.targetBranch} (${result.strategy})` };
           },

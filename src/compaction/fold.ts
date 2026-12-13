@@ -25,6 +25,15 @@ export interface CompactionFoldMutateArgs {
   summary?: unknown;
   restore?: unknown;
   clear?: unknown;
+  inspect?: unknown;
+}
+
+export interface FoldableMessageSummary {
+  index: number;
+  role: string;
+  chars: number;
+  preview: string;
+  foldedBy?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -119,6 +128,76 @@ const rangeBreaksToolPairing = (messages: readonly unknown[], start: number, end
 
 const formatFoldRangeTag = (start: number, end: number): string =>
   `<acp>m${String(start).padStart(5, "0")}-m${String(end).padStart(5, "0")}</acp>`;
+
+const messageTextSummary = (message: unknown): { chars: number; preview: string } => {
+  if (!isRecord(message)) return { chars: 0, preview: "" };
+  let chars = 0;
+  let rawPreview = "";
+  const content = message.content;
+  if (typeof content === "string") {
+    chars = content.length;
+    rawPreview = content;
+  } else if (Array.isArray(content)) {
+    const previewParts: string[] = [];
+    for (const part of content) {
+      if (!isRecord(part)) continue;
+      if (part.type === "text" && typeof part.text === "string") {
+        chars += part.text.length;
+        previewParts.push(part.text);
+      } else if (part.type === "toolCall" && typeof part.name === "string") {
+        let argLen = 0;
+        try {
+          argLen = part.arguments !== undefined ? JSON.stringify(part.arguments).length : 0;
+        } catch {
+          argLen = 0;
+        }
+        chars += part.name.length + argLen;
+        previewParts.push(`[toolCall ${part.name}]`);
+      } else if (part.type === "thinking") {
+        if (typeof part.thinking === "string") chars += part.thinking.length;
+        previewParts.push("[thinking]");
+      } else if (part.type === "image") {
+        previewParts.push("[image]");
+      }
+    }
+    rawPreview = previewParts.join(" ");
+  } else if (typeof message.summary === "string") {
+    chars = message.summary.length;
+    rawPreview = message.summary;
+  } else if (typeof message.command === "string") {
+    chars = message.command.length;
+    rawPreview = message.command;
+  }
+  const collapsed = rawPreview.replace(/\s+/g, " ").trim();
+  const preview = collapsed.length > 100 ? `${collapsed.slice(0, 99)}…` : collapsed;
+  return { chars, preview };
+};
+
+/** Summarizes real branch message indices and active fold coverage for compact.fold inspection. */
+export const summarizeFoldableMessages = (
+  messages: readonly unknown[],
+  folds: readonly CompactionFoldRecord[],
+  limit = 40,
+): FoldableMessageSummary[] => {
+  const cap = Number.isFinite(limit) && limit >= 0 ? Math.floor(limit) : 40;
+  const count = Math.min(messages.length, cap);
+  const activeFolds = folds.filter((fold) => fold.active);
+  const summaries: FoldableMessageSummary[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const msg = messages[index];
+    const role = isRecord(msg) && typeof msg.role === "string" && msg.role ? msg.role : "unknown";
+    const { chars, preview } = messageTextSummary(msg);
+    const foldedBy = activeFolds.find((fold) => index >= fold.start && index <= fold.end)?.id;
+    summaries.push({
+      index,
+      role,
+      chars,
+      preview,
+      ...(foldedBy ? { foldedBy } : {}),
+    });
+  }
+  return summaries;
+};
 
 /** Replaces active, non-overlapping, pairing-safe ranges with `<acp>` summary messages. */
 export const applyCompactionFolds = <T>(

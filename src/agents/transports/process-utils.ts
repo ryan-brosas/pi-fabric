@@ -12,7 +12,12 @@ export interface ExecFileResult {
 export const executeFile = (
   command: string,
   args: string[],
-  options: { cwd?: string; timeoutMs?: number } = {},
+  options: {
+    cwd?: string;
+    timeoutMs?: number;
+    windowsVerbatimArguments?: boolean;
+    windowsHide?: boolean;
+  } = {},
 ): Promise<ExecFileResult> =>
   new Promise((resolve, reject) => {
     execFile(
@@ -23,6 +28,8 @@ export const executeFile = (
         maxBuffer: 10 * 1024 * 1024,
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
+        ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        ...(options.windowsHide ? { windowsHide: true } : {}),
       },
       (error, stdout, stderr) => {
         if (error) {

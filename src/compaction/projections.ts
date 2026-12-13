@@ -118,6 +118,8 @@ interface StructuralOperation {
   error?: string;
   result?: unknown;
   nested: boolean;
+  lineRange?: string;
+  symbols?: readonly string[];
 }
 
 const collectOperations = (events: CompactionEvent[]): StructuralOperation[] => {
@@ -141,6 +143,8 @@ const collectOperations = (events: CompactionEvent[]): StructuralOperation[] => 
         ...(event.error !== undefined ? { error: event.error } : {}),
         ...(event.result !== undefined ? { result: event.result } : {}),
         nested: true,
+        ...(event.lineRange ? { lineRange: event.lineRange } : {}),
+        ...(event.symbols ? { symbols: event.symbols } : {}),
       });
       continue;
     }
@@ -160,6 +164,8 @@ const collectOperations = (events: CompactionEvent[]): StructuralOperation[] => 
         outcome: event.isError ? "failed" : "succeeded",
         ...(event.isError && error ? { error } : {}),
         nested: false,
+        ...(event.lineRange ? { lineRange: event.lineRange } : {}),
+        ...(event.symbols ? { symbols: event.symbols } : {}),
       });
       continue;
     }
@@ -251,7 +257,39 @@ const projectGoal = (events: CompactionEvent[], protectedUsers: ReadonlySet<stri
 interface FileAddress {
   path: string;
   entryId: string;
+  lineRange?: string;
+  symbols?: string[];
 }
+
+const MAX_READ_FACT_ANNOTATION = 100;
+
+const formatReadAnnotation = (item: FileAddress): string => {
+  const range = item.lineRange?.trim();
+  const syms = item.symbols && item.symbols.length > 0 ? item.symbols.join(", ") : "";
+  if (!range && !syms) return "";
+  const inner = range && syms ? `${range}: ${syms}` : range || syms;
+  const wrapped = `(${inner})`;
+  if (wrapped.length <= MAX_READ_FACT_ANNOTATION) return wrapped;
+  return `(${inner.slice(0, MAX_READ_FACT_ANNOTATION - 3)}…)`;
+};
+
+const mergeReadMetadata = (target: FileAddress, operation: StructuralOperation): void => {
+  if (!target.lineRange && operation.lineRange) {
+    target.lineRange = operation.lineRange;
+  }
+  if (operation.symbols && operation.symbols.length > 0) {
+    const merged = target.symbols ? [...target.symbols] : [];
+    const seen = new Set(merged);
+    for (const sym of operation.symbols) {
+      if (!seen.has(sym)) {
+        seen.add(sym);
+        merged.push(sym);
+        if (merged.length >= 6) break;
+      }
+    }
+    if (merged.length > 0) target.symbols = merged;
+  }
+};
 
 const projectFiles = (events: CompactionEvent[]): ProjectedSection => {
   const read = new Map<string, FileAddress>();
@@ -263,14 +301,20 @@ const projectFiles = (events: CompactionEvent[]): ProjectedSection => {
     if (!isFileOperation(operation) || operation.outcome !== "succeeded") continue;
     const path = pathOf(operation.args);
     if (!path) continue;
-    const address = { path, entryId: operation.address };
+    const address: FileAddress = { path, entryId: operation.address };
     if (operation.tool === "write") {
       const target = resultProvesCreation(operation.result) ? created : written;
       if (!target.has(path)) target.set(path, address);
     } else if (operation.tool === "edit") {
       if (!modified.has(path)) modified.set(path, address);
-    } else if (!read.has(path)) {
-      read.set(path, address);
+    } else {
+      const existing = read.get(path);
+      if (!existing) {
+        mergeReadMetadata(address, operation);
+        read.set(path, address);
+      } else {
+        mergeReadMetadata(existing, operation);
+      }
     }
   }
 
@@ -316,7 +360,8 @@ const projectFiles = (events: CompactionEvent[]): ProjectedSection => {
         )}`);
       }
       const item = sampled.values[index]!;
-      lines.push(`  ${stripRoot(root, item.path)} [entry ${item.entryId}]`);
+      const annotation = header === "Read:" ? formatReadAnnotation(item) : "";
+      lines.push(`  ${stripRoot(root, item.path)}${annotation ? ` ${annotation}` : ""} [entry ${item.entryId}]`);
     }
   };
 
@@ -418,6 +463,398 @@ const canonicalPathKey = (rawPath: string): string => {
 const normalizedShellCommand = (command: string): string =>
   command.trim().replace(/\s+/g, " ");
 
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/;
+const STANDALONE_REDIRECT_RE = /^(?:\d*>>?|\d*<&|&>>?|<<?)$/;
+const ATTACHED_REDIRECT_RE = /^(?:\d*>>?\S+|\d*>&\d+|\d*<&\d+|&>>?\S+|<\S+)$/;
+
+const splitShellWords = (input: string): string[] => {
+  const words: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < input.length; index += 1) {
+    const ch = input[index]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && index + 1 < input.length) {
+        current += input[index + 1]!;
+        index += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && index + 1 < input.length && /[\s"'\\]/.test(input[index + 1]!)) {
+      current += input[index + 1]!;
+      index += 1;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        words.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) words.push(current);
+  return words;
+};
+
+const primaryShellSegment = (raw: string): string | undefined => {
+  let segment = raw.trim();
+  for (let depth = 0; depth < 3; depth += 1) {
+    let quote: "'" | '"' | null = null;
+    let sepIdx = -1;
+    let sepLen = 0;
+    for (let i = 0; i < segment.length; i += 1) {
+      const ch = segment[i]!;
+      if (quote) {
+        if (ch === "\\" && quote === '"' && i + 1 < segment.length) i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === ";") {
+        sepIdx = i;
+        sepLen = 1;
+        break;
+      }
+      if (ch === "&" && segment[i + 1] === "&") {
+        sepIdx = i;
+        sepLen = 2;
+        break;
+      }
+    }
+    if (sepIdx < 0) break;
+    const head = segment.slice(0, sepIdx).trim();
+    if (/^cd(?:\s|$)/.test(head)) {
+      segment = segment.slice(sepIdx + sepLen).trim();
+      continue;
+    }
+    break;
+  }
+
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "|" && segment[i + 1] !== "|") {
+      segment = segment.slice(0, i).trim();
+      break;
+    }
+    if (ch === ";" || (ch === "&" && segment[i + 1] === "&") || (ch === "|" && segment[i + 1] === "|")) {
+      return undefined;
+    }
+  }
+  return segment || undefined;
+};
+
+const stripRedirections = (words: string[]): string[] => {
+  const cleaned: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (STANDALONE_REDIRECT_RE.test(word)) {
+      i += 1;
+      continue;
+    }
+    if (ATTACHED_REDIRECT_RE.test(word)) continue;
+    cleaned.push(word);
+  }
+  return cleaned;
+};
+
+const baseExecutable = (raw: string): string => {
+  const base = raw.split(/[\\/]/).at(-1) ?? raw;
+  return base.toLowerCase().replace(/\.(?:cmd|exe|bat)$/, "");
+};
+
+const collectTargetTokens = (
+  args: readonly string[],
+  valueFlags: ReadonlySet<string>,
+  targetFlags: ReadonlySet<string>,
+  ignoredTargets: ReadonlySet<string> = new Set(),
+): string | undefined => {
+  const targets: string[] = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (!afterDoubleDash && token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && token.startsWith("-")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx > 0) {
+        const flag = token.slice(0, eqIdx);
+        const val = token.slice(eqIdx + 1);
+        if (targetFlags.has(flag) && val && !ignoredTargets.has(val)) {
+          targets.push(canonicalPathKey(val));
+        }
+        continue;
+      }
+      if (targetFlags.has(token)) {
+        const next = args[i + 1];
+        if (next && !ignoredTargets.has(next)) {
+          targets.push(canonicalPathKey(next));
+          i += 1;
+        }
+        continue;
+      }
+      if (valueFlags.has(token)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (!ignoredTargets.has(token)) {
+      targets.push(canonicalPathKey(token));
+    }
+  }
+  if (targets.length === 0) return undefined;
+  return [...new Set(targets)].sort().join(" ");
+};
+
+const classifyPackageScript = (
+  script: string,
+  restArgs: readonly string[],
+  packageFilter?: string,
+): { family: string; target?: string } | undefined => {
+  const lower = script.toLowerCase();
+  const positionalTarget = collectTargetTokens(
+    restArgs,
+    new Set(["--base", "--filter", "--workspace", "-w", "--reporter", "-c", "--config"]),
+    new Set(["-t", "--testNamePattern"]),
+  );
+  const resolvedTarget = positionalTarget ?? (packageFilter ? canonicalPathKey(packageFilter) : undefined);
+
+  if (lower === "check" || lower === "check:fast") {
+    return resolvedTarget ? { family: "check", target: resolvedTarget } : { family: "check" };
+  }
+  if (lower === "typecheck" || lower === "type-check" || lower === "types" || lower === "check:types") {
+    return resolvedTarget ? { family: "typecheck", target: resolvedTarget } : { family: "typecheck" };
+  }
+  if (lower.startsWith("typecheck:")) {
+    const target = resolvedTarget ?? lower.slice("typecheck:".length);
+    return { family: "typecheck", ...(target ? { target } : {}) };
+  }
+  if (lower === "build") {
+    return resolvedTarget ? { family: "build", target: resolvedTarget } : { family: "build" };
+  }
+  if (lower.startsWith("build:")) {
+    const target = resolvedTarget ?? lower.slice("build:".length);
+    return { family: "build", ...(target ? { target } : {}) };
+  }
+  if (lower === "lint" || lower === "lint:ci") {
+    return resolvedTarget ? { family: "lint", target: resolvedTarget } : { family: "lint" };
+  }
+  if (lower.startsWith("lint:")) {
+    const target = resolvedTarget ?? lower.slice("lint:".length);
+    return { family: "lint", ...(target ? { target } : {}) };
+  }
+  if (lower === "test" || lower === "test:changed" || lower === "test:affected" || lower === "test:all" || lower === "test:ci") {
+    return resolvedTarget ? { family: "test", target: resolvedTarget } : { family: "test" };
+  }
+  if (lower === "test:related") {
+    return resolvedTarget ? { family: "test", target: resolvedTarget } : { family: "test" };
+  }
+  if (lower.startsWith("test:")) {
+    const suffix = lower.slice("test:".length);
+    const target = resolvedTarget ?? suffix;
+    return { family: "test", ...(target ? { target } : {}) };
+  }
+  return undefined;
+};
+
+export const extractCommandFamily = (cmd: string): { family: string; target?: string } | undefined => {
+  const segment = primaryShellSegment(cmd);
+  if (!segment) return undefined;
+  let words = stripRedirections(splitShellWords(segment));
+  while (words.length > 0) {
+    const first = words[0]!;
+    if (first === "env" || ENV_ASSIGNMENT_RE.test(first)) {
+      words = words.slice(1);
+      continue;
+    }
+    break;
+  }
+  if (words.length === 0) return undefined;
+
+  let bin = baseExecutable(words[0]!);
+  let rest = words.slice(1);
+
+  if (bin === "bunx" || bin === "npx") {
+    while (rest.length > 0 && (rest[0] === "-y" || rest[0] === "--yes" || rest[0] === "--no" || rest[0] === "--")) {
+      rest = rest.slice(1);
+    }
+    if (rest.length === 0) return undefined;
+    bin = baseExecutable(rest[0]!);
+    rest = rest.slice(1);
+  } else if ((bin === "bun" && rest[0] === "x") || (bin === "pnpm" && (rest[0] === "exec" || rest[0] === "dlx")) || (bin === "npm" && rest[0] === "exec")) {
+    rest = rest.slice(1);
+    while (rest.length > 0 && (rest[0] === "-y" || rest[0] === "--yes" || rest[0] === "--")) {
+      rest = rest.slice(1);
+    }
+    if (rest.length === 0) return undefined;
+    bin = baseExecutable(rest[0]!);
+    rest = rest.slice(1);
+  }
+
+  if (bin === "bun" || bin === "npm" || bin === "pnpm") {
+    let packageFilter: string | undefined;
+    const filtered: string[] = [];
+    for (let i = 0; i < rest.length; i += 1) {
+      const tok = rest[i]!;
+      if (tok === "--filter" || tok === "--workspace" || tok === "-w") {
+        if (rest[i + 1]) {
+          packageFilter = rest[i + 1];
+          i += 1;
+        }
+        continue;
+      }
+      if (tok.startsWith("--filter=") || tok.startsWith("--workspace=")) {
+        packageFilter = tok.slice(tok.indexOf("=") + 1);
+        continue;
+      }
+      if (filtered.length === 0 && (tok === "--silent" || tok === "-s" || tok === "--bun")) continue;
+      filtered.push(tok);
+    }
+    if (filtered.length === 0) return undefined;
+    const sub = filtered[0]!;
+    if (sub === "run" || sub === "run-script") {
+      const script = filtered[1];
+      if (!script) return undefined;
+      return classifyPackageScript(script, filtered.slice(2), packageFilter);
+    }
+    if (sub === "t" && bin === "npm") {
+      return classifyPackageScript("test", filtered.slice(1), packageFilter);
+    }
+    const nonScriptSubcommands = new Set([
+      "install", "i", "add", "remove", "rm", "uninstall", "exec", "x", "dlx",
+      "eval", "repl", "init", "upgrade", "update", "outdated", "link", "unlink",
+      "pm", "create", "publish", "pack", "login", "whoami", "config", "cache",
+    ]);
+    if (!sub.startsWith("-") && !nonScriptSubcommands.has(sub)) {
+      return classifyPackageScript(sub, filtered.slice(1), packageFilter);
+    }
+    return undefined;
+  }
+
+  if (bin === "tsc") {
+    const target = collectTargetTokens(
+      rest,
+      new Set(["--tsBuildInfoFile", "--outDir", "--rootDir", "--module", "--target", "--jsx", "--lib", "--moduleResolution"]),
+      new Set(["-p", "--project"]),
+      new Set(["tsconfig.json"]),
+    );
+    return target ? { family: "typecheck", target } : { family: "typecheck" };
+  }
+
+  if (bin === "vitest") {
+    const sub = rest[0];
+    const vitestArgs = sub === "run" || sub === "watch" || sub === "related" || sub === "bench"
+      ? rest.slice(1)
+      : rest;
+    const target = collectTargetTokens(
+      vitestArgs,
+      new Set(["--reporter", "-r", "--config", "-c", "--dir", "--root", "--pool", "--maxWorkers", "--environment"]),
+      new Set(["-t", "--testNamePattern"]),
+    );
+    return target ? { family: "test", target } : { family: "test" };
+  }
+
+  if (bin === "jest") {
+    const target = collectTargetTokens(
+      rest,
+      new Set(["--config", "-c", "--reporters", "--maxWorkers", "--env", "--rootDir"]),
+      new Set(["-t", "--testNamePattern", "--testPathPattern"]),
+    );
+    return target ? { family: "test", target } : { family: "test" };
+  }
+
+  if (bin === "python" || bin === "python3") {
+    if (rest[0] === "-m" && rest[1] === "pytest") {
+      bin = "pytest";
+      rest = rest.slice(2);
+    } else {
+      return undefined;
+    }
+  }
+
+  if (bin === "pytest") {
+    const target = collectTargetTokens(
+      rest,
+      new Set(["-c", "--rootdir", "-o", "--override-ini", "-m", "--tb", "--maxfail", "-n"]),
+      new Set(["-k"]),
+    );
+    return target ? { family: "test", target } : { family: "test" };
+  }
+
+  if (bin === "oxlint" || bin === "eslint") {
+    const target = collectTargetTokens(
+      rest,
+      new Set(["--format", "-f", "--config", "-c", "--ext", "--max-warnings"]),
+      new Set(),
+      new Set(["."]),
+    );
+    return target ? { family: "lint", target } : { family: "lint" };
+  }
+
+  if (bin === "cargo") {
+    const sub = rest[0];
+    const family = sub === "test" ? "test"
+      : sub === "check" ? "typecheck"
+      : sub === "build" ? "build"
+      : sub === "clippy" ? "lint"
+      : undefined;
+    if (!family) return undefined;
+    const target = collectTargetTokens(
+      rest.slice(1),
+      new Set(["--manifest-path", "--target-dir", "--target", "--features", "-F", "--jobs", "-j"]),
+      new Set(["-p", "--package", "--bin", "--test", "--example"]),
+    );
+    return target ? { family, target } : { family };
+  }
+
+  if (bin === "go") {
+    const sub = rest[0];
+    const family = sub === "test" ? "test"
+      : sub === "build" ? "build"
+      : sub === "vet" ? "lint"
+      : undefined;
+    if (!family) return undefined;
+    const target = collectTargetTokens(
+      rest.slice(1),
+      new Set(["-run", "-o", "-tags", "-timeout", "-count", "-parallel", "-p", "-ldflags"]),
+      new Set(),
+      new Set(["./...", "..."]),
+    );
+    return target ? { family, target } : { family };
+  }
+
+  return undefined;
+};
+
+const familiesCoveredBy = (family: string): readonly string[] =>
+  family === "check" ? ["check", "typecheck", "test"] : [family];
+
 const isShellToolOperation = (operation: StructuralOperation): boolean =>
   (operation.tool === "bash" || operation.tool === "powershell")
   && (operation.ref === operation.tool || operation.ref === `pi.${operation.tool}`);
@@ -438,10 +875,13 @@ const projectOutstandingWithMetadata = (events: CompactionEvent[], options: Proj
     return `generic\0${operation.ref}\0${JSON.stringify(operation.args)}`;
   };
   // Latest success index per identity: a failure resolves when an exact retry,
-  // a later write/edit on the same canonical path, or a whitespace-equivalent shell call succeeds.
+  // a later write/edit on the same canonical path, a whitespace-equivalent shell call,
+  // or a matching-target / broader repo-wide verification command in the same family succeeds.
   const lastSuccess = new Map<string, number>();
   const lastFileMutationSuccess = new Map<string, number>();
   const lastShellNormalizedSuccess = new Map<string, number>();
+  const lastBroadFamilySuccess = new Map<string, number>();
+  const lastTargetedFamilySuccess = new Map<string, number>();
   for (const operation of operations) {
     if (operation.outcome !== "succeeded") continue;
     lastSuccess.set(keyOf(operation), operation.index);
@@ -454,6 +894,16 @@ const projectOutstandingWithMetadata = (events: CompactionEvent[], options: Proj
         `${operation.tool}\0${normalizedShellCommand(operation.args.command)}`,
         operation.index,
       );
+      const parsed = extractCommandFamily(operation.args.command);
+      if (parsed) {
+        for (const covered of familiesCoveredBy(parsed.family)) {
+          if (parsed.target === undefined) {
+            lastBroadFamilySuccess.set(covered, operation.index);
+          } else {
+            lastTargetedFamilySuccess.set(`${covered}\0${parsed.target}`, operation.index);
+          }
+        }
+      }
     }
   }
   const fresh = options.freshEntryIds;
@@ -478,6 +928,14 @@ const projectOutstandingWithMetadata = (events: CompactionEvent[], options: Proj
     if (!resolved && isShellToolOperation(operation) && typeof operation.args.command === "string") {
       const shellKey = `${operation.tool}\0${normalizedShellCommand(operation.args.command)}`;
       resolved = (lastShellNormalizedSuccess.get(shellKey) ?? -1) > operation.index;
+      if (!resolved) {
+        const parsed = extractCommandFamily(operation.args.command);
+        if (parsed) {
+          resolved = (lastBroadFamilySuccess.get(parsed.family) ?? -1) > operation.index
+            || (parsed.target !== undefined
+              && (lastTargetedFamilySuccess.get(`${parsed.family}\0${parsed.target}`) ?? -1) > operation.index);
+        }
+      }
     }
     items.push({
       index: operation.index,

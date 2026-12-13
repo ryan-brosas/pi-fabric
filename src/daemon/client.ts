@@ -24,8 +24,12 @@ import {
   type DaemonBeforeSwitchParams,
   type DaemonCommandInfo,
   type DaemonConfigureParams,
+  type DaemonConversationCleanupWorktreeParams,
+  type DaemonConversationDiffParams,
   type DaemonConversationKind,
+  type DaemonConversationMergeParams,
   type DaemonConversationSummary,
+  type DaemonConversationWorktreeMeta,
   type DaemonCreateConversationParams,
   type DaemonDeleteConversationResult,
   type DaemonDiscoveredResources,
@@ -34,6 +38,8 @@ import {
   type DaemonFactoryActorUpsertParams,
   type DaemonFactoryEnqueueParams,
   type DaemonFactoryJob,
+  type DaemonFactoryJobDiffParams,
+  type DaemonFactoryJobMergeParams,
   type DaemonFactoryJobsFilter,
   type DaemonFactorySchedule,
   type DaemonFactoryScheduleUpsertParams,
@@ -60,7 +66,8 @@ import {
   type DaemonWatchParams,
   type DaemonWireMessage,
 } from "./protocol.js";
-import type { AgentUsage } from "../agents/types.js";
+import type { AgentWorktreeDiffResult, AgentWorktreeMergeResult } from "../agents/worktree-manager.js";
+import type { AgentUsage, CodingPipelineSettlement } from "../agents/types.js";
 
 export interface DaemonClientOptions {
   agentDir?: string;
@@ -87,6 +94,8 @@ export interface DaemonSettlementEvent {
   structured?: unknown;
   error?: string;
   usage?: AgentUsage;
+  pipeline?: CodingPipelineSettlement;
+  worktree?: DaemonConversationWorktreeMeta;
 }
 
 export interface DaemonClientWatchHandlers {
@@ -517,6 +526,28 @@ export class FabricDaemonClient {
     return this.call("conversation.delete", { conversationId });
   }
 
+  diffConversation(
+    conversationId: string,
+    options: Omit<DaemonConversationDiffParams, "conversationId"> = {},
+  ): Promise<AgentWorktreeDiffResult> {
+    return this.call("conversation.diff", { conversationId, ...options });
+  }
+
+  mergeConversation(
+    conversationId: string,
+    options: Omit<DaemonConversationMergeParams, "conversationId"> = {},
+  ): Promise<AgentWorktreeMergeResult> {
+    return this.call("conversation.merge", { conversationId, ...options });
+  }
+
+  cleanupConversationWorktree(
+    conversationId: string,
+    deleteBranch = false,
+  ): Promise<{ cleanedUp: boolean }> {
+    const params: DaemonConversationCleanupWorktreeParams = { conversationId, deleteBranch };
+    return this.call("conversation.cleanupWorktree", params);
+  }
+
   compact(conversationId: string, instructions?: string): Promise<{ taskId: number }> {
     return this.call("conversation.compact", { conversationId, ...(instructions ? { instructions } : {}) });
   }
@@ -596,6 +627,20 @@ export class FabricDaemonClient {
 
   factoryCancelJob(id: string): Promise<DaemonFactoryJob> {
     return this.call("factory.jobs.cancel", { id });
+  }
+
+  factoryDiffJob(
+    id: string,
+    options: Omit<DaemonFactoryJobDiffParams, "id"> = {},
+  ): Promise<AgentWorktreeDiffResult> {
+    return this.call("factory.jobs.diff", { id, ...options });
+  }
+
+  factoryMergeJob(
+    id: string,
+    options: Omit<DaemonFactoryJobMergeParams, "id"> = {},
+  ): Promise<AgentWorktreeMergeResult> {
+    return this.call("factory.jobs.merge", { id, ...options });
   }
 
   factoryUpsertSchedule(params: DaemonFactoryScheduleUpsertParams): Promise<DaemonFactorySchedule> {

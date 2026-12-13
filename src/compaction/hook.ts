@@ -9,8 +9,10 @@ import type {
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { acceptCompactionCut, acceptSummaryBounds } from "../verified/policy.js";
+import { resolveAgentDir } from "../core/agent-dir.js";
 import { calculateContextTokens, DEFAULT_COMPACTION_SETTINGS, estimateTokens } from "../core/token-math.js";
 import { applyContextEdits, buildSessionContext, sessionEntryToContextMessages } from "../core/session-context.js";
+import { extractCompactionObservations, recordAutoObservation } from "../memory/observations.js";
 import { clipUtf8, MAX_SUMMARY_BYTES, utf8Bytes } from "./bounds.js";
 import { modelCompactionKey } from "./threshold.js";
 import { NO_BUILTIN_ENRICHERS, runEnrichers, type CompactionEnricher } from "./enrichers.js";
@@ -903,6 +905,8 @@ export interface CompactionHookOptions {
    * `/tree` summaries stay with Fabric unless the claim declares `branchSummary`.
    */
   getOwnerClaim?: () => { readonly branchSummary: boolean } | undefined;
+  /** Optional agent directory resolver for automatic compaction observations. */
+  getAgentDir?: () => string;
 }
 
 /**
@@ -1042,6 +1046,41 @@ export const compactionHandlers = (options: CompactionHookOptions): CompactionHa
       return { cancel: true };
     }
     (event as SessionBeforeCompactEvent & { _fabricCompaction?: boolean })._fabricCompaction = true;
+    if (
+      process.env.PI_FABRIC_AUTO_OBSERVATIONS !== "0"
+      && typeof context?.cwd === "string"
+      && context.cwd.trim()
+    ) {
+      try {
+        const entries = applyContextEdits(event.branchEntries ?? []);
+        const boundaryIndex = result.compaction.firstKeptEntryId
+          ? entries.findIndex((entry) => entry.id === result.compaction.firstKeptEntryId)
+          : entries.length;
+        const prefix = entries.slice(0, boundaryIndex >= 0 ? boundaryIndex : entries.length);
+        const events = normalizeEntries(prefix);
+        const carryItems = latestCarryItems(entries);
+        const extracted = extractCompactionObservations(events, carryItems);
+        if (extracted.length > 0) {
+          const agentDir = options.getAgentDir?.() ?? resolveAgentDir();
+          const sourceSessionId = (
+            context.sessionManager as { getSessionId?: () => string } | undefined
+          )?.getSessionId?.();
+          for (const item of extracted) {
+            recordAutoObservation({
+              agentDir,
+              cwd: context.cwd,
+              kind: item.kind,
+              scope: "project",
+              content: item.content,
+              tags: item.tags,
+              ...(sourceSessionId ? { sourceSessionId } : {}),
+            });
+          }
+        }
+      } catch {
+        // Automatic observation capture must never abort compaction.
+      }
+    }
     return { compaction: result.compaction };
   },
 

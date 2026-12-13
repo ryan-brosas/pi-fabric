@@ -12,7 +12,13 @@ import type { FabricTraceContextV1 } from "./trace-context.js";
 import type { FabricThinking, FabricThinkingBounds } from "../thinking.js";
 import type { FabricParticipantResidency } from "../topology/types.js";
 import type { InheritedSessionPin } from "./session-pins.js";
-import type { AgentWorktreeResult } from "./worktree-manager.js";
+import type {
+  AgentWorktreeCommitResult,
+  AgentWorktreeMergeResult,
+  AgentWorktreeMergeStrategy,
+  AgentWorktreeResult,
+} from "./worktree-manager.js";
+import type { VerifiedVerifyGatePhase } from "../verified/daemon.js";
 import type { FabricWritePolicy } from "./write-guard.js";
 
 /** Fabric run transports plus adapter-owned ("hosted") runs. */
@@ -105,6 +111,14 @@ export interface AgentRunRequest {
   worktree?: boolean;
   /** Shell command run in a new worktree before launch; overrides agents.worktree.setup. */
   worktreeSetup?: string;
+  /** Optional post-run verification command or config with automated repair loop. */
+  verify?: CodingPipelineVerifyInput;
+  /** Commit changes inside a created worktree on completion. */
+  autoCommit?: boolean;
+  /** Merge a completed worktree branch back into the parent repo HEAD. */
+  autoMerge?: CodingPipelineAutoMergeInput;
+  /** Commit message override for autoCommit / autoMerge. */
+  commitMessage?: string;
   /** Write confinement enforced in the Pi child; see child-env.ts. */
   readOnly?: boolean;
   writableRoots?: string[];
@@ -240,6 +254,8 @@ export interface AgentRunRecord {
   compaction?: AgentCompactionStatus;
   /** Settlement diff summary of a worktree: true run; `worktree` stays the path. */
   worktreeResult?: AgentWorktreeResult;
+  /** Coding pipeline verify/commit/merge settlement summary. */
+  pipeline?: CodingPipelineSettlement;
   /** Hosted runs: the adapter locator, persisted before the run is submitted. */
   hosted?: { locator: unknown };
   /** A hosted run the adapter reports parked; still running, not dead. */
@@ -494,4 +510,49 @@ export type AgentChildQuestionResponse =
 export interface AgentSteerResult {
   queued: true;
   messageId: string;
+}
+
+interface CodingPipelineVerifyConfig {
+  command?: string;
+  maxFixRounds?: number;
+  timeoutMs?: number;
+  maxOutputChars?: number;
+}
+
+export type CodingPipelineVerifyInput = boolean | string | CodingPipelineVerifyConfig;
+
+export interface CodingPipelineVerifyAttempt {
+  round: number;
+  command: string;
+  exitCode: number;
+  passed: boolean;
+  durationMs: number;
+  outputTail: string;
+  timedOut?: boolean;
+}
+
+export interface CodingPipelineVerifyResult {
+  command: string;
+  passed: boolean;
+  attempts: CodingPipelineVerifyAttempt[];
+  fixRoundsUsed: number;
+  maxFixRounds: number;
+  finalPhase: VerifiedVerifyGatePhase;
+}
+
+export interface CodingPipelineAutoMergeConfig {
+  enabled: boolean;
+  strategy?: AgentWorktreeMergeStrategy;
+  cleanup?: boolean;
+  deleteBranch?: boolean;
+  parkOnDirtyParent?: boolean;
+  commitMessage?: string;
+}
+
+export type CodingPipelineAutoMergeInput = boolean | Omit<CodingPipelineAutoMergeConfig, "enabled">;
+
+export interface CodingPipelineSettlement {
+  verify?: CodingPipelineVerifyResult;
+  commit?: AgentWorktreeCommitResult;
+  merge?: AgentWorktreeMergeResult;
 }

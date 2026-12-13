@@ -541,7 +541,15 @@ type PiNewTextArgument = {
   newContent?: string;
   new_content?: string;
 };
-type PiEditOperation = PiOldTextArgument & PiNewTextArgument & { all?: boolean };
+type HashlineEditOperation = {
+  op: "replace" | "delete" | "insert_after";
+  anchor: string;
+  endAnchor?: string;
+  content?: string;
+};
+type PiEditOperation =
+  | (PiOldTextArgument & PiNewTextArgument & { all?: boolean })
+  | HashlineEditOperation;
 type PiCommandArgument = { command?: string; cmd?: string; shell?: string; cmdline?: string; script?: string; commandLine?: string };
 type PiContentArgument = { content?: string; contents?: string; body?: string; text?: string; data?: string; fileContent?: string };
 type PiGrepPatternArgument = { pattern?: string; query?: string; regex?: string; search?: string; q?: string; expression?: string; text?: string };

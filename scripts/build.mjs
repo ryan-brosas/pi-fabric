@@ -124,6 +124,7 @@ const lazyEntryPoints = [
   "src/programs/host.ts",
   "src/core/provider-operations.ts",
   "src/agents/claude-cli.ts",
+  "src/agents/coding-pipeline.ts",
   "src/agents/compact-control.ts",
   "src/agents/result.ts",
   "src/agents/veda-cli.ts",

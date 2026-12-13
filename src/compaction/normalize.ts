@@ -62,6 +62,8 @@ interface ToolResultEvent extends EventBase {
   text: string;
   /** A failed `fabric_exec`'s typed `details.error`, when it has one. */
   error?: string;
+  lineRange?: string;
+  symbols?: readonly string[];
 }
 
 interface BashEvent extends EventBase {
@@ -104,6 +106,8 @@ interface FabricOperationEvent extends EventBase {
   error?: string;
   result?: FabricTraceJsonValue;
   source: FabricProjectionSource | "branch";
+  lineRange?: string;
+  symbols?: readonly string[];
 }
 
 export type CompactionEvent =
@@ -237,6 +241,75 @@ const firstLine = (text: string): string => {
   return nl < 0 ? trimmed : trimmed.slice(0, nl);
 };
 
+const MAX_READ_SYMBOL_SCAN_BYTES = 16 * 1024;
+const MAX_READ_SYMBOLS = 6;
+const LINE_PREFIX_PATTERN = /^(?:\s*\d+(?::[0-9a-zA-Z]+)?\||\s*\d+\t|\s*\d+→)/;
+
+const READ_SYMBOL_PATTERNS: readonly RegExp[] = [
+  /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*[<(]/,
+  /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)\b(?:\s*(?:<|extends\b|implements\b|\{))/,
+  /^(?:export\s+)?(?:declare\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)\b(?:\s*(?:<|extends\b|\{))/,
+  /^(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\b(?:\s*(?:<|=))/,
+  /^(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)\b(?:\s*\{)/,
+  /^(?:export\s+)?(?:declare\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::|=)/,
+  /^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+  /^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|:)/,
+  /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]/,
+  /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:struct|enum|trait|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*[<(\{;=])/,
+  /^(?:pub(?:\s*\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*[<:=])/,
+  /^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[(\[]/,
+  /^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(?:struct|interface|func)\b/,
+];
+
+const extractReadLineRange = (args: Record<string, unknown> | undefined): string | undefined => {
+  if (!args) return undefined;
+  const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset >= 1
+    ? args.offset
+    : undefined;
+  const limit = typeof args.limit === "number" && Number.isSafeInteger(args.limit) && args.limit >= 1
+    ? args.limit
+    : undefined;
+  if (offset === undefined && limit === undefined) return undefined;
+  if (offset !== undefined && limit !== undefined) return `L${offset}-${offset + limit - 1}`;
+  if (offset !== undefined) return `L${offset}+`;
+  return `L1-${limit}`;
+};
+
+const extractReadSymbols = (text: string): readonly string[] | undefined => {
+  if (!text) return undefined;
+  const bounded = text.length > MAX_READ_SYMBOL_SCAN_BYTES
+    ? text.slice(0, MAX_READ_SYMBOL_SCAN_BYTES)
+    : text;
+  const sample = utf8Bytes(bounded) > MAX_READ_SYMBOL_SCAN_BYTES
+    ? clipUtf8(bounded, MAX_READ_SYMBOL_SCAN_BYTES)
+    : bounded;
+  const symbols: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of sample.split(/\r?\n/)) {
+    const line = rawLine.replace(LINE_PREFIX_PATTERN, "");
+    if (!line || line[0] === " " || line[0] === "\t") continue;
+    for (const pattern of READ_SYMBOL_PATTERNS) {
+      const match = pattern.exec(line);
+      const symbol = match?.[1];
+      if (symbol && !seen.has(symbol)) {
+        seen.add(symbol);
+        symbols.push(symbol);
+        if (symbols.length >= MAX_READ_SYMBOLS) return symbols;
+        break;
+      }
+    }
+  }
+  return symbols.length > 0 ? symbols : undefined;
+};
+
+const textOfFabricResult = (result: FabricTraceJsonValue | undefined): string => {
+  if (typeof result === "string") return result;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return "";
+  if (typeof result.text === "string") return result.text;
+  if (Array.isArray(result.content)) return textOfContent(result.content);
+  return "";
+};
+
 interface PendingCall {
   entryId: string;
   name: string;
@@ -331,6 +404,11 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
           source: "branch",
         });
       } else {
+        const isReadOp = fact.outcome === "succeeded"
+          && fact.tool === "read"
+          && (fact.ref === "read" || fact.ref === "pi.read");
+        const lineRange = isReadOp ? extractReadLineRange(fact.args) : undefined;
+        const symbols = isReadOp ? extractReadSymbols(textOfFabricResult(fact.result)) : undefined;
         push({
           kind: "fabricOperation",
           entryId: fact.entryId,
@@ -346,6 +424,8 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
           ...(fact.error !== undefined ? { error: fact.error } : {}),
           ...(fact.result !== undefined ? { result: fact.result } : {}),
           source: "branch",
+          ...(lineRange ? { lineRange } : {}),
+          ...(symbols ? { symbols } : {}),
         });
       }
     }
@@ -437,9 +517,14 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
         const typedError = toolName === "fabric_exec" && isError
           ? (toolResult.details as { error?: unknown } | undefined)?.error
           : undefined;
+        const isRead = !isError && (toolName === "read" || pending?.name === "read");
+        const lineRange = isRead ? extractReadLineRange(pending?.args) : undefined;
+        const symbols = isRead ? extractReadSymbols(text) : undefined;
         push({
           kind: "toolResult", entryId, sourceEntryId: entryId, toolCallId, toolName, isError, text,
           ...(typeof typedError === "string" && typedError ? { error: typedError } : {}),
+          ...(lineRange ? { lineRange } : {}),
+          ...(symbols ? { symbols } : {}),
         });
       }
       if (toolName === "fabric_exec") {
@@ -474,6 +559,11 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
           }
           for (const operation of nested.operations) {
             const subordinal = String(operation.sequence);
+            const isReadOp = operation.outcome === "succeeded"
+              && operation.tool === "read"
+              && (operation.ref === "read" || operation.ref === "pi.read");
+            const lineRange = isReadOp ? extractReadLineRange(operation.args) : undefined;
+            const symbols = isReadOp ? extractReadSymbols(textOfFabricResult(operation.result)) : undefined;
             push({
               kind: "fabricOperation",
               entryId,
@@ -489,6 +579,8 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
               ...(operation.error !== undefined ? { error: operation.error } : {}),
               ...(operation.result !== undefined ? { result: operation.result } : {}),
               source: operation.source,
+              ...(lineRange ? { lineRange } : {}),
+              ...(symbols ? { symbols } : {}),
             });
           }
         }

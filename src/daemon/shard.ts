@@ -26,7 +26,12 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { AgentUsage } from "../agents/types.js";
+import type { AgentUsage, CodingPipelineSettlement } from "../agents/types.js";
+import type {
+  AgentWorktreeDiffResult,
+  AgentWorktreeMergeResult,
+  AgentWorktreeMergeStrategy,
+} from "../agents/worktree-manager.js";
 import { validateAgentResult } from "../agents/result.js";
 import { DecisionStore } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
@@ -42,6 +47,7 @@ import {
   type DaemonConfigureParams,
   type DaemonConversationStatus,
   type DaemonConversationSummary,
+  type DaemonConversationWorktreeMeta,
   type DaemonCreateConversationParams,
   type DaemonDiscoveredResources,
   type DaemonEntriesParams,
@@ -83,11 +89,33 @@ import { DaemonWorkspaceCache } from "./repo-index.js";
 
 export interface DaemonShardCoordinatorBridge {
   spawnAgent(parentMeta: DaemonConversationMeta, request: Record<string, unknown>): Promise<DaemonConversationSummary>;
-  waitAgent(id: string, timeoutMs?: number): Promise<{ status: string; text: string; structured?: unknown; error?: string; usage?: AgentUsage }>;
+  waitAgent(id: string, timeoutMs?: number): Promise<{
+    status: string;
+    text: string;
+    structured?: unknown;
+    error?: string;
+    usage?: AgentUsage;
+    pipeline?: CodingPipelineSettlement;
+    worktree?: DaemonConversationWorktreeMeta;
+  }>;
   listAgents(parentId?: string): Promise<DaemonConversationSummary[]>;
   steerAgent(id: string, message: string): Promise<void>;
   followUpAgent(id: string, message: string): Promise<void>;
   stopAgent(id: string): Promise<void>;
+  diffAgent?(id: string, options?: { maxChars?: number; files?: readonly string[] }): Promise<AgentWorktreeDiffResult>;
+  mergeAgent?(
+    id: string,
+    options?: {
+      strategy?: AgentWorktreeMergeStrategy;
+      commitMessage?: string;
+      dryRun?: boolean;
+      cleanup?: boolean;
+      deleteBranch?: boolean;
+      autoCommit?: boolean;
+      parkOnDirtyParent?: boolean;
+    },
+  ): Promise<AgentWorktreeMergeResult>;
+  cleanupAgentWorktree?(id: string, deleteBranch?: boolean): Promise<{ cleanedUp: boolean }>;
   onConversationUpdated(summary: DaemonConversationSummary): void;
   onApprovalRequested(approval: DaemonPendingApproval): void;
   onUiEffect(conversationId: string, effect: DaemonUiEffect): void;
@@ -105,6 +133,8 @@ export interface DaemonShardCoordinatorBridge {
     structured?: unknown;
     error?: string;
     usage?: AgentUsage;
+    pipeline?: CodingPipelineSettlement;
+    worktree?: DaemonConversationWorktreeMeta;
   }): void;
   factoryStatus?(): Promise<DaemonFactoryStatusSnapshot>;
   factoryEnqueueJob?(params: DaemonFactoryEnqueueParams): Promise<DaemonFactoryJob>;
@@ -112,6 +142,19 @@ export interface DaemonShardCoordinatorBridge {
   factoryListJobs?(filter?: DaemonFactoryJobsFilter): Promise<DaemonFactoryJob[]>;
   factoryRetryJob?(id: string): Promise<DaemonFactoryJob>;
   factoryCancelJob?(id: string): Promise<DaemonFactoryJob>;
+  factoryDiffJob?(id: string, options?: { maxChars?: number; files?: readonly string[] }): Promise<AgentWorktreeDiffResult>;
+  factoryMergeJob?(
+    id: string,
+    options?: {
+      strategy?: AgentWorktreeMergeStrategy;
+      commitMessage?: string;
+      dryRun?: boolean;
+      cleanup?: boolean;
+      deleteBranch?: boolean;
+      autoCommit?: boolean;
+      parkOnDirtyParent?: boolean;
+    },
+  ): Promise<AgentWorktreeMergeResult>;
   factoryUpsertSchedule?(params: DaemonFactoryScheduleUpsertParams): Promise<DaemonFactorySchedule>;
   factoryListSchedules?(): Promise<DaemonFactorySchedule[]>;
   factoryDeleteSchedule?(id: string): Promise<{ deleted: boolean }>;
@@ -640,6 +683,48 @@ export class DaemonShard {
           await options.bridge.stopAgent(id);
           return { ok: true };
         },
+        diff: {
+          repeatable: true,
+          run: async (args) => {
+            if (!options.bridge.diffAgent) {
+              throw new FabricDurableRefusal("Worktree diff is unavailable on this shard");
+            }
+            const id = typeof args.id === "string" ? args.id : "";
+            if (!id) throw new FabricDurableRefusal("agents.diff requires id");
+            return options.bridge.diffAgent(id, {
+              ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+              ...(Array.isArray(args.files)
+                ? { files: args.files.filter((f): f is string => typeof f === "string") }
+                : {}),
+            });
+          },
+        },
+        merge: async (args) => {
+          if (!options.bridge.mergeAgent) {
+            throw new FabricDurableRefusal("Worktree merge is unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("agents.merge requires id");
+          return options.bridge.mergeAgent(id, {
+            ...(args.strategy === "ff-only" || args.strategy === "merge" || args.strategy === "squash"
+              ? { strategy: args.strategy }
+              : {}),
+            ...(typeof args.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+            ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
+            ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
+            ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
+            ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
+            ...(typeof args.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: args.parkOnDirtyParent } : {}),
+          });
+        },
+        cleanup: async (args) => {
+          if (!options.bridge.cleanupAgentWorktree) {
+            throw new FabricDurableRefusal("Worktree cleanup is unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("agents.cleanup requires id");
+          return options.bridge.cleanupAgentWorktree(id, args.deleteBranch === true);
+        },
         status: {
           repeatable: true,
           run: async (args) => {
@@ -815,6 +900,34 @@ export class DaemonShard {
           const id = typeof args.id === "string" ? args.id : "";
           if (!id) throw new FabricDurableRefusal("factory.cancelJob requires id");
           return requireFactoryBridge("factoryCancelJob")(id);
+        },
+        diffJob: {
+          repeatable: true,
+          run: async (args) => {
+            const id = typeof args.id === "string" ? args.id : "";
+            if (!id) throw new FabricDurableRefusal("factory.diffJob requires id");
+            return requireFactoryBridge("factoryDiffJob")(id, {
+              ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+              ...(Array.isArray(args.files)
+                ? { files: args.files.filter((f): f is string => typeof f === "string") }
+                : {}),
+            });
+          },
+        },
+        mergeJob: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("factory.mergeJob requires id");
+          return requireFactoryBridge("factoryMergeJob")(id, {
+            ...(args.strategy === "ff-only" || args.strategy === "merge" || args.strategy === "squash"
+              ? { strategy: args.strategy }
+              : {}),
+            ...(typeof args.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+            ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
+            ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
+            ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
+            ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
+            ...(typeof args.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: args.parkOnDirtyParent } : {}),
+          });
         },
         schedule: async (args, { api, context }) => {
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
@@ -1271,6 +1384,7 @@ export class DaemonShard {
       ...(params.writePolicy ? { writePolicy: params.writePolicy } : {}),
       approvalMode: params.approvalMode ?? "allow",
       piExtensionsEnabled,
+      ...(params.projectContext !== undefined ? { projectContext: params.projectContext } : {}),
       ...(params.scope ? { scope: params.scope } : {}),
       ...(params.lineage ? { lineage: params.lineage } : {}),
       ...(params.childSkills

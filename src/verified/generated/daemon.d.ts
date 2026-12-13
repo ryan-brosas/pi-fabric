@@ -9,3 +9,5 @@ export declare const daemonIdleStep: Machine;
 export declare const daemonExtensionBridge: Machine;
 export declare const daemonUiPromptStep: Machine;
 export declare const daemonFactoryJobStep: Machine;
+export declare const daemonVerifyGateStep: Machine;
+export declare const daemonMergeQueueDecision: Machine;

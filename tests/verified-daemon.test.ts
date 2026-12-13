@@ -17,12 +17,14 @@ import {
 } from "../src/daemon.js";
 import {
   decideDaemonAuth,
+  decideDaemonMergeQueue,
   decideDaemonShardRoute,
   decideSharedDaemonEligibility,
   stepDaemonApproval,
   stepDaemonFactoryJob,
   stepDaemonIdle,
   stepDaemonUiPrompt,
+  stepDaemonVerifyGate,
   type VerifiedIdleState,
 } from "../src/verified/daemon.js";
 
@@ -355,6 +357,65 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     });
     expect(stepDaemonUiPrompt("Pending", { type: "Timeout" })).toEqual({ phase: "Cancelled", action: "Abort" });
     expect(stepDaemonUiPrompt("Pending", { type: "Cancel", clientMatches: true })).toEqual({ phase: "Cancelled", action: "Abort" });
+  });
+
+  it("enforces verify gate fix-round cap and terminal finality", () => {
+    const passFast = stepDaemonVerifyGate(2, { phase: "Idle", fixRounds: 0 }, { type: "Evaluate", hasVerify: false, passed: false });
+    expect(passFast).toEqual({ next: { phase: "Passed", fixRounds: 0 }, action: "SettlePass" });
+
+    const start = stepDaemonVerifyGate(2, { phase: "Idle", fixRounds: 0 }, { type: "Evaluate", hasVerify: true, passed: false });
+    expect(start).toEqual({ next: { phase: "Verifying", fixRounds: 0 }, action: "Noop" });
+
+    const r1 = stepDaemonVerifyGate(2, start.next, { type: "Evaluate", hasVerify: true, passed: false });
+    expect(r1).toEqual({ next: { phase: "Repairing", fixRounds: 1 }, action: "DispatchFix" });
+
+    const v2 = stepDaemonVerifyGate(2, r1.next, { type: "RepairDone" });
+    expect(v2).toEqual({ next: { phase: "Verifying", fixRounds: 1 }, action: "Noop" });
+
+    const r2 = stepDaemonVerifyGate(2, v2.next, { type: "Evaluate", hasVerify: true, passed: false });
+    expect(r2).toEqual({ next: { phase: "Repairing", fixRounds: 2 }, action: "DispatchFix" });
+
+    const v3 = stepDaemonVerifyGate(2, r2.next, { type: "RepairDone" });
+    const exhausted = stepDaemonVerifyGate(2, v3.next, { type: "Evaluate", hasVerify: true, passed: false });
+    expect(exhausted).toEqual({ next: { phase: "Failed", fixRounds: 2 }, action: "SettleFail" });
+    expect(stepDaemonVerifyGate(2, exhausted.next, { type: "Evaluate", hasVerify: true, passed: true })).toEqual({
+      next: { phase: "Failed", fixRounds: 2 },
+      action: "Noop",
+    });
+  });
+
+  it("enforces fail-closed worktree merge queue admission precedence", () => {
+    const clean = {
+      hasLease: true,
+      worktreeDirty: false,
+      autoCommit: false,
+      parentTrackedDirty: false,
+      dryRun: false,
+      hasConflicts: false,
+      ffOnlyDiverged: false,
+    };
+    expect(decideDaemonMergeQueue(clean)).toEqual({ action: "MergeReady" });
+    expect(decideDaemonMergeQueue({ ...clean, hasLease: false, parentTrackedDirty: true })).toEqual({
+      action: "RejectMissingLease",
+    });
+    expect(decideDaemonMergeQueue({ ...clean, worktreeDirty: true, autoCommit: false })).toEqual({
+      action: "RejectWorktreeDirty",
+    });
+    expect(decideDaemonMergeQueue({ ...clean, worktreeDirty: true, autoCommit: true })).toEqual({
+      action: "AutoCommitThenMerge",
+    });
+    expect(decideDaemonMergeQueue({ ...clean, parentTrackedDirty: true })).toEqual({
+      action: "ParkParentDirty",
+    });
+    expect(decideDaemonMergeQueue({ ...clean, dryRun: true, parentTrackedDirty: true })).toEqual({
+      action: "DryRunOk",
+    });
+    expect(decideDaemonMergeQueue({ ...clean, hasConflicts: true, dryRun: true })).toEqual({
+      action: "ParkConflicts",
+    });
+    expect(decideDaemonMergeQueue({ ...clean, ffOnlyDiverged: true, hasConflicts: true })).toEqual({
+      action: "ParkDiverged",
+    });
   });
 
   it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {

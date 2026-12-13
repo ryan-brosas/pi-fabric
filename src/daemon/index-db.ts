@@ -6,6 +6,7 @@ import type {
   DaemonConversationKind,
   DaemonConversationStatus,
   DaemonConversationSummary,
+  DaemonConversationWorktreeMeta,
   DaemonListConversationsParams,
 } from "./protocol.js";
 
@@ -32,6 +33,7 @@ interface ConversationRow {
   tool_calls: number;
   usage_json: string;
   last_error: string | null;
+  worktree_json: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -49,6 +51,32 @@ const rowToSummary = (row: ConversationRow): DaemonConversationSummary => {
     };
   } catch {
     // Keep zero usage on corrupted JSON.
+  }
+  let worktree: DaemonConversationWorktreeMeta | undefined;
+  if (row.worktree_json) {
+    try {
+      const parsed = JSON.parse(row.worktree_json) as Partial<DaemonConversationWorktreeMeta>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        typeof parsed.gitRoot === "string" && parsed.gitRoot &&
+        typeof parsed.path === "string" && parsed.path &&
+        typeof parsed.cwd === "string" && parsed.cwd &&
+        typeof parsed.branch === "string" && parsed.branch
+      ) {
+        worktree = {
+          gitRoot: parsed.gitRoot,
+          path: parsed.path,
+          cwd: parsed.cwd,
+          branch: parsed.branch,
+          ...(typeof parsed.baseRef === "string" && parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
+          ...(parsed.backend === "git" || parsed.backend === "ovnfs" ? { backend: parsed.backend } : {}),
+          ...(typeof parsed.ovnfsName === "string" && parsed.ovnfsName ? { ovnfsName: parsed.ovnfsName } : {}),
+        };
+      }
+    } catch {
+      // Ignore malformed worktree metadata JSON.
+    }
   }
   return {
     id: row.id,
@@ -69,6 +97,7 @@ const rowToSummary = (row: ConversationRow): DaemonConversationSummary => {
     toolCalls: row.tool_calls,
     usage,
     ...(row.last_error ? { lastError: row.last_error } : {}),
+    ...(worktree ? { worktree } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -113,6 +142,7 @@ export class DaemonIndexDb {
         tool_calls INTEGER NOT NULL DEFAULT 0,
         usage_json TEXT NOT NULL DEFAULT '{}',
         last_error TEXT,
+        worktree_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -124,6 +154,10 @@ export class DaemonIndexDb {
       CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_id);
       CREATE INDEX IF NOT EXISTS idx_conversations_root ON conversations(root_id, updated_at DESC);
     `);
+    const cols = db.prepare("PRAGMA table_info(conversations)").all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === "worktree_json")) {
+      db.exec("ALTER TABLE conversations ADD COLUMN worktree_json TEXT");
+    }
     return new DaemonIndexDb(db);
   }
 
@@ -132,9 +166,9 @@ export class DaemonIndexDb {
       INSERT INTO conversations (
         id, shard_id, durable_id, kind, name, cwd, project_root, mesh_root,
         parent_id, root_id, status, model, thinking, full_code_mode,
-        turns, tool_calls, usage_json, last_error, created_at, updated_at
+        turns, tool_calls, usage_json, last_error, worktree_json, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
       ON CONFLICT(id) DO UPDATE SET
         shard_id = excluded.shard_id,
@@ -154,6 +188,7 @@ export class DaemonIndexDb {
         tool_calls = excluded.tool_calls,
         usage_json = excluded.usage_json,
         last_error = excluded.last_error,
+        worktree_json = COALESCE(excluded.worktree_json, conversations.worktree_json),
         updated_at = excluded.updated_at
     `).run(
       summary.id,
@@ -174,9 +209,16 @@ export class DaemonIndexDb {
       summary.toolCalls,
       JSON.stringify(summary.usage ?? EMPTY_USAGE),
       summary.lastError ?? null,
+      summary.worktree ? JSON.stringify(summary.worktree) : null,
       summary.createdAt,
       summary.updatedAt,
     );
+  }
+
+  setWorktree(id: string, worktree: DaemonConversationWorktreeMeta | null): void {
+    this.#db
+      .prepare("UPDATE conversations SET worktree_json = ?, updated_at = ? WHERE id = ?")
+      .run(worktree ? JSON.stringify(worktree) : null, Date.now(), id);
   }
 
   patch(

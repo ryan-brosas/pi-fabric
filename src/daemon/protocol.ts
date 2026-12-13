@@ -5,8 +5,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAgentDir } from "../core/agent-dir.js";
 import type { OwnerHeartbeatFields } from "../core/atomic-write.js";
+import type { AgentWorktreeMergeStrategy } from "../agents/worktree-manager.js";
 import type { FabricWritePolicy, FabricAgentLineage } from "../agents/child-env.js";
-import type { AgentUsage } from "../agents/types.js";
+import type {
+  AgentUsage,
+  CodingPipelineAutoMergeInput,
+  CodingPipelineSettlement,
+  CodingPipelineVerifyInput,
+} from "../agents/types.js";
 import type { FabricScope } from "../protocol.js";
 import type { FabricThinking } from "../thinking.js";
 
@@ -77,6 +83,16 @@ export interface DaemonModelSummary {
   cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
 
+export interface DaemonConversationWorktreeMeta {
+  gitRoot: string;
+  path: string;
+  cwd: string;
+  branch: string;
+  baseRef?: string;
+  backend?: "git" | "ovnfs";
+  ovnfsName?: string;
+}
+
 export interface DaemonConversationSummary {
   id: string;
   shardId: number;
@@ -96,6 +112,7 @@ export interface DaemonConversationSummary {
   toolCalls: number;
   usage: AgentUsage;
   lastError?: string;
+  worktree?: DaemonConversationWorktreeMeta;
   createdAt: number;
   updatedAt: number;
 }
@@ -165,6 +182,13 @@ export interface DaemonFactoryEnqueueParams {
   idempotencyKey?: string;
   rootId?: string;
   name?: string;
+  worktree?: boolean;
+  worktreeSetup?: string;
+  verify?: CodingPipelineVerifyInput;
+  autoCommit?: boolean;
+  autoMerge?: CodingPipelineAutoMergeInput;
+  commitMessage?: string;
+  seed?: "context-pack";
 }
 
 export interface DaemonFactoryJobsFilter {
@@ -330,6 +354,8 @@ export interface DaemonCreateConversationParams {
   approvalMode?: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions (tools/hooks/sections) are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;
+  /** Whether repo AGENTS.md/CLAUDE.md project context files are injected (default true). */
+  projectContext?: boolean;
   schema?: Record<string, unknown>;
   /** Optional seed messages (e.g. from fork/handoff) to write into the initial transcript. */
   seedMessages?: Array<{ role: "user" | "assistant"; content: unknown; timestamp?: number }>;
@@ -337,6 +363,46 @@ export interface DaemonCreateConversationParams {
   shardId?: number;
   /** When true and `id` already exists on a shard, reconfigure it in place instead of ignoring changes. */
   updateIfExists?: boolean;
+  worktree?: DaemonConversationWorktreeMeta;
+}
+
+export interface DaemonConversationDiffParams {
+  conversationId: string;
+  maxChars?: number;
+  files?: readonly string[];
+}
+
+export interface DaemonConversationMergeParams {
+  conversationId: string;
+  strategy?: AgentWorktreeMergeStrategy;
+  commitMessage?: string;
+  dryRun?: boolean;
+  cleanup?: boolean;
+  deleteBranch?: boolean;
+  autoCommit?: boolean;
+  parkOnDirtyParent?: boolean;
+}
+
+export interface DaemonConversationCleanupWorktreeParams {
+  conversationId: string;
+  deleteBranch?: boolean;
+}
+
+export interface DaemonFactoryJobDiffParams {
+  id: string;
+  maxChars?: number;
+  files?: readonly string[];
+}
+
+export interface DaemonFactoryJobMergeParams {
+  id: string;
+  strategy?: AgentWorktreeMergeStrategy;
+  commitMessage?: string;
+  dryRun?: boolean;
+  cleanup?: boolean;
+  deleteBranch?: boolean;
+  autoCommit?: boolean;
+  parkOnDirtyParent?: boolean;
 }
 
 export interface DaemonDeleteConversationResult {
@@ -351,6 +417,7 @@ export interface DaemonSubmitParams {
   whenBusy?: "followUp" | "steer" | "reject";
   whenIdle?: "reject";
   schema?: Record<string, unknown>;
+  verify?: CodingPipelineVerifyInput;
 }
 
 export interface DaemonConfigureParams {
@@ -553,7 +620,7 @@ export interface DaemonRpcEvent {
     | { kind: "watch_delta"; conversationId: string; ops: unknown[]; retired?: boolean }
     | { kind: "watch_end"; conversationId: string; reason: string; error?: string }
     | { kind: "approval_request"; approval: DaemonPendingApproval }
-    | { kind: "submission_settled"; conversationId: string; submissionId: number; status: "done" | "unanswered"; reason?: string; answerEntryId?: number; text?: string; structured?: unknown; error?: string; usage?: AgentUsage }
+    | { kind: "submission_settled"; conversationId: string; submissionId: number; status: "done" | "unanswered"; reason?: string; answerEntryId?: number; text?: string; structured?: unknown; error?: string; usage?: AgentUsage; pipeline?: CodingPipelineSettlement; worktree?: DaemonConversationWorktreeMeta }
     | { kind: "bash_output"; stream: "stdout" | "stderr"; chunk: string }
     | { kind: "ui_effect"; conversationId: string; effect: DaemonUiEffect }
     | { kind: "ui_state"; conversationId: string; state: DaemonUiStateSnapshot }

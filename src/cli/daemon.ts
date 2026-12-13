@@ -30,7 +30,7 @@ function formatDuration(ms: number): string {
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|schedules|actors|service|omarchy|widget> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|schedules|actors|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -41,6 +41,8 @@ function daemonUsage(): string {
     "  abort <id|--all> Abort a running daemon conversation (or all active runs)",
     "  gc               Prune old terminal conversations, jobs, and legacy state dirs",
     "  jobs             List daemon factory background jobs",
+    "  job-diff <id>    Show diff for a factory job worktree",
+    "  job-merge <id>   Merge a completed factory job worktree",
     "  schedules        List daemon factory schedules",
     "  actors           List daemon factory durable actors",
     "  service          Manage systemd --user unit (<install|uninstall|status>)",
@@ -69,6 +71,10 @@ function daemonUsage(): string {
     "  --cwd <dir>                   Filter conversations/actors by cwd (ls, actors, widget)",
     "  --kind <session|agent|actor>  Filter conversations by kind (ls)",
     "  --status <status>             Filter conversations or jobs by status (ls, jobs)",
+    "  --strategy <mode>             Merge strategy for job-merge (ff-only, merge, squash)",
+    "  --cleanup                     Remove worktree after successful job-merge",
+    "  --max-chars <n>               Max diff patch chars for job-diff",
+    "  --commit-message <msg>        Commit message override for job-merge",
     "  --limit <n>                   Max rows to list (ls, jobs, default 50)",
     "  --lines <n>                   Log lines to print (logs, default 50)",
     "  --agent-dir <dir>             Override Pi agent directory",
@@ -100,6 +106,10 @@ interface DaemonSubOptions {
   cwd?: string;
   kind?: DaemonConversationKind;
   status?: string;
+  strategy?: "ff-only" | "merge" | "squash";
+  cleanup: boolean;
+  maxChars?: number;
+  commitMessage?: string;
   limit: number;
   lines: number;
   agentDir?: string;
@@ -116,6 +126,7 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     noEnable: false,
     noReload: false,
     putBar: false,
+    cleanup: false,
     limit: 50,
     lines: 50,
   };
@@ -208,6 +219,23 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
         break;
       case "--status":
         opts.status = take() as DaemonConversationStatus;
+        break;
+      case "--strategy": {
+        const strategy = take();
+        if (strategy !== "ff-only" && strategy !== "merge" && strategy !== "squash") {
+          throw new Error("--strategy must be ff-only, merge, or squash");
+        }
+        opts.strategy = strategy;
+        break;
+      }
+      case "--cleanup":
+        opts.cleanup = true;
+        break;
+      case "--max-chars":
+        opts.maxChars = Number.parseInt(take(), 10);
+        break;
+      case "--commit-message":
+        opts.commitMessage = take();
         break;
       case "--limit":
         opts.limit = Number.parseInt(take(), 10);
@@ -558,6 +586,67 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         );
       }
       return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "job-diff") {
+    if (!opts.targetId) throw new Error("daemon job-diff requires <jobId>");
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      process.stderr.write("pi-fabric daemon is not running.\n");
+      return 1;
+    }
+    try {
+      const result = await client.factoryDiffJob(
+        opts.targetId,
+        opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {},
+      );
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+      const files = result.changedFiles.length > 0 ? result.changedFiles.join(", ") : "none";
+      process.stdout.write(
+        `${result.branch ?? "(detached)"} (${result.baseRef ?? "HEAD"}): files=${files}` +
+          (result.stat ? `\n${result.stat.trim()}` : "") +
+          `\n${result.patch || "(no diff)"}\n`,
+      );
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "job-merge") {
+    if (!opts.targetId) throw new Error("daemon job-merge requires <jobId>");
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      process.stderr.write("pi-fabric daemon is not running.\n");
+      return 1;
+    }
+    try {
+      const result = await client.factoryMergeJob(opts.targetId, {
+        autoCommit: true,
+        parkOnDirtyParent: true,
+        ...(opts.strategy ? { strategy: opts.strategy } : {}),
+        ...(opts.cleanup ? { cleanup: true } : {}),
+        ...(opts.dryRun ? { dryRun: true } : {}),
+        ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return result.merged ? 0 : 1;
+      }
+      if (result.merged) {
+        process.stdout.write(`Merged ${result.branch} -> ${result.targetBranch} (${result.strategy})\n`);
+        return 0;
+      }
+      const reason = result.parked ? `parked (${result.parkReason ?? "blocked"})` : "not merged";
+      const conflicts = result.conflicts?.length ? `: ${result.conflicts.join(", ")}` : "";
+      process.stdout.write(`${result.branch} -> ${result.targetBranch} ${reason}${conflicts}\n`);
+      return 1;
     } finally {
       client.close();
     }

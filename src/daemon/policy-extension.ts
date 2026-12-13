@@ -66,6 +66,8 @@ export interface DaemonConversationMeta {
   approvalMode: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;
+  /** Whether repo AGENTS.md/CLAUDE.md project context files are injected (default true). */
+  projectContext?: boolean;
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
   childSkills?: { catalog: string[]; noSkills?: boolean };
@@ -356,8 +358,7 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
           input.conversationId,
           context as never,
         );
-        // Only inject repo AGENTS.md/CLAUDE.md for interactive sessions unless explicitly requested.
-        if (!meta || meta.kind !== "session") return undefined;
+        if (!meta || meta.projectContext === false) return undefined;
         const cwd = input.agent.cwd ?? meta.cwd;
         const files = loadProjectContextFiles(cwd, meta.projectRoot);
         if (files.length === 0) return undefined;

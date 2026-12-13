@@ -2,11 +2,12 @@ import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-codin
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { normalizeEntries } from "../src/compaction/normalize.js";
-import { projectOutstanding } from "../src/compaction/projections.js";
+import { extractCommandFamily, projectOutstanding } from "../src/compaction/projections.js";
 import {
   applyCompactionFolds,
   COMPACTION_FOLD_ENTRY_TYPE,
   readCompactionFolds,
+  summarizeFoldableMessages,
 } from "../src/compaction/fold.js";
 import { CompactController } from "../src/core/compact-controller.js";
 import type { FabricInvocationContext } from "../src/protocol.js";
@@ -99,6 +100,62 @@ describe("smarter compaction failure clearing", () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("error records later resolved");
   });
+
+  it("extracts command families across package runners, compilers, linters, and test tools", () => {
+    expect(extractCommandFamily("CI=1 bun run typecheck 2>&1 | tail -n 20")).toEqual({ family: "typecheck" });
+    expect(extractCommandFamily("npx tsc --noEmit")).toEqual({ family: "typecheck" });
+    expect(extractCommandFamily("tsc -p packages/core/tsconfig.json --noEmit")).toEqual({
+      family: "typecheck",
+      target: "packages/core/tsconfig.json",
+    });
+    expect(extractCommandFamily("bunx vitest run ./tests/compaction.test.ts")).toEqual({
+      family: "test",
+      target: "tests/compaction.test.ts",
+    });
+    expect(extractCommandFamily("pnpm --filter web build")).toEqual({ family: "build", target: "web" });
+    expect(extractCommandFamily("npm test -- tests/foo.test.ts")).toEqual({
+      family: "test",
+      target: "tests/foo.test.ts",
+    });
+    expect(extractCommandFamily("pytest tests/test_auth.py")).toEqual({
+      family: "test",
+      target: "tests/test_auth.py",
+    });
+    expect(extractCommandFamily("cargo test -p kernel")).toEqual({ family: "test", target: "kernel" });
+    expect(extractCommandFamily("cargo clippy")).toEqual({ family: "lint" });
+    expect(extractCommandFamily("go test ./pkg/auth")).toEqual({ family: "test", target: "pkg/auth" });
+    expect(extractCommandFamily("go test ./...")).toEqual({ family: "test" });
+    expect(extractCommandFamily("jest tests/app.test.js")).toEqual({
+      family: "test",
+      target: "tests/app.test.js",
+    });
+    expect(extractCommandFamily("bun run lint")).toEqual({ family: "lint" });
+    expect(extractCommandFamily("bun run check:fast")).toEqual({ family: "check" });
+  });
+
+  it("resolves targeted verification failures when a matching target or repo-wide check succeeds", () => {
+    const resolvedEntries: SessionEntry[] = [
+      assistantToolCall("t1", "bash", { command: "bunx vitest run tests/compaction.test.ts" }),
+      toolResult("t1", "bash", "1 failed", true),
+      assistantToolCall("t2", "bash", { command: "tsc -p packages/a/tsconfig.json --noEmit" }),
+      toolResult("t2", "bash", "TS2322", true),
+      assistantToolCall("t3", "bash", { command: "bun run check:fast" }),
+      toolResult("t3", "bash", "all green", false),
+    ];
+    const resolvedLines = projectOutstanding(normalizeEntries(resolvedEntries));
+    expect(resolvedLines).toHaveLength(1);
+    expect(resolvedLines[0]).toContain("error records later resolved");
+
+    const unrelatedEntries: SessionEntry[] = [
+      assistantToolCall("u1", "bash", { command: "bunx vitest run tests/a.test.ts" }),
+      toolResult("u1", "bash", "failed a", true),
+      assistantToolCall("u2", "bash", { command: "bunx vitest run tests/b.test.ts" }),
+      toolResult("u2", "bash", "passed b", false),
+    ];
+    const unrelatedLines = projectOutstanding(normalizeEntries(unrelatedEntries));
+    expect(unrelatedLines.some((line) => line.includes("tests/a.test.ts"))).toBe(true);
+    expect(unrelatedLines.some((line) => line.includes("error records later resolved"))).toBe(false);
+  });
 });
 
 describe("reversible range folding and compact.fold", () => {
@@ -187,5 +244,68 @@ describe("reversible range folding and compact.fold", () => {
       readOnly.invoke("fold", { start: 0, end: 1, summary: "no writer" }, context),
     ).rejects.toThrow(/cannot persist/);
     expect(branch.some((entry) => entry.type === "custom" && entry.customType === COMPACTION_FOLD_ENTRY_TYPE)).toBe(true);
+  });
+
+  it("inspects real branch messages and enforces bounds + tool pairing at create time", async () => {
+    const branch: SessionEntry[] = [user("goal")];
+    const messages = [
+      { role: "user", content: "Investigate module", timestamp: 1 },
+      { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "read", arguments: { path: "a.ts" } }], timestamp: 2 },
+      { role: "toolResult", toolCallId: "tc-1", toolName: "read", content: [{ type: "text", text: "export const a = 1;" }], timestamp: 3 },
+      { role: "assistant", content: [{ type: "text", text: "Done checking." }], timestamp: 4 },
+    ];
+    const provider = new CompactProvider(new CompactController(), {
+      appendEntry: (customType, data) => {
+        branch.push({
+          type: "custom",
+          id: nextId(),
+          parentId: null,
+          timestamp: ts(),
+          customType,
+          data,
+        } as SessionEntry);
+      },
+    });
+    const ctxWithMessages = {
+      extensionContext: {
+        sessionManager: {
+          getBranch: () => branch,
+          buildSessionContext: () => ({ messages }),
+        },
+      },
+    } as unknown as FabricInvocationContext;
+
+    const inspected = await provider.invoke("fold", { inspect: true }, ctxWithMessages) as {
+      folds: unknown[];
+      messageCount: number;
+      messages: Array<{ index: number; role: string; chars: number; preview: string; foldedBy?: string }>;
+    };
+    expect(inspected.folds).toEqual([]);
+    expect(inspected.messageCount).toBe(4);
+    expect(inspected.messages.map((m) => [m.index, m.role])).toEqual([
+      [0, "user"],
+      [1, "assistant"],
+      [2, "toolResult"],
+      [3, "assistant"],
+    ]);
+
+    await expect(
+      provider.invoke("fold", { start: 0, end: 10, summary: "oob" }, ctxWithMessages),
+    ).rejects.toThrow(/exceeds message count/);
+
+    await expect(
+      provider.invoke("fold", { start: 0, end: 1, summary: "split pair" }, ctxWithMessages),
+    ).rejects.toThrow(/splits a toolCall from its toolResult/);
+
+    await provider.invoke("fold", { start: 1, end: 2, summary: "Read a.ts" }, ctxWithMessages);
+    const afterFold = await provider.invoke("fold", {}, ctxWithMessages) as {
+      folds: Array<{ id: string }>;
+      messageCount: number;
+      messages: ReturnType<typeof summarizeFoldableMessages>;
+    };
+    expect(afterFold.folds).toHaveLength(1);
+    expect(afterFold.messages[1]?.foldedBy).toBe("fold-1");
+    expect(afterFold.messages[2]?.foldedBy).toBe("fold-1");
+    expect(afterFold.messages[0]?.foldedBy).toBeUndefined();
   });
 });

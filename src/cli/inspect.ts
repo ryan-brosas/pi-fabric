@@ -10,7 +10,7 @@ import {
   type MemoryObservationScope,
 } from "../memory/observations.js";
 import {
-  globalProgramsDirectory,
+  createGlobalProgramStore,
   programsDirectory,
   ProgramStore,
   type FabricProgramRecord,
@@ -465,16 +465,16 @@ export async function runStatusCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
     const indexDir = resolveMemoryIndexDir(agentDir, cwd, globalConfig, projectConfig);
     const fts = inspectFtsFile(indexDir);
 
-    const safeProgramCount = async (directory: string): Promise<number> => {
+    const safeProgramCount = async (store: ProgramStore): Promise<number> => {
       try {
-        return (await new ProgramStore(directory).list()).length;
+        return (await store.list()).length;
       } catch {
         return 0;
       }
     };
 
-    const projectPrograms = await safeProgramCount(resolveProjectProgramsDir(cwd, explicitCwd));
-    const globalPrograms = await safeProgramCount(globalProgramsDirectory(agentDir));
+    const projectPrograms = await safeProgramCount(new ProgramStore(resolveProjectProgramsDir(cwd, explicitCwd)));
+    const globalPrograms = await safeProgramCount(createGlobalProgramStore(agentDir));
     let observationsTotal = 0;
     try {
       observationsTotal = listObservations({ agentDir, cwd, scope: "all", limit: 200 }).total;
@@ -566,7 +566,6 @@ export async function runProgramsCli(argv: string[], io: CliIo = DEFAULT_IO()): 
     const json = flags.get("json") === true;
     const { explicitCwd, cwd, agentDir } = resolveWorkspacePaths(flags, io);
     const projectDir = resolveProjectProgramsDir(cwd, explicitCwd);
-    const globalDir = globalProgramsDirectory(agentDir);
 
     if (subcommand === "list") {
       if (positionals.length > 0) throw new UsageError(`Unexpected argument: ${positionals[0]}`);
@@ -586,7 +585,7 @@ export async function runProgramsCli(argv: string[], io: CliIo = DEFAULT_IO()): 
         }
       }
       if (scope === "global" || scope === "all") {
-        for (const summary of await new ProgramStore(globalDir).list(filter)) {
+        for (const summary of await createGlobalProgramStore(agentDir).list(filter)) {
           items.push({ ...summary, scope: "global" });
         }
       }
@@ -613,15 +612,15 @@ export async function runProgramsCli(argv: string[], io: CliIo = DEFAULT_IO()): 
       throw new UsageError("programs show requires exactly one <ref>");
     }
 
-    const candidates: Array<{ scope: "project" | "global"; dir: string }> = [];
-    if (scope === "project" || scope === "all") candidates.push({ scope: "project", dir: projectDir });
-    if (scope === "global" || scope === "all") candidates.push({ scope: "global", dir: globalDir });
+    const candidates: Array<{ scope: "project" | "global"; store: ProgramStore }> = [];
+    if (scope === "project" || scope === "all") candidates.push({ scope: "project", store: new ProgramStore(projectDir) });
+    if (scope === "global" || scope === "all") candidates.push({ scope: "global", store: createGlobalProgramStore(agentDir) });
 
     let found: { scope: "project" | "global"; record: FabricProgramRecord } | undefined;
     let lastError: unknown;
     for (const candidate of candidates) {
       try {
-        const record = await new ProgramStore(candidate.dir).resolve(ref);
+        const record = await candidate.store.resolve(ref);
         found = { scope: candidate.scope, record };
         break;
       } catch (error) {

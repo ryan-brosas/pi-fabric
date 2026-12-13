@@ -3,6 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { tokenizeLexical } from "./tokenize.js";
 
+interface CompactionObservationEvent {
+  readonly kind: string;
+  readonly index: number;
+  readonly command?: string;
+  readonly isError?: boolean;
+  readonly tool?: string;
+  readonly ref?: string;
+  readonly args?: Readonly<Record<string, unknown>>;
+  readonly outcome?: string;
+}
+
 export type MemoryObservationKind = "correction" | "preference" | "fact" | "pattern";
 export type MemoryObservationScope = "project" | "global";
 
@@ -293,4 +304,192 @@ export const formatObservationsForPrompt = (
 
   if (lines.length === 0) return undefined;
   return `${header}${lines.join("\n")}${footer}`;
+};
+
+export interface RecordAutoObservationInput extends AppendObservationInput {
+  maxActiveAuto?: number;
+}
+
+const DEFAULT_MAX_ACTIVE_AUTO = 150;
+
+const normalizeObservationContent = (raw: string): string => {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  return collapsed.length > MAX_OBSERVATION_CHARS
+    ? `${collapsed.slice(0, MAX_OBSERVATION_CHARS - 1)}…`
+    : collapsed;
+};
+
+export const recordAutoObservation = (
+  input: RecordAutoObservationInput,
+): MemoryObservationRecord | undefined => {
+  const kind: MemoryObservationKind = input.kind ?? "correction";
+  if (!isValidKind(kind)) {
+    throw new Error('memory.observe kind must be "correction", "preference", "fact", or "pattern"');
+  }
+  const scope: MemoryObservationScope = input.scope ?? "project";
+  if (!isValidScope(scope)) {
+    throw new Error('memory.observe scope must be "project" or "global"');
+  }
+  if (typeof input.content !== "string") return undefined;
+  const content = normalizeObservationContent(input.content);
+  if (!content) return undefined;
+
+  const rawRecords = readStoreFile(observationStorePath({ agentDir: input.agentDir, cwd: input.cwd }, scope));
+  const supersededIds = new Set<string>();
+  for (const record of rawRecords) {
+    if (record.supersedes) supersededIds.add(record.supersedes);
+  }
+  const active = rawRecords.filter((record) => !supersededIds.has(record.id));
+
+  const normalizedLower = content.toLowerCase();
+  if (active.some((record) => record.content.replace(/\s+/g, " ").trim().toLowerCase() === normalizedLower)) {
+    return undefined;
+  }
+
+  const maxActiveAuto = typeof input.maxActiveAuto === "number" && Number.isFinite(input.maxActiveAuto)
+    ? Math.max(0, Math.floor(input.maxActiveAuto))
+    : DEFAULT_MAX_ACTIVE_AUTO;
+  const activeAutoCount = active.filter((record) => record.tags?.includes("auto")).length;
+  if (activeAutoCount >= maxActiveAuto) {
+    return undefined;
+  }
+
+  const tags: string[] = ["auto"];
+  const seenTags = new Set<string>(["auto"]);
+  for (const rawTag of input.tags ?? []) {
+    if (typeof rawTag !== "string") continue;
+    const trimmed = rawTag.trim();
+    if (!trimmed || seenTags.has(trimmed) || trimmed.length > MAX_OBSERVATION_TAG_CHARS) continue;
+    if (tags.length >= MAX_OBSERVATION_TAGS) break;
+    seenTags.add(trimmed);
+    tags.push(trimmed);
+  }
+
+  return appendObservation({
+    ...input,
+    kind,
+    scope,
+    content,
+    tags,
+  });
+};
+
+export interface CompactionExtractedObservation {
+  kind: MemoryObservationKind;
+  content: string;
+  tags: string[];
+}
+
+const MAX_COMPACTION_EXTRACTED_OBSERVATIONS = 3;
+const MAX_CMD_LESSON_CHARS = 160;
+
+const clipCommandForLesson = (cmd: string): string =>
+  cmd.length > MAX_CMD_LESSON_CHARS ? `${cmd.slice(0, MAX_CMD_LESSON_CHARS - 1)}…` : cmd;
+
+const classifyVerificationCommand = (cmd: string): string | undefined => {
+  const normalized = cmd.trim().replace(/\s+/g, " ");
+  if (!normalized) return undefined;
+  const lower = normalized.toLowerCase();
+  if (/\b(?:tsc|typecheck|type-check|cargo\s+check)\b/.test(lower)) return "typecheck";
+  if (/\b(?:check:fast|proof:check|proof:generate|assert:lazy-graph)\b/.test(lower)) return "check";
+  if (/\b(?:vitest|jest|pytest|cargo\s+test|go\s+test|bun\s+test|npm\s+(?:run\s+)?test(?::\S+)?|pnpm\s+(?:run\s+)?test(?::\S+)?|bun\s+run\s+test(?::\S+)?)\b/.test(lower)) {
+    return "test";
+  }
+  if (/\b(?:oxlint|eslint|go\s+vet|cargo\s+clippy|(?:bun|npm|pnpm)\s+(?:run\s+)?lint(?::\S+)?)\b/.test(lower)) {
+    return "lint";
+  }
+  if (/\b(?:cargo\s+build|go\s+build|(?:bun|npm|pnpm)\s+(?:run\s+)?build(?::\S+)?)\b/.test(lower)) {
+    return "build";
+  }
+  if (/\bverify\b/.test(lower)) return "verify";
+  return undefined;
+};
+
+export const extractCompactionObservations = (
+  events: readonly CompactionObservationEvent[],
+  carryItems: readonly string[],
+): CompactionExtractedObservation[] => {
+  const results: CompactionExtractedObservation[] = [];
+  const seenContent = new Set<string>();
+  const pushItem = (item: CompactionExtractedObservation): void => {
+    if (results.length >= MAX_COMPACTION_EXTRACTED_OBSERVATIONS) return;
+    const content = normalizeObservationContent(item.content);
+    if (!content) return;
+    const key = content.toLowerCase();
+    if (seenContent.has(key)) return;
+    seenContent.add(key);
+    results.push({ ...item, content });
+  };
+
+  for (const carry of carryItems) {
+    if (results.length >= MAX_COMPACTION_EXTRACTED_OBSERVATIONS) break;
+    pushItem({
+      kind: "pattern",
+      content: carry,
+      tags: ["auto", "compaction", "carry"],
+    });
+  }
+  if (results.length >= MAX_COMPACTION_EXTRACTED_OBSERVATIONS) return results;
+
+  const runs: Array<{ index: number; cmd: string; family: string; failed: boolean }> = [];
+  for (const event of events) {
+    let rawCmd = "";
+    let failed = false;
+    if (event.kind === "bash" && typeof event.command === "string") {
+      rawCmd = event.command;
+      failed = event.isError === true;
+    } else if (
+      event.kind === "fabricOperation"
+      && event.tool === "bash"
+      && (event.ref === "bash" || event.ref === "pi.bash")
+      && event.args
+      && typeof event.args.command === "string"
+    ) {
+      rawCmd = event.args.command;
+      failed = event.outcome !== "succeeded";
+    } else {
+      continue;
+    }
+    const cmd = rawCmd.trim().replace(/\s+/g, " ");
+    const family = classifyVerificationCommand(cmd);
+    if (!cmd || !family) continue;
+    runs.push({ index: event.index, cmd, family, failed });
+  }
+
+  const latestStateByFamily = new Map<string, { lastFail?: { index: number; cmd: string }; lastSucc?: { index: number; cmd: string } }>();
+  for (const run of runs) {
+    const entry = latestStateByFamily.get(run.family) ?? {};
+    if (run.failed) {
+      entry.lastFail = { index: run.index, cmd: run.cmd };
+    } else {
+      entry.lastSucc = { index: run.index, cmd: run.cmd };
+      if (run.family === "check") {
+        for (const covered of ["typecheck", "test"]) {
+          const covEntry = latestStateByFamily.get(covered) ?? {};
+          covEntry.lastSucc = { index: run.index, cmd: run.cmd };
+          latestStateByFamily.set(covered, covEntry);
+        }
+      }
+    }
+    latestStateByFamily.set(run.family, entry);
+  }
+
+  for (const state of latestStateByFamily.values()) {
+    if (results.length >= MAX_COMPACTION_EXTRACTED_OBSERVATIONS) break;
+    if (!state.lastFail || !state.lastSucc) continue;
+    if (state.lastSucc.index <= state.lastFail.index) continue;
+    const failCmd = clipCommandForLesson(state.lastFail.cmd);
+    const succCmd = clipCommandForLesson(state.lastSucc.cmd);
+    const lesson = failCmd === succCmd
+      ? `Command ${succCmd} succeeded after earlier failure.`
+      : `Resolved failed ${failCmd} with ${succCmd}.`;
+    pushItem({
+      kind: "fact",
+      content: lesson,
+      tags: ["auto", "compaction", "resolved"],
+    });
+  }
+
+  return results;
 };
