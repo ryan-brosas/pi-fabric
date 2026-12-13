@@ -1254,14 +1254,15 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       }
 
       case "status": {
-        const [status, convs] = await Promise.all([
+        const [status, listResult] = await Promise.all([
           client.status(),
           client.listConversations({ limit: 50 }),
         ]);
+        const convs = listResult.conversations;
         cachedStatus = status;
         renderHeader();
         const activeCount = convs.filter((c) => c.status === "running" || c.status === "waiting").length;
-        const usage = sumUsage(currentView);
+        const usage = sumUsageTotals(currentView);
         const lines = [
           `Conversation: ${currentSummary.name ?? currentSummary.id}`,
           `ID: ${currentSummary.id} (${currentSummary.status})`,

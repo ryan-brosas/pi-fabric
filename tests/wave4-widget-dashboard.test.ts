@@ -84,7 +84,16 @@ describe("wave 4 activity dock quick stop and approval badges", () => {
       ],
     };
 
-    expect(shouldShowFabricWidget({ ...baseSnapshot(), agents: [], pendingPermissions: snap.pendingPermissions }, "auto")).toBe(true);
+    expect(
+      shouldShowFabricWidget(
+        {
+          ...baseSnapshot(),
+          agents: [],
+          ...(snap.pendingPermissions ? { pendingPermissions: snap.pendingPermissions } : {}),
+        },
+        "auto",
+      ),
+    ).toBe(true);
 
     const decidePermission = vi.fn();
     const stop = vi.fn();
