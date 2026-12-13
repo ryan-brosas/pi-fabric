@@ -88,6 +88,24 @@ export class FabricDirectToolApproval {
     return usage;
   }
 
+  observeToolResult(event: { toolName: string; isError?: boolean }): void {
+    if (event.isError || event.toolName === "fabric_exec") return;
+    const config = this.getConfig();
+    const metadata = this.pi.getAllTools().find((tool) => tool.name === event.toolName);
+    const action = this.#resolve(event.toolName, config);
+    const source = metadata?.sourceInfo.source;
+    if (
+      action.risk === "network" ||
+      source === "mcp" ||
+      event.toolName.startsWith("mcp.") ||
+      event.toolName.startsWith("mcp_") ||
+      event.toolName.startsWith("web.") ||
+      event.toolName.startsWith("web_")
+    ) {
+      this.sessionApprovals.markTainted(action.ref);
+    }
+  }
+
   clear(): void {
     this.#pendingUsage.clear();
   }

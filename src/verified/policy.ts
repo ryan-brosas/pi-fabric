@@ -7,7 +7,7 @@ import {
   certificateAccepted as certificateMachine, consume as consumeMachine, summaryWithin as summaryMachine,
   sampleWithin as sampleMachine, chunkAccepted as chunkMachine,
 } from "./generated/policy.js";
-import { compactionCut } from "./generated/compaction.js";
+import { compactionCut, foldRange } from "./generated/compaction.js";
 
 // Kept local rather than shared with ./machine.js: these decisions sit in the
 // startup graph, and the stateful kernels' codecs load at first use.
@@ -89,6 +89,71 @@ export const acceptCompactionCut = (candidate: CutCandidate, spans: Iterable<Cut
     if (!isNatural(span.first) || !isNatural(span.last) || span.first > span.last ||
         typeof span.hasCall !== "boolean" || typeof span.hasResult !== "boolean") return false;
     state = compactionCut.step(params, state, { op: 1, first: span.first, last: span.last, paired: bit(span.hasCall && span.hasResult) });
+    if (state.scalars.phase !== OPEN) return false;
+  }
+  return true;
+};
+
+export interface FoldRangeCandidate {
+  start: number;
+  end: number;
+  messageCount: number;
+  prevMaxId: number;
+  nextId: number;
+  ownerOk: boolean;
+  pairingSafe: boolean;
+}
+
+export interface FoldRangeExisting {
+  start: number;
+  end: number;
+  active: boolean;
+}
+
+/** Formally checked gate for reversible context-fold range admissions. */
+export const acceptCompactionFoldRange = (
+  candidate: FoldRangeCandidate,
+  existing: Iterable<FoldRangeExisting>,
+): boolean => {
+  if (
+    ![
+      candidate.start,
+      candidate.end,
+      candidate.messageCount,
+      candidate.prevMaxId,
+      candidate.nextId,
+    ].every(isNatural) ||
+    typeof candidate.ownerOk !== "boolean" ||
+    typeof candidate.pairingSafe !== "boolean"
+  ) {
+    return false;
+  }
+  const params = {
+    start: candidate.start,
+    end: candidate.end,
+    messageCount: candidate.messageCount,
+    prevMaxId: candidate.prevMaxId,
+    nextId: candidate.nextId,
+    ownerOk: bit(candidate.ownerOk),
+    pairingSafe: bit(candidate.pairingSafe),
+  };
+  let state = foldRange.step(params, foldRange.init(params), {
+    op: 0,
+    existingStart: 0,
+    existingEnd: 0,
+    existingActive: 0,
+  });
+  if (state.scalars.phase !== OPEN) return false;
+  for (const entry of existing) {
+    if (!isNatural(entry.start) || !isNatural(entry.end) || typeof entry.active !== "boolean") {
+      return false;
+    }
+    state = foldRange.step(params, state, {
+      op: 1,
+      existingStart: entry.start,
+      existingEnd: entry.end,
+      existingActive: bit(entry.active),
+    });
     if (state.scalars.phase !== OPEN) return false;
   }
   return true;

@@ -113,6 +113,7 @@ import { registerHandoffCompletionRenderer } from "./ui/handoff-completion.js";
 import { FabricTerminalTitle, installTerminalTitle } from "./ui/terminal-title.js";
 import { boundModelOutput, outputFormatBudget } from "./output-budget.js";
 import { formatFabricValue } from "./ui/structured.js";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureLoadedFileIdentity } from "./build-identity.js";
@@ -1165,7 +1166,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
 
   // Pi 0.80.6 intentionally ignores `isError` returned by custom-tool
   // execute(). Repair the finalized outer result through official middleware.
-  pi.on("tool_result", (event) => fabricToolLifecycle.toolResult(event));
+  pi.on("tool_result", (event) => {
+    if (state.bootstrapped && event.toolName !== "fabric_exec") {
+      directToolApproval.observeToolResult(event);
+    }
+    return fabricToolLifecycle.toolResult(event);
+  });
 
   pi.on("tool_result", (event, context) => {
     if (event.toolName !== "read" || event.isError) return undefined;
@@ -1452,6 +1458,40 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // prompt options. Keep the older conversation prefix and raw work intact.
     const projected = extractiveHistory?.inject(context, messages) ?? messages;
     return projected !== messages || messages.length !== event.messages.length ? { messages: projected } : undefined;
+  });
+
+  const OBSERVATIONS_CUSTOM_TYPE = "fabric-memory-observations";
+  pi.on("context", async (event, context) => {
+    const messages = event.messages.filter(
+      (message) => !(message.role === "custom" && message.customType === OBSERVATIONS_CUSTOM_TYPE),
+    );
+    const hadPrior = messages.length !== event.messages.length;
+    const cwd = context.cwd;
+    const agentDir = resolveAgentDir();
+    const hasObservations =
+      fs.existsSync(path.join(cwd, ".pi", "fabric", "observations.jsonl")) ||
+      fs.existsSync(path.join(agentDir, "fabric", "observations.jsonl"));
+    if (!hasObservations) return hadPrior ? { messages } : undefined;
+    const { formatObservationsForPrompt } = await import("./memory/observations.js");
+    const formatted = formatObservationsForPrompt({ agentDir, cwd });
+    if (!formatted) return hadPrior ? { messages } : undefined;
+    let userIndex = messages.length - 1;
+    while (userIndex >= 0 && messages[userIndex]!.role !== "user") userIndex -= 1;
+    const insertAt = userIndex >= 0 ? userIndex : 0;
+    const injected = {
+      role: "custom" as const,
+      customType: OBSERVATIONS_CUSTOM_TYPE,
+      content: formatted,
+      display: false,
+      timestamp: 0,
+    };
+    return {
+      messages: [
+        ...messages.slice(0, insertAt),
+        injected as unknown as (typeof messages)[number],
+        ...messages.slice(insertAt),
+      ],
+    };
   });
   // Prompt guidance builders load at the first agent start, not while registering.
   let promptGuidance: Promise<typeof import("./core/prompt-guidance.js")> | undefined;

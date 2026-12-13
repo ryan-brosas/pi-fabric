@@ -4,7 +4,7 @@
 import { promptGuidanceKernels, PROMPT_GUIDANCE_BUGS } from "./prompt-guidance.js";
 import { actorNameKernels, ACTOR_NAME_BUGS } from "./actor-name.js";
 import { authorityKernels, AUTHORITY_BUGS } from "./authority.js";
-import { compactionKernels, CUT_BUGS } from "./compaction.js";
+import { COMPACTION_BUGS, compactionKernels } from "./compaction.js";
 import { contextKernels, CONTEXT_BUGS } from "./context.js";
 import { daemonKernels, DAEMON_BUGS } from "./daemon.js";
 import { budgetKernels, BUDGET_BUGS } from "./budget.js";
@@ -31,7 +31,7 @@ export interface KernelModule {
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const modules: readonly KernelModule[] = [
   { stem: "policy", source: "proofs/policy.ts", kernels: policyKernels as any, bugs: POLICY_BUGS },
-  { stem: "compaction", source: "proofs/compaction.ts", kernels: compactionKernels as any, bugs: CUT_BUGS },
+  { stem: "compaction", source: "proofs/compaction.ts", kernels: compactionKernels as any, bugs: COMPACTION_BUGS },
   { stem: "context", source: "proofs/context.ts", kernels: contextKernels as any, bugs: CONTEXT_BUGS },
   { stem: "resources", source: "proofs/resources.ts", kernels: resourceKernels as any, bugs: RESOURCE_BUGS },
   { stem: "lifecycle", source: "proofs/lifecycle.ts", kernels: lifecycleKernels as any, bugs: LIFECYCLE_BUGS },

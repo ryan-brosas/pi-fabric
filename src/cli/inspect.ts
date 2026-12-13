@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { resolveAgentDir } from "../core/agent-dir.js";
 import { FabricDaemonClient } from "../daemon/client.js";
@@ -62,18 +63,20 @@ const parseCliFlags = (
       positionals.push(arg);
       continue;
     }
-    const name = arg.slice(2);
-    if (options.booleanFlags.has(name)) {
+    const rawName = arg.slice(2);
+    const eqIndex = rawName.indexOf("=");
+    const name = eqIndex >= 0 ? rawName.slice(0, eqIndex) : rawName;
+    if (options.booleanFlags.has(name) && eqIndex < 0) {
       flags.set(name, true);
       continue;
     }
     if (!options.valueFlags.has(name)) {
       throw new UsageError(`Unknown option: ${arg}`);
     }
-    const value = argv[i + 1];
+    const value = eqIndex >= 0 ? rawName.slice(eqIndex + 1) : argv[i + 1];
     if (value === undefined) throw new UsageError(`Missing value for ${arg}`);
     flags.set(name, value);
-    i += 1;
+    if (eqIndex < 0) i += 1;
   }
   return { positionals, flags };
 };
@@ -124,13 +127,26 @@ const inspectConfigFile = (filePath: string): ConfigInspectResult => {
   }
 };
 
+const expandHomePath = (rawPath: string): string => {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+};
+
 const resolveMemoryIndexDir = (
   agentDir: string,
+  cwd: string,
   globalConfig: ConfigInspectResult,
   projectConfig: ConfigInspectResult,
 ): string => {
-  const configured = projectConfig.memoryIndexDir ?? globalConfig.memoryIndexDir;
-  if (configured) return path.resolve(configured);
+  if (projectConfig.memoryIndexDir) {
+    return path.resolve(cwd, expandHomePath(projectConfig.memoryIndexDir));
+  }
+  if (globalConfig.memoryIndexDir) {
+    return path.resolve(agentDir, expandHomePath(globalConfig.memoryIndexDir));
+  }
   return path.join(agentDir, "fabric", "memory-index");
 };
 
@@ -260,7 +276,7 @@ export async function runDoctorCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
       ...(runtimeDir ? { runtimeDir } : {}),
       ...(stateDir ? { stateDir } : {}),
     });
-    const indexDir = resolveMemoryIndexDir(agentDir, globalConfig, projectConfig);
+    const indexDir = resolveMemoryIndexDir(agentDir, cwd, globalConfig, projectConfig);
     const fts = inspectFtsFile(indexDir);
 
     let observationsTotal = 0;
@@ -359,7 +375,7 @@ export async function runStatusCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
     });
     const globalConfig = inspectConfigFile(path.join(agentDir, "fabric.json"));
     const projectConfig = inspectConfigFile(path.join(cwd, ".pi", "fabric.json"));
-    const indexDir = resolveMemoryIndexDir(agentDir, globalConfig, projectConfig);
+    const indexDir = resolveMemoryIndexDir(agentDir, cwd, globalConfig, projectConfig);
     const fts = inspectFtsFile(indexDir);
 
     const safeProgramCount = async (directory: string): Promise<number> => {
@@ -628,7 +644,7 @@ export async function runMemoryCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
       const totalSessions = countJsonlRecursive(sessionsDir);
       const globalConfig = inspectConfigFile(path.join(agentDir, "fabric.json"));
       const projectConfig = inspectConfigFile(path.join(cwd, ".pi", "fabric.json"));
-      const indexDir = resolveMemoryIndexDir(agentDir, globalConfig, projectConfig);
+      const indexDir = resolveMemoryIndexDir(agentDir, cwd, globalConfig, projectConfig);
       const fts = inspectFtsFile(indexDir);
       const ftsCounts = fts.exists ? await readFtsDbStats(fts.dbPath) : undefined;
       const projectObservations = listObservations({ agentDir, cwd, scope: "project", limit: 200 }).total;

@@ -405,6 +405,31 @@ const scoreExtractedAction = (
   return score;
 };
 
+const actionSearchFeatureCache = new WeakMap<
+  object,
+  { providerDescription: string; features: ActionSearchFeatures }
+>();
+
+const cachedActionSearchFeatures = (
+  action: {
+    ref: string;
+    name: string;
+    description: string;
+    provider: string;
+    namespace?: string;
+    inputSchema: unknown;
+  },
+  providerDescription = "",
+): ActionSearchFeatures => {
+  const cached = actionSearchFeatureCache.get(action);
+  if (cached && cached.providerDescription === providerDescription) {
+    return cached.features;
+  }
+  const features = extractActionSearchFeatures(action, providerDescription);
+  actionSearchFeatureCache.set(action, { providerDescription, features });
+  return features;
+};
+
 export const scoreActionSearch = (
   query: string,
   action: {
@@ -420,7 +445,7 @@ export const scoreActionSearch = (
   const normalizedQuery = query.normalize("NFKC").trim().toLowerCase();
   if (!normalizedQuery) return 0;
   const queryTerms = [...new Set(discoveryTerms(normalizedQuery))];
-  const features = extractActionSearchFeatures(action, providerDescription);
+  const features = cachedActionSearchFeatures(action, providerDescription);
   return scoreExtractedAction(normalizedQuery, queryTerms, features);
 };
 
@@ -444,7 +469,7 @@ export const scoreActionSearchCorpus = <
   const queryTerms = [...new Set(discoveryTerms(normalizedQuery))];
   const extracted = actions.map((action) => ({
     action,
-    features: extractActionSearchFeatures(action, providerDescriptionOf(action)),
+    features: cachedActionSearchFeatures(action, providerDescriptionOf(action)),
   }));
   const df = new Map<string, number>();
   let totalDocLength = 0;
@@ -1056,12 +1081,26 @@ export class ActionRegistry {
             matches.map((match) => match.ref).sort().join(", "),
         );
       }
+      const providerRefs = pinned
+        .filter((action) => action.provider === ref)
+        .map((action) => action.ref)
+        .sort();
+      if (providerRefs.length > 0) {
+        const preview =
+          providerRefs.length > 20
+            ? `${providerRefs.slice(0, 20).join(", ")} (+${providerRefs.length - 20} more)`
+            : providerRefs.join(", ");
+        throw new FabricResolutionError(
+          `Provider "${ref}" is a namespace, not an action. Available actions: ${preview}. Call describe("${providerRefs[0]}") instead.`,
+        );
+      }
       throw new FabricResolutionError(`Unknown Fabric action in committed view: ${ref}`);
     }
     // Bare action names (what typed calls pragmatically use): walk every
     // provider for a unique action-name match.
     const matches: ResolvedFabricAction[] = [];
     const declaredNames: string[] = [];
+    const providerDescriptorsByName = new Map<string, FabricActionDescriptor[]>();
     for (const provider of this.#policyProviders(this.#providerBindings.providers())) {
       let descriptors: FabricActionDescriptor[];
       try {
@@ -1069,6 +1108,7 @@ export class ActionRegistry {
       } catch {
         continue;
       }
+      providerDescriptorsByName.set(provider.name, descriptors);
       for (const descriptor of descriptors) {
         declaredNames.push(descriptor.name);
         if (descriptor.name === ref) matches.push(resolveDescriptor(provider, descriptor));
@@ -1080,6 +1120,29 @@ export class ActionRegistry {
       throw new Error(
         `"${ref}" matches ${matches.length} Fabric actions; qualify with provider.action: ` +
           matches.map((match) => match.ref).sort().join(", "),
+      );
+    }
+    const matchingProviderDescriptors = providerDescriptorsByName.get(ref);
+    if (matchingProviderDescriptors) {
+      const quarantined = activeQuarantinedRefNames();
+      const visibleRefs = this.#policyActions(
+        matchingProviderDescriptors
+          .filter((descriptor) => !quarantined.has(`${ref}.${descriptor.name}`))
+          .map((descriptor) => ({ provider: ref, name: descriptor.name, ref: `${ref}.${descriptor.name}` })),
+      )
+        .map((entry) => entry.ref)
+        .sort();
+      if (visibleRefs.length > 0) {
+        const preview =
+          visibleRefs.length > 20
+            ? `${visibleRefs.slice(0, 20).join(", ")} (+${visibleRefs.length - 20} more)`
+            : visibleRefs.join(", ");
+        throw new FabricResolutionError(
+          `Provider "${ref}" is a namespace, not an action. Available actions: ${preview}. Call describe("${visibleRefs[0]}") instead.`,
+        );
+      }
+      throw new FabricResolutionError(
+        `Provider "${ref}" is a namespace, not an action, and currently exposes no visible actions.`,
       );
     }
     const repair = repairActionName(declaredNames, ref);

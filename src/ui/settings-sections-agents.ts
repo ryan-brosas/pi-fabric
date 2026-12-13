@@ -92,6 +92,22 @@ export const buildPrewalkSection = (
           },
         ),
         setting(
+          "prewalk.compactOnReturnMinTokens",
+          "Return compact floor",
+          config.prewalk.compactOnReturnMinTokens ? formatTokens(config.prewalk.compactOnReturnMinTokens) : "off",
+          {
+            description:
+              "Minimum context token usage required before prewalk compacts on return (off disables the floor).",
+            submenu: numericSubmenu(
+              theme,
+              [0, 4_000, 8_000, 16_000, 32_000, 64_000],
+              (tokens) => (tokens === 0 ? "off" : formatTokens(tokens)),
+              "Return compact floor",
+              "Minimum context token usage required before in-place prewalk compacts on return.",
+            ),
+          },
+        ),
+        setting(
           "prewalk.thinking",
           "Thinking",
           config.prewalk.thinking

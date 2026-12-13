@@ -1916,6 +1916,8 @@ export class AgentManager {
       signal: launch.signal,
       recovered: false,
       origin: runEventOrigin(launch.request),
+      ...(launch.request.modelMatch ? { modelMatch: launch.request.modelMatch } : {}),
+      ...(launch.request.fallbackModels?.length ? { fallbackModels: [...launch.request.fallbackModels] } : {}),
       ...(launch.requestedThinking ? { requestedThinking: launch.requestedThinking } : {}),
     });
     await hosted.start();
@@ -1947,6 +1949,8 @@ export class AgentManager {
       recovered: boolean;
       /** Ids and label for run events; recovered runs carry only an actor name. */
       origin?: RunEventOrigin;
+      modelMatch?: FabricModelMatch;
+      fallbackModels?: string[];
       requestedThinking?: AgentRunRequest["thinking"];
     },
   ): ManagedAgent {
@@ -1976,6 +1980,8 @@ export class AgentManager {
       abortSignal: options.signal,
       abortHandler: undefined,
       ...(record.model ? { model: record.model } : {}),
+      ...(options.modelMatch ? { modelMatch: options.modelMatch } : {}),
+      ...(options.fallbackModels?.length ? { fallbackModels: [...options.fallbackModels] } : {}),
       triedModels: new Set(record.model ? [record.model.toLowerCase()] : []),
       ...(record.thinking ? { thinking: record.thinking } : {}),
       ...(options.requestedThinking ? { requestedThinking: options.requestedThinking } : {}),
@@ -3051,8 +3057,15 @@ export class AgentManager {
     record: AgentRunRecord,
     deadline: number,
   ): Promise<boolean> {
+    const hostedFailoverEligible = Boolean(
+      managed.hosted &&
+      managed.runner === "pi-durable" &&
+      record.outcome !== "indeterminate" &&
+      managed.modelMatch !== "exact" &&
+      managed.fallbackModels?.some((candidate) => !managed.triedModels.has(candidate.toLowerCase())),
+    );
     if (
-      managed.hosted ||
+      (managed.hosted && !hostedFailoverEligible) ||
       // Decided first, from the exit status and the fixed prefix: no text
       // classifier below may see a pin error, because a model id can spell
       // "missing credentials".
@@ -3083,6 +3096,7 @@ export class AgentManager {
     await this.#waitForTransportExit(managed);
     await delay(retryDelayMs);
     if (managed.settled || this.#closing || managed.abortSignal?.aborted) return false;
+    let switchedModel = false;
     if (managed.modelMatch !== "exact" && managed.fallbackModels?.length) {
       const nextIndex = managed.fallbackModels.findIndex(
         (candidate) => !managed.triedModels.has(candidate.toLowerCase()),
@@ -3091,10 +3105,97 @@ export class AgentManager {
         const nextModel = managed.fallbackModels.splice(nextIndex, 1)[0]!;
         managed.triedModels.add(nextModel.toLowerCase());
         managed.model = nextModel;
+        switchedModel = true;
       }
     }
+    if (managed.hosted && !switchedModel) return false;
     managed.startupAttempts++;
-    return this.#relaunch(managed, record);
+    return managed.hosted
+      ? this.#relaunchHosted(managed, record)
+      : this.#relaunch(managed, record);
+  }
+
+  async #relaunchHosted(
+    managed: ManagedAgent,
+    record: AgentRunRecord,
+  ): Promise<boolean> {
+    const previousHosted = managed.hosted;
+    if (!previousHosted) return false;
+    try {
+      const model = await this.#prepareModel(managed.model, managed.modelMatch);
+      if (model) managed.model = model;
+      else delete managed.model;
+      this.#drainLifecycle(managed);
+      previousHosted.close();
+      if (managed.settled || this.#closing || managed.stopRequested) return false;
+      if (managed.questions) {
+        managed.questions.abort(new Error("Worker relaunched"));
+        delete managed.questions;
+      }
+      fs.rmSync(managed.statusFile, { force: true });
+      managed.lifecycleOffset = 0;
+      managed.lifecycleRemainder = Buffer.alloc(0);
+      fs.rmSync(managed.lifecycleFile, { force: true });
+      const now = Date.now();
+      const nextContext = {
+        ...previousHosted.context,
+        idempotencyKey: `${previousHosted.context.id}:attempt-${managed.startupAttempts}`,
+      };
+      if (model) nextContext.model = model;
+      else delete nextContext.model;
+      const freshRecord: AgentRunRecord = {
+        id: record.id,
+        name: record.name,
+        task: record.task,
+        status: "running",
+        runner: record.runner,
+        transport: "hosted",
+        cwd: record.cwd,
+        ...(model ? { model, requestedModel: model } : {}),
+        ...(record.thinking ? { thinking: record.thinking } : {}),
+        ...(record.requestedThinking ? { requestedThinking: record.requestedThinking } : {}),
+        ...(record.residency ? { residency: record.residency } : {}),
+        startedAt: record.startedAt,
+        updatedAt: now,
+        turns: 0,
+        toolCalls: 0,
+        text: "",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        ...(record.logFile ? { logFile: record.logFile } : {}),
+        ...(record.branch ? { branch: record.branch } : {}),
+        ...(record.worktree ? { worktree: record.worktree } : {}),
+      };
+      const nextHosted = await HostedRun.prepare(
+        previousHosted.adapter,
+        nextContext,
+        previousHosted.files,
+        freshRecord,
+        previousHosted.hooks,
+      );
+      if (managed.settled || this.#closing || managed.stopRequested) {
+        nextHosted.abandon("Agent relaunch aborted");
+        return false;
+      }
+      managed.hosted = nextHosted;
+      managed.transport = nextHosted.handle;
+      delete managed.latestRecord;
+      delete managed.latestUiRecord;
+      managed.lastLivenessCheckAt = 0;
+      await nextHosted.start();
+      this.#invalidateUiList();
+      return true;
+    } catch (error) {
+      const retryError = error instanceof Error ? error.message : String(error);
+      const failed = {
+        ...record,
+        turns: Math.max(record.turns, managed.observedProgress.turns),
+        toolCalls: Math.max(record.toolCalls, managed.observedProgress.toolCalls),
+        error: `${record.error ?? "Agent run failed"} · hosted relaunch failed: ${retryError}`,
+      };
+      writeRecord(managed.statusFile, failed);
+      managed.latestRecord = failed;
+      return false;
+    }
   }
 
   /**

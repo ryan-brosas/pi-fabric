@@ -50,6 +50,13 @@ const runProperties = {
     description:
       "Pi runners only (pi, pi-durable). \"exact\" selects a listed provider/id without aliases, closest or fuzzy matching, or alias thinking; invalid selectors and other runners are refused before launch. Admission is strict and a child guard detects model switches and some payload rewrites. This is not a security guarantee or final-dispatch enforcement: later hooks, unknown API payloads, providers and extension-made calls can route data elsewhere; attribution checks may detect drift only after a call. Do not rely on it to prevent data disclosure. Omit for default resolution.",
   },
+  fallbackModels: {
+    type: "array",
+    items: { type: "string", minLength: 1 },
+    maxItems: 8,
+    description:
+      'Ordered backup Pi provider/id models tried on retryable startup failures (429/503/rate-limit/overload) before any turns run. Ignored when modelMatch is "exact".',
+  },
   persona: {
     type: "string",
     description: "Veda persona name for this run, such as frontend, reviewer, worker, or a custom persona.",

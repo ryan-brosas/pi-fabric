@@ -120,9 +120,7 @@ const ESCALATE_SHELL_PATTERNS: ReadonlyArray<{ rule: string; reason: string; pat
   },
 ];
 
-const UNSAFE_SHELL_METACHAR = /[`\r\n]|>>?|<[<(]|>\(|&&|\|\||;|\||\$\(|\(\s*[^)]/;
 const BARE_BACKGROUND_AMPERSAND = /(?:^|[^&])&(?!&)/;
-const INLINE_SHELL_COMPOUND = /&&|\|\||[;|]/;
 const READONLY_SHELL_SIMPLE_COMMANDS = new Set([
   "ls", "pwd", "wc", "head", "tail", "cat", "stat", "file", "which",
   "grep", "tree", "jq", "uniq", "cut", "tr",
@@ -137,18 +135,155 @@ const READONLY_GIT_BRANCH_FLAGS = new Set([
 const RUNTIME_VERSION_COMMANDS = new Set([
   "node", "bun", "npm", "pnpm", "yarn", "python", "python3", "git", "rustc", "cargo", "go",
 ]);
+const SECRET_PATH_PATTERN = /(?:~\/\.ssh|\/\.ssh\/|\$HOME\/\.ssh|~\/\.aws|\.aws\/credentials\b|~\/\.gnupg|\/etc\/shadow\b|\.ssh\/id_(?:rsa|ed25519)|\.env(?:\.local|\.prod|\.production)?\b|\.npmrc\b|\.netrc\b)/i;
+
+const splitShellSegmentsQuoteAware = (
+  command: string,
+): { segments: string[]; hadCompoundOperator: boolean } | undefined => {
+  const segments: string[] = [];
+  let hadCompoundOperator = false;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let segmentStart = 0;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (ch === "\r" || ch === "\n") return undefined;
+
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "`") return undefined;
+      if (ch === "$" && command[i + 1] === "(") return undefined;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === "`" || ch === ">" || ch === "<" || ch === "(" || ch === ")") {
+      return undefined;
+    }
+    if (ch === "$" && command[i + 1] === "(") {
+      return undefined;
+    }
+
+    if (ch === "&") {
+      if (command[i + 1] !== "&") return undefined;
+      segments.push(command.slice(segmentStart, i));
+      hadCompoundOperator = true;
+      i += 1;
+      segmentStart = i + 1;
+      continue;
+    }
+
+    if (ch === "|") {
+      segments.push(command.slice(segmentStart, i));
+      hadCompoundOperator = true;
+      if (command[i + 1] === "|") i += 1;
+      segmentStart = i + 1;
+      continue;
+    }
+
+    if (ch === ";") {
+      segments.push(command.slice(segmentStart, i));
+      hadCompoundOperator = true;
+      segmentStart = i + 1;
+    }
+  }
+
+  if (quote !== null || escaped) return undefined;
+  segments.push(command.slice(segmentStart));
+  return { segments, hadCompoundOperator };
+};
+
+const tokenizeShellSegment = (segment: string): string[] | undefined => {
+  const tokens: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let current = "";
+  let hasToken = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null || escaped) return undefined;
+  if (hasToken) tokens.push(current);
+  return tokens;
+};
 
 const isSafeReadOnlySegment = (segment: string): boolean => {
   const trimmed = segment.trim();
   if (!trimmed) return false;
-  if (/(?:>>?|[<>]\(|`|\$\(|\beval\b|\bexec\b|\bsource\b|\n|\r)/.test(trimmed)) return false;
+  if (/(?:>>?|[<>]\(|`|\$\(|\n|\r)/.test(trimmed)) return false;
   if (BARE_BACKGROUND_AMPERSAND.test(trimmed)) return false;
-  if (/^\(|\)$/.test(trimmed)) return false;
-  if (/(?:~\/\.ssh|\/\.ssh\/|\$HOME\/\.ssh|~\/\.aws|\.aws\/credentials\b|~\/\.gnupg|\/etc\/shadow\b|\.ssh\/id_(?:rsa|ed25519)|\.env(?:\.local|\.prod|\.production)?\b|\.npmrc\b|\.netrc\b)/i.test(trimmed)) {
-    return false;
-  }
-  const tokens = trimmed.split(/\s+/);
+  if (SECRET_PATH_PATTERN.test(trimmed)) return false;
+  const tokens = tokenizeShellSegment(trimmed);
+  if (!tokens || tokens.length === 0) return false;
   const cmd = tokens[0]!;
+  if (cmd === "eval" || cmd === "exec" || cmd === "source" || cmd === ".") return false;
   if (READONLY_SHELL_SIMPLE_COMMANDS.has(cmd)) return true;
   if (cmd === "fd") {
     return !tokens.slice(1).some((tok) => tok === "-x" || tok === "-X" || tok === "--exec" || tok === "--exec-batch" || tok.startsWith("--exec="));
@@ -204,19 +339,13 @@ export const classifyShellCommandDeterministically = (command: string): Determin
       return { decision: "escalate", reason: entry.reason, rule: entry.rule };
     }
   }
-  if (/[\r\n]|>>?|<[<(]|>\(|`|\$\(|\beval\b|\bexec\b|\bsource\b/.test(trimmed) || BARE_BACKGROUND_AMPERSAND.test(trimmed)) {
-    return { decision: "defer" };
-  }
-  const segments = trimmed.split(INLINE_SHELL_COMPOUND);
-  if (segments.length > 0 && segments.every(isSafeReadOnlySegment)) {
-    // Re-check for parentheses/subshells across the full line
-    if (!/(^|[\s;|&])\(|\)([\s;|&]|$)/.test(trimmed)) {
-      return {
-        decision: "allow",
-        reason: "Deterministic shell safety kernel allowed strictly read-only command",
-        rule: UNSAFE_SHELL_METACHAR.test(trimmed) ? "readonly-pipeline" : "readonly-command",
-      };
-    }
+  const parsed = splitShellSegmentsQuoteAware(trimmed);
+  if (parsed && parsed.segments.length > 0 && parsed.segments.every(isSafeReadOnlySegment)) {
+    return {
+      decision: "allow",
+      reason: "Deterministic shell safety kernel allowed strictly read-only command",
+      rule: parsed.hadCompoundOperator ? "readonly-pipeline" : "readonly-command",
+    };
   }
   return { decision: "defer" };
 };

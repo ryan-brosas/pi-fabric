@@ -812,18 +812,37 @@ export class PiToolsProvider implements FabricProvider {
       args.edits.length > 0 &&
       args.edits.every((item) => item && typeof item === "object" && "anchor" in item)
     ) {
-      if (runner) await this.#emitToolCallPreflight(name, args, context, runner);
-      const { applyHashlineEditsToFile } = await import("../core/hashline.js");
-      const resolvedPath = path.resolve(this.#cwd, args.path);
-      const { applied } = await applyHashlineEditsToFile(
-        resolvedPath,
-        args.edits as import("../core/hashline.js").HashlineEdit[],
-      );
-      return {
-        ok: true,
-        output: `Applied ${applied} hashline edit(s) to ${args.path}`,
-        details: { path: resolvedPath, applied, hashline: true },
+      const hashlineTool: ToolDefinition<any, any, any> = {
+        ...this.#definitionFor(name, args),
+        execute: async (_toolCallId, rawParams) => {
+          const params = rawParams as { path: string; edits: import("../core/hashline.js").HashlineEdit[] };
+          const { applyHashlineEditsToFile } = await import("../core/hashline.js");
+          const resolvedPath = path.resolve(this.#cwd, String(params.path));
+          const { applied } = await applyHashlineEditsToFile(resolvedPath, params.edits);
+          return {
+            content: [{ type: "text", text: `Applied ${applied} hashline edit(s) to ${params.path}` }],
+            details: { path: resolvedPath, applied, hashline: true },
+          };
+        },
       };
+      if (!runner) {
+        const result = await this.#runExecute(
+          name,
+          hashlineTool,
+          args,
+          context,
+          (partialResult) => this.#attachPartialPreview(name, partialResult, args, context),
+          undefined,
+        ).catch((error) => {
+          throwIfAborted(context.signal);
+          throw error;
+        });
+        if (result.isError) throw new Error(textContent(result.content).trim() || "Pi tool edit failed");
+        this.#attachReadNote(name, result, context);
+        this.#attachPreview(name, result, args, context);
+        return this.#normalizeResult(name, result, args, context, false);
+      }
+      return this.#invokeWithEvents(name, hashlineTool, args, context, runner, undefined, preflightEmitted, false);
     }
     // A captured extension override (e.g. an extension that registered a "read"
     // tool) already replays the full event lifecycle itself via

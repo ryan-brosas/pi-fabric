@@ -17,3 +17,20 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const foldRange = /* @__PURE__ */ (() => {
+// Generated from the machine compaction fold range. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {"start": $n(params["start"], "param start"), "end": $n(params["end"], "param end"), "messageCount": $n(params["messageCount"], "param messageCount"), "prevMaxId": $n(params["prevMaxId"], "param prevMaxId"), "nextId": $n(params["nextId"], "param nextId"), "ownerOk": $n(params["ownerOk"], "param ownerOk"), "pairingSafe": $n(params["pairingSafe"], "param pairingSafe")}, s = {};
+  return {scalars: {"phase": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"start": $n(params["start"], "param start"), "end": $n(params["end"], "param end"), "messageCount": $n(params["messageCount"], "param messageCount"), "prevMaxId": $n(params["prevMaxId"], "param prevMaxId"), "nextId": $n(params["nextId"], "param nextId"), "ownerOk": $n(params["ownerOk"], "param ownerOk"), "pairingSafe": $n(params["pairingSafe"], "param pairingSafe"), "op": $n(input["op"], "input op"), "existingStart": $n(input["existingStart"], "input existingStart"), "existingEnd": $n(input["existingEnd"], "input existingEnd"), "existingActive": $n(input["existingActive"], "input existingActive")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const flag0 = ((env["start"] <= env["end"]) && (env["end"] < env["messageCount"]) && (env["prevMaxId"] < env["nextId"]) && (env["ownerOk"] === 1) && (env["pairingSafe"] === 1));
+  const flag1 = ((!(env["existingActive"] === 1)) || (env["end"] < env["existingStart"]) || (env["existingEnd"] < env["start"]));
+  if (!((env["op"] < 2) && (env["existingActive"] <= 1))) throw new RangeError("compaction fold range: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "phase": ((env["op"] === 0) ? (((s["phase"] === 0) && flag0) ? 1 : 2) : (((s["phase"] === 1) && flag1) ? 1 : 2))};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();

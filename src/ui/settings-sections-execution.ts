@@ -288,6 +288,10 @@ export const buildApprovalsSection = (
           description: "Applies to every action category without an override. Choose auto to classify all inherited calls; existing overrides are preserved.",
           values: APPROVAL_MODES,
         }),
+        setting("approvals.taintEscalation", "Taint escalation", String(config.approvals.taintEscalation === true), {
+          description: "Require explicit approval for write, execute, and network calls after external/MCP data enters the session.",
+          values: BOOLEANS,
+        }),
         setting("approvals.overrides", "Category overrides", `${APPROVAL_RISKS.filter(risk => config.approvals[risk] !== undefined).length} overrides`, {
           description: "Optional exceptions to the default policy. Choose inherit to follow the default.",
           submenu: sectionSubmenu(theme, "Category overrides", "Inherit follows the default policy. Exact action and provider overrides still take precedence.", () => [

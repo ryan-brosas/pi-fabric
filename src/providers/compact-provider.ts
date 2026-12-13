@@ -235,6 +235,8 @@ export interface CompactProviderOptions {
   appendEntry?: (customType: string, data: CompactionCarryEntryData | Record<string, unknown>) => void;
   /** The extension holding the compaction owner claim, if any. */
   owner?: () => ActiveCompactionOwner | undefined;
+  /** Optional caller identity stamped on newly created compaction folds. */
+  foldOwner?: () => string | undefined;
 }
 
 // Owner handler results cross into program results: JSON only, bounded.
@@ -354,10 +356,15 @@ export class CompactProvider implements FabricProvider {
     const {
       COMPACTION_FOLD_ENTRY_TYPE,
       mutateCompactionFolds,
-      readCompactionFolds,
+      readCompactionFoldLedger,
     } = await import("../compaction/fold.js");
-    const existing = branch ? readCompactionFolds(branch) : [];
-    const result = mutateCompactionFolds(existing, args);
+    const ledger = branch ? readCompactionFoldLedger(branch) : { folds: [], maxId: 0 };
+    const observedOwner = ownerFromContext(context.extensionContext);
+    const owner = this.options.foldOwner?.() ?? (observedOwner !== "none" ? observedOwner : undefined);
+    const result = mutateCompactionFolds(ledger.folds, args, {
+      prevMaxId: ledger.maxId,
+      ...(owner ? { owner } : {}),
+    });
     if (!result.mutated && result.restored === undefined && result.cleared === undefined) {
       return { folds: result.folds };
     }
@@ -365,7 +372,11 @@ export class CompactProvider implements FabricProvider {
       if (!branch || !this.options.appendEntry) {
         throw new Error("compact.fold cannot persist: no host session is available");
       }
-      this.options.appendEntry(COMPACTION_FOLD_ENTRY_TYPE, { version: 1, folds: result.folds });
+      this.options.appendEntry(COMPACTION_FOLD_ENTRY_TYPE, {
+        version: 1,
+        folds: result.folds,
+        ...(result.nextId !== undefined ? { nextId: result.nextId } : {}),
+      });
       context.activity?.({
         type: "progress",
         message: result.fold

@@ -1,4 +1,5 @@
 /** Lazy reversible range-folding helpers for conversation context entries. */
+import { acceptCompactionFoldRange } from "../verified/policy.js";
 
 export const COMPACTION_FOLD_ENTRY_TYPE = "pi-fabric-context-fold";
 
@@ -9,11 +10,13 @@ export interface CompactionFoldRecord {
   summary: string;
   createdAt: number;
   active: boolean;
+  owner?: string;
 }
 
 interface CompactionFoldEntryData {
   version: 1;
   folds: CompactionFoldRecord[];
+  nextId?: number;
 }
 
 export interface CompactionFoldMutateArgs {
@@ -40,20 +43,42 @@ const isValidFoldRecord = (value: unknown): value is CompactionFoldRecord =>
   typeof value.summary === "string" &&
   value.summary.length > 0 &&
   typeof value.createdAt === "number" &&
-  typeof value.active === "boolean";
+  typeof value.active === "boolean" &&
+  (value.owner === undefined || (typeof value.owner === "string" && value.owner.length > 0));
 
-/** Reads the latest fold ledger persisted on the current session branch. */
-export const readCompactionFolds = (entries: readonly unknown[]): CompactionFoldRecord[] => {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
+const parseFoldNumericId = (id: string): number => {
+  const match = /^fold-(\d+)$/.exec(id);
+  if (!match) return 0;
+  const parsed = Number.parseInt(match[1]!, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+};
+
+/** Reads the latest fold ledger and highest monotonic fold id across the session branch. */
+export const readCompactionFoldLedger = (
+  entries: readonly unknown[],
+): { folds: CompactionFoldRecord[]; maxId: number } => {
+  let maxId = 0;
+  let latestFolds: CompactionFoldRecord[] = [];
+  for (const entry of entries) {
     if (!isRecord(entry)) continue;
     if (entry.type !== "custom" || entry.customType !== COMPACTION_FOLD_ENTRY_TYPE) continue;
-    const data = entry.data;
+    const data = entry.data as Partial<CompactionFoldEntryData> | undefined;
     if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.folds)) continue;
-    return data.folds.filter(isValidFoldRecord).map((fold) => ({ ...fold }));
+    const folds = data.folds.filter(isValidFoldRecord).map((fold) => ({ ...fold }));
+    for (const fold of folds) {
+      maxId = Math.max(maxId, parseFoldNumericId(fold.id));
+    }
+    if (typeof data.nextId === "number" && Number.isSafeInteger(data.nextId) && data.nextId > 1) {
+      maxId = Math.max(maxId, data.nextId - 1);
+    }
+    latestFolds = folds;
   }
-  return [];
+  return { folds: latestFolds, maxId };
 };
+
+/** Reads the latest fold ledger persisted on the current session branch. */
+export const readCompactionFolds = (entries: readonly unknown[]): CompactionFoldRecord[] =>
+  readCompactionFoldLedger(entries).folds;
 
 const toolCallIdsOf = (message: unknown): string[] => {
   if (!isRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) return [];
@@ -149,18 +174,29 @@ export interface CompactionFoldMutationResult {
   fold?: CompactionFoldRecord;
   restored?: CompactionFoldRecord;
   cleared?: number;
+  nextId?: number;
 }
 
-/** Validates and applies one list/create/restore/clear fold transition. */
+/** Validates and applies one list/create/restore/clear fold transition under the foldRange proof kernel. */
 export const mutateCompactionFolds = (
   existing: readonly CompactionFoldRecord[],
   args: CompactionFoldMutateArgs,
+  options: {
+    messageCount?: number;
+    messages?: readonly unknown[];
+    owner?: string;
+    prevMaxId?: number;
+  } = {},
 ): CompactionFoldMutationResult => {
+  let prevMaxId = Math.max(0, options.prevMaxId ?? 0);
+  for (const fold of existing) {
+    prevMaxId = Math.max(prevMaxId, parseFoldNumericId(fold.id));
+  }
   const hasCreate = args.start !== undefined || args.end !== undefined || args.summary !== undefined;
   const hasRestore = args.restore !== undefined;
   const hasClear = args.clear !== undefined;
   if (!hasCreate && !hasRestore && !hasClear) {
-    return { mutated: false, folds: existing.map((fold) => ({ ...fold })) };
+    return { mutated: false, folds: existing.map((fold) => ({ ...fold })), nextId: prevMaxId + 1 };
   }
   if ([hasCreate, hasRestore, hasClear].filter(Boolean).length > 1) {
     throw new Error("Invalid compact.fold arguments: specify only one of create (start/end/summary), restore, or clear");
@@ -169,8 +205,14 @@ export const mutateCompactionFolds = (
     if (args.clear !== true) {
       throw new Error("Invalid compact.fold arguments: clear must be true");
     }
+    if (options.owner !== undefined) {
+      const foreign = existing.find((fold) => fold.owner !== undefined && fold.owner !== options.owner);
+      if (foreign) {
+        throw new Error(`Cannot clear compact.fold ${foreign.id}: owned by ${foreign.owner}`);
+      }
+    }
     const cleared = existing.filter((fold) => fold.active).length;
-    return { mutated: existing.length > 0, folds: [], cleared };
+    return { mutated: existing.length > 0, folds: [], cleared, nextId: prevMaxId + 1 };
   }
   if (hasRestore) {
     if (typeof args.restore !== "string" || !args.restore.trim()) {
@@ -182,12 +224,20 @@ export const mutateCompactionFolds = (
       throw new Error(`Unknown compact.fold id: ${targetId}`);
     }
     const target = existing[matchIndex]!;
+    if (options.owner !== undefined && target.owner !== undefined && target.owner !== options.owner) {
+      throw new Error(`Cannot restore compact.fold ${target.id}: owned by ${target.owner}`);
+    }
     if (!target.active) {
-      return { mutated: false, folds: existing.map((fold) => ({ ...fold })), restored: { ...target } };
+      return {
+        mutated: false,
+        folds: existing.map((fold) => ({ ...fold })),
+        restored: { ...target },
+        nextId: prevMaxId + 1,
+      };
     }
     const restored: CompactionFoldRecord = { ...target, active: false };
     const folds = existing.map((fold, index) => (index === matchIndex ? restored : { ...fold }));
-    return { mutated: true, folds, restored };
+    return { mutated: true, folds, restored, nextId: prevMaxId + 1 };
   }
 
   const start = args.start;
@@ -202,24 +252,47 @@ export const mutateCompactionFolds = (
   if (typeof summary !== "string" || !summary.trim()) {
     throw new Error("Invalid compact.fold arguments: summary must be a non-empty string");
   }
+  const messageCount = options.messageCount ?? options.messages?.length ?? end + 1;
+  if (end >= messageCount) {
+    throw new Error(`Invalid compact.fold range: end (${end}) exceeds message count (${messageCount})`);
+  }
+  const pairingSafe = options.messages ? !rangeBreaksToolPairing(options.messages, start, end) : true;
+  if (!pairingSafe) {
+    throw new Error(`Invalid compact.fold range: [${start}, ${end}] splits a toolCall from its toolResult`);
+  }
   const activeOverlap = existing.find((fold) => fold.active && start <= fold.end && end >= fold.start);
   if (activeOverlap) {
     throw new Error(`Invalid compact.fold range: [${start}, ${end}] overlaps active fold ${activeOverlap.id} ([${activeOverlap.start}, ${activeOverlap.end}])`);
   }
-  let suffix = existing.length + 1;
-  const usedIds = new Set(existing.map((fold) => fold.id));
-  while (usedIds.has(`fold-${suffix}`)) suffix += 1;
+  const assignedNum = prevMaxId + 1;
+  const accepted = acceptCompactionFoldRange(
+    {
+      start,
+      end,
+      messageCount,
+      prevMaxId,
+      nextId: assignedNum,
+      ownerOk: true,
+      pairingSafe,
+    },
+    existing.map((fold) => ({ start: fold.start, end: fold.end, active: fold.active })),
+  );
+  if (!accepted) {
+    throw new Error(`Invalid compact.fold range rejected by proof kernel: [${start}, ${end}]`);
+  }
   const created: CompactionFoldRecord = {
-    id: `fold-${suffix}`,
+    id: `fold-${assignedNum}`,
     start,
     end,
     summary: summary.trim(),
     createdAt: Date.now(),
     active: true,
+    ...(options.owner ? { owner: options.owner } : {}),
   };
   return {
     mutated: true,
     folds: [...existing.map((fold) => ({ ...fold })), created],
     fold: created,
+    nextId: assignedNum + 1,
   };
 };

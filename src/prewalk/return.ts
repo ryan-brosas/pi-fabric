@@ -161,13 +161,13 @@ export const settleInPlacePrewalk = async (
       const usageTokens = minTokens !== undefined && minTokens > 0
         ? context.getContextUsage?.()?.tokens
         : undefined;
-      const belowThreshold =
-        minTokens !== undefined &&
-        minTokens > 0 &&
-        typeof usageTokens === "number" &&
-        Number.isFinite(usageTokens) &&
-        usageTokens < minTokens;
-      if (!belowThreshold) {
+      const meetsThreshold =
+        minTokens === undefined ||
+        minTokens <= 0 ||
+        (typeof usageTokens === "number" &&
+          Number.isFinite(usageTokens) &&
+          usageTokens >= minTokens);
+      if (meetsThreshold) {
         options.compact.request({
           reason: "in-place prewalk return",
           instructions: PREWALK_RETURN_COMPACTION_INSTRUCTIONS,

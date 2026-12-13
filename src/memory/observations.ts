@@ -246,3 +246,51 @@ export const listObservations = (input: ListObservationsInput): ListObservations
     observations: ranked.slice(0, limit).map((entry) => entry.record),
   };
 };
+
+export interface FormatObservationsInput {
+  agentDir: string;
+  cwd: string;
+  maxItems?: number;
+  maxChars?: number;
+}
+
+export const formatObservationsForPrompt = (
+  input: FormatObservationsInput,
+): string | undefined => {
+  const maxItems = Math.max(1, Math.floor(input.maxItems ?? 8));
+  const maxChars = Math.max(128, Math.floor(input.maxChars ?? 2000));
+  const { observations } = listObservations({
+    agentDir: input.agentDir,
+    cwd: input.cwd,
+    scope: "all",
+    limit: maxItems,
+  });
+  if (observations.length === 0) return undefined;
+
+  const header = "<fabric_observations>\n";
+  const footer = "\n</fabric_observations>";
+  const lines: string[] = [];
+  let usedChars = header.length + footer.length;
+
+  for (const item of observations) {
+    const prefix = `- [${item.kind}/${item.scope}] `;
+    const singleLineContent = item.content.replace(/\s+/g, " ").trim();
+    const candidate = `${prefix}${singleLineContent}`;
+    const separator = lines.length > 0 ? 1 : 0;
+    if (usedChars + separator + candidate.length <= maxChars) {
+      lines.push(candidate);
+      usedChars += separator + candidate.length;
+      continue;
+    }
+    if (lines.length === 0) {
+      const available = maxChars - header.length - footer.length - prefix.length;
+      if (available > 3) {
+        lines.push(`${prefix}${singleLineContent.slice(0, available - 1)}…`);
+      }
+    }
+    break;
+  }
+
+  if (lines.length === 0) return undefined;
+  return `${header}${lines.join("\n")}${footer}`;
+};

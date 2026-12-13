@@ -224,6 +224,9 @@ export const coerceValue = (id: string, value: string, config: FabricConfig): un
     const current = getPath(config, id);
     return typeof current === "number" ? current : 160;
   }
+  if (id === "prewalk.compactOnReturnMinTokens") {
+    return value === "off" ? 0 : parseFormattedNumericValue(value);
+  }
   const current = getPath(config, id);
   // prewalk.enabled is enabled by default and omitted from normalized
   // configs unless false, and ui.sessionLabel stays raw until first use, so
@@ -233,6 +236,7 @@ export const coerceValue = (id: string, value: string, config: FabricConfig): un
     id === "prewalk.enabled" ||
     id === "ui.sessionLabel.footer" ||
     id === "agents.recursive" ||
+    id === "approvals.taintEscalation" ||
     id === "executor.hashline" ||
     id === "memory.fts" ||
     id === "memory.pageHistory"

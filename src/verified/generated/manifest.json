@@ -2,10 +2,10 @@
   "version": 3,
   "prover": "gdp-wired@0.65.0",
   "inputs": {
-    "proofs/index.ts": "7c6192dcf0f016ba0dbd86a746e7f28c4434b5a83f9145d423a0586049064edc",
+    "proofs/index.ts": "4ae1872465f702d8b63ba68c180450804fd500e0d199a4575526e863e7054dd8",
     "proofs/kernel.ts": "0edaa003d2ca5f33c4e30e65a427efb6d0b2135e097875f62732907f5a4b411b",
     "proofs/policy.ts": "525f2306ee56395ce5424495ea0cd7031c6b64238b1673c05be09d4292ede621",
-    "proofs/compaction.ts": "b559117f9f2224ba7bace8a94fc06af0ff60dd7cd997af5d177990202b4ca9b2",
+    "proofs/compaction.ts": "da82704b57cc38ed85047e54b843f54e46bfdc70c138ff7ff49c7117464c862a",
     "proofs/context.ts": "de4cc367f852b0f5881929fb216b2b67ae2444e89057bf8f9e7b1cbdab7710f5",
     "proofs/resources.ts": "2253513bbe9cef4a166feb2ff83020d0e36388e2f9ce15911a9ff1e8aabab697",
     "proofs/lifecycle.ts": "e2a41e2a3f0701ccce977d0a0414ca6d1ded43d4365315e799a4a3abd1645320",
@@ -26,8 +26,8 @@
   "outputs": {
     "src/verified/generated/policy.js": "0cc4cb1a93a19bdf3888ebd2e235e9e99a5e0cf690797a4073acbf94f2f1dc1f",
     "src/verified/generated/policy.d.ts": "918434cddbaf0a6cc2eb977d48841d5af82ddde4507b10271b7d77a26999a85d",
-    "src/verified/generated/compaction.js": "7d57d2418c03558825f7a46c039d5f1bfe079b3a92e17fee404c927407606d89",
-    "src/verified/generated/compaction.d.ts": "f56cc0dc1b241a1ea206f750db09743310447d83f4275db966062cab63b31399",
+    "src/verified/generated/compaction.js": "0f62c1492d443248ca2209492baf8f95fb9349e411bb19a95f407eece5d36214",
+    "src/verified/generated/compaction.d.ts": "d55a0f2abdf765980465438736078da71c0062a8429126a53118edfa6ab245de",
     "src/verified/generated/context.js": "73720ada75613bfa30c28160e7ba49a679dec7440b89754381f98e12d35f7a32",
     "src/verified/generated/context.d.ts": "b3b0af9b6d6cbcb656bb46e1bb973f9f09f4b977c90c2ad83db566bae455d23c",
     "src/verified/generated/resources.js": "dc57a16ff2f7b29a0ff311a92aee81e96a90664d5bd93585fec96da272f9549c",
@@ -90,7 +90,8 @@
       "chunkAccepted: chunk_complete: every chunk meeting those requirements is accepted"
     ],
     "compaction": [
-      "compactionCut: cut_sound: an open cut is eligible, after the previous marker, and within its tail budget; span_sound: a span keeps the cut open only if it was open and the span does not straddle the boundary; refusal_final: a refused cut stays refused; header_once: a header opens only an unstarted cut; cut_complete: a valid header opens a fresh cut, and an allowed span keeps it open"
+      "compactionCut: cut_sound: an open cut is eligible, after the previous marker, and within its tail budget; span_sound: a span keeps the cut open only if it was open and the span does not straddle the boundary; refusal_final: a refused cut stays refused; header_once: a header opens only an unstarted cut; cut_complete: a valid header opens a fresh cut, and an allowed span keeps it open",
+      "foldRange: fold_header_sound: an open fold range is ordered, within message bounds, strictly monotonic in id, owner-valid, and tool-pairing safe; fold_existing_disjoint: an existing fold check keeps the fold open only if it was open and disjoint from active folds; fold_refusal_final: a refused fold stays refused; fold_header_once: a header opens only an unstarted fold check; fold_complete: a valid header opens a fold check, and any disjoint existing fold keeps it open"
     ],
     "context": [
       "summaryAllocation: user_first: the user's words lose bytes only when they alone exceed the limit",

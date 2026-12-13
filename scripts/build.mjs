@@ -82,6 +82,7 @@ const lazyEntryPoints = [
   "src/memory/extractive-history.ts",
   "src/memory/history-paging.ts",
   "src/memory/sqlite-fts.ts",
+  "src/memory/observations.ts",
   "src/compaction/fold.ts",
   "src/cli/mesh.ts",
   "src/cli/decisions.ts",
