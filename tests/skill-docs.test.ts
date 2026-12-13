@@ -17,10 +17,15 @@ const stableProviderActions = {
 describe("fabric-exec skill provider contracts", () => {
   it("documents a return shape for every stable first-class provider action", () => {
     const skill = fs.readFileSync("skillsets/typescript/fabric-exec/SKILL.md", "utf8");
+    const returnShapes = fs.readFileSync(
+      "skillsets/typescript/fabric-exec/references/return-shapes.md",
+      "utf8",
+    );
 
+    expect(skill).toContain("<skill-dir>/references/return-shapes.md");
     for (const [provider, actions] of Object.entries(stableProviderActions)) {
       for (const action of actions) {
-        expect(skill, `missing return-shape row for ${provider}.${action}`).toContain(
+        expect(returnShapes, `missing return-shape row for ${provider}.${action}`).toContain(
           `| \`${provider}.${action}(`,
         );
       }
@@ -28,10 +33,13 @@ describe("fabric-exec skill provider contracts", () => {
   });
 
   it("documents dynamic MCP and captured-extension returns", () => {
-    const skill = fs.readFileSync("skillsets/typescript/fabric-exec/SKILL.md", "utf8");
+    const returnShapes = fs.readFileSync(
+      "skillsets/typescript/fabric-exec/references/return-shapes.md",
+      "utf8",
+    );
 
-    expect(skill).toContain("mcp.<sanitized_server>.<sanitized_tool>(args)` resolves to");
-    expect(skill).toContain("extensions.<tool>(args)` in full code mode resolves to");
+    expect(returnShapes).toContain("mcp.<sanitized_server>.<sanitized_tool>(args)` resolves to");
+    expect(returnShapes).toContain("extensions.<tool>(args)` in full code mode resolves to");
   });
 
   it("keeps detailed execution caveats in the progressive skill", () => {
@@ -113,8 +121,12 @@ describe("fabric-exec skill provider contracts", () => {
         const result = typeCheckFabricCode(code, GUEST_TYPE_DECLARATIONS);
         expect(result.errors, `${file} TypeScript block ${index + 1}`).toEqual([]);
         for (const key of code.matchAll(/π\.([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
-          expect(markdown, `${file} does not document strings.${key[1]}`)
-            .toContain(`strings.${key[1]}`);
+          const documented =
+            markdown.includes(`payloads.${key[1]}`) || markdown.includes(`strings.${key[1]}`);
+          expect(
+            documented,
+            `${file} does not document payloads.${key[1]} or strings.${key[1]}`,
+          ).toBe(true);
         }
       }
     }

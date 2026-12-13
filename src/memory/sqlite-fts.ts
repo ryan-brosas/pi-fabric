@@ -371,6 +371,6 @@ export const acquirePooledMemoryFtsIndex = async (
   return entry.wrapper;
 };
 
-const closePooledMemoryFtsIndexes = (): void => {
+export const closePooledMemoryFtsIndexes = (): void => {
   for (const key of [...ftsPool.keys()]) evictPooledFtsEntry(key);
 };

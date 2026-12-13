@@ -10,7 +10,7 @@ import {
   supersedeObservation,
 } from "../src/memory/observations.js";
 import { searchMemoryIndex } from "../src/memory/search.js";
-import { fuseRrfRankings, openMemoryFtsIndex } from "../src/memory/sqlite-fts.js";
+import { closePooledMemoryFtsIndexes, fuseRrfRankings, openMemoryFtsIndex } from "../src/memory/sqlite-fts.js";
 import { MemoryProvider } from "../src/providers/memory-provider.js";
 import type { FabricInvocationContext } from "../src/protocol.js";
 
@@ -23,6 +23,7 @@ const makeTempDir = (prefix: string): string => {
 };
 
 afterEach(() => {
+  closePooledMemoryFtsIndexes();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }

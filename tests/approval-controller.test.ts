@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -243,10 +244,12 @@ describe("ApprovalController", () => {
     const select = vi.fn(async (_title: string, options: string[]) => options[1]);
     const notify = vi.fn();
     const session = new FabricSessionApprovals();
+    const projectRoot = path.resolve("/project");
+    const expectedScopeRoot = path.join(projectRoot, "src", "foo");
     const controller = new ApprovalController(policies, {
       hasUI: true,
       mode: "rpc",
-      cwd: "/project",
+      cwd: projectRoot,
       ui: { select, notify },
     } as unknown as ExtensionContext, session);
 
@@ -255,7 +258,7 @@ describe("ApprovalController", () => {
     expect(select).toHaveBeenCalledTimes(1);
     expect(select.mock.calls[0]?.[1]).toEqual([
       "Allow once",
-      "Allow write under /project/src/foo for this session",
+      `Allow write under ${expectedScopeRoot} for this session`,
       "Allow write access for this session",
       "Deny",
     ]);
