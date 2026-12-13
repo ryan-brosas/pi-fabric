@@ -689,6 +689,31 @@ export class FabricUiController {
         context.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }
     };
+    const onPermissionBatchDecide = (decision: "allowed" | "denied"): void => {
+      const queue = this.state.sessionApprovals?.peekPermissions?.();
+      if (!queue) return;
+      const pending = queue.list().filter((record) => record.status === "pending");
+      let settled = 0;
+      for (const record of pending) {
+        try {
+          queue.decide(record.id, decision);
+          settled++;
+        } catch {
+          // Skip races where an entry expired or was already decided.
+        }
+      }
+      context.ui.setStatus(
+        "fabric-permissions",
+        queue.pendingCount ? `${queue.pendingCount} blocked · /fabric permissions` : undefined,
+      );
+      if (settled > 0) {
+        context.ui.notify(
+          `${decision === "allowed" ? "Allowed once" : "Denied"} ${settled} blocked call${settled === 1 ? "" : "s"}`,
+          "info",
+        );
+      }
+      this.#refresh();
+    };
     const onRemoveGlobalActor = (globalActorId: string): void => {
       try {
         const result = this.state.globalActors.remove(globalActorId);
@@ -745,6 +770,7 @@ export class FabricUiController {
             onImportActor,
             onExportActor,
             onRemoveGlobalActor,
+            onPermissionBatchDecide,
           });
         },
         {
@@ -788,6 +814,7 @@ export class FabricUiController {
     const active =
       labelPending ||
       expiryDelay !== undefined ||
+      this.#snapshot.pendingPermissions?.length ||
       this.#snapshot.shells?.some(job => job.finishedAt === undefined) ||
       this.#snapshot.runs.some((run) => run.status === "running") ||
       this.#snapshot.peers.length > 0 ||
@@ -1018,6 +1045,35 @@ export class FabricUiController {
               requestRender: () => tui.requestRender(),
               rendered: () => this.#keepWidgetLast(context),
               availableRows: (width) => this.#footerDock?.availableRows(width),
+              stop: (row) => {
+                if (row.kind === "shell") {
+                  this.state.shellJobs?.get(row.id)?.stop();
+                  this.#refresh();
+                } else if (row.kind === "agent" || row.kind === "actor") {
+                  void this.state.stopParticipant(row.id).then(
+                    () => this.#refresh(),
+                    (error) => context.ui.notify(safeText(error instanceof Error ? error.message : String(error)), "error"),
+                  );
+                }
+              },
+              decidePermission: (id, decision) => {
+                const queue = this.state.sessionApprovals?.peekPermissions?.();
+                if (!queue) return;
+                try {
+                  const record = queue.decide(id, decision);
+                  context.ui.setStatus(
+                    "fabric-permissions",
+                    queue.pendingCount ? `${queue.pendingCount} blocked · /fabric permissions` : undefined,
+                  );
+                  context.ui.notify(
+                    `${decision === "allowed" ? "Approved once" : "Denied"}: ${safeText(record.ref)}`,
+                    "info",
+                  );
+                  this.#refresh();
+                } catch (error) {
+                  context.ui.notify(safeText(error instanceof Error ? error.message : String(error)), "warning");
+                }
+              },
             },
             this.#widgetViewport,
           );

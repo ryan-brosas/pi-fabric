@@ -18,6 +18,9 @@ export class FabricPermissionsComponent {
   private scroll = 0;
   private error = "";
   private listHeight = 0;
+  private searchActive = false;
+  private searchQuery = "";
+  private batchArmed: { decision: "allowed" | "denied"; at: number } | undefined;
   readonly decisions: FabricPermissionRecord[] = [];
 
   constructor(
@@ -29,8 +32,21 @@ export class FabricPermissionsComponent {
     this.list = this.createList();
   }
 
+  private filteredRecords(): FabricPermissionRecord[] {
+    const needle = this.searchQuery.trim().toLowerCase();
+    const all = this.queue.list();
+    if (!needle) return all;
+    return all.filter((record) =>
+      record.ref.toLowerCase().includes(needle) ||
+      record.risk.toLowerCase().includes(needle) ||
+      record.status.toLowerCase().includes(needle) ||
+      record.preview.toLowerCase().includes(needle) ||
+      record.reason.toLowerCase().includes(needle),
+    );
+  }
+
   private createList(selectedId?: string): SelectList {
-    this.records = this.queue.list();
+    this.records = this.filteredRecords();
     this.listHeight = this.height();
     const list = new SelectList(this.records.map(record => ({
       value: record.id,
@@ -44,18 +60,85 @@ export class FabricPermissionsComponent {
     });
     const selectedIndex = this.records.findIndex(record => record.id === selectedId);
     if (selectedIndex >= 0) list.setSelectedIndex(selectedIndex);
-    list.onSelect = item => { this.detailId = item.value; this.scroll = 0; };
-    list.onCancel = this.done;
+    list.onSelect = item => { this.detailId = item.value; this.scroll = 0; this.searchActive = false; this.batchArmed = undefined; };
+    list.onCancel = () => {
+      if (this.searchQuery.length > 0) {
+        this.searchQuery = "";
+        this.searchActive = false;
+        this.refresh();
+        return;
+      }
+      this.done();
+    };
     return list;
   }
 
   private refresh(): void { this.list = this.createList(this.list.getSelectedItem()?.value); }
   invalidate(): void { this.list.invalidate(); }
 
+  private applyBatch(decision: "allowed" | "denied"): void {
+    const pending = this.records.filter((record) => record.status === "pending");
+    for (const record of pending) {
+      try {
+        this.decisions.push(this.queue.decide(record.id, decision));
+      } catch (error) {
+        this.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+    this.batchArmed = undefined;
+    this.refresh();
+  }
+
   handleInput(data: string): void {
     this.error = "";
+    if (!this.detailId && this.searchActive) {
+      if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+        this.searchActive = false;
+        this.searchQuery = "";
+        this.refresh();
+        return;
+      }
+      if (matchesKey(data, Key.enter) || data === "\r" || data === "\n") {
+        this.searchActive = false;
+        return;
+      }
+      if (matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b") {
+        const chars = Array.from(this.searchQuery);
+        chars.pop();
+        this.searchQuery = chars.join("");
+        this.refresh();
+        return;
+      }
+      if (data.length > 0 && !/[\x00-\x1f\x7f]/.test(data)) {
+        this.searchQuery += data;
+        this.refresh();
+      }
+      return;
+    }
+    if (this.batchArmed && data !== "A" && data !== "D") {
+      this.batchArmed = undefined;
+    }
     if (matchesKey(data, "r")) { this.refresh(); return; }
-    if (!this.detailId) { this.list.handleInput(data); return; }
+    if (!this.detailId) {
+      if (data === "/") {
+        this.searchActive = true;
+        this.batchArmed = undefined;
+        return;
+      }
+      if (data === "A" || data === "D") {
+        const decision: "allowed" | "denied" = data === "A" ? "allowed" : "denied";
+        const pendingCount = this.records.filter((record) => record.status === "pending").length;
+        if (pendingCount === 0) return;
+        if (this.batchArmed && this.batchArmed.decision === decision && Date.now() - this.batchArmed.at < 3_000) {
+          this.applyBatch(decision);
+        } else {
+          this.batchArmed = { decision, at: Date.now() };
+        }
+        return;
+      }
+      this.list.handleInput(data);
+      return;
+    }
     if (matchesKey(data, Key.escape)) { this.detailId = undefined; this.refresh(); return; }
     if (matchesKey(data, Key.up)) { this.scroll = Math.max(0, this.scroll - 1); return; }
     if (matchesKey(data, Key.down)) { this.scroll++; return; }
@@ -74,7 +157,8 @@ export class FabricPermissionsComponent {
     if (this.listHeight !== this.height()) this.refresh();
     const bodyWidth = Math.max(1, width - 2);
     const line = "─".repeat(Math.max(0, width));
-    const header = theme.bold(theme.fg("accent", "Permissions")) + theme.fg("muted", `  ${this.queue.pendingCount} blocked`);
+    const filterBadge = this.searchActive || this.searchQuery ? `  /${text(this.searchQuery)}${this.searchActive ? "_" : ""}` : "";
+    const header = theme.bold(theme.fg("accent", "Permissions")) + theme.fg("muted", `  ${this.queue.pendingCount} blocked${filterBadge}`);
     let body: readonly string[];
     let hint: string;
     const record = this.detailId ? this.queue.list().find(item => item.id === this.detailId) : undefined;
@@ -96,8 +180,16 @@ export class FabricPermissionsComponent {
       body = page;
       hint = record.status === "pending" ? "a allow once · d deny · ↑↓ scroll · esc back" : "↑↓ scroll · esc back";
     } else {
-      body = this.records.length ? this.list.render(bodyWidth) : ["No blocked calls."];
-      hint = "↑↓ select · enter review · r refresh · esc close";
+      body = this.records.length ? this.list.render(bodyWidth) : [this.searchQuery ? "No matching calls." : "No blocked calls."];
+      const pendingFiltered = this.records.filter((item) => item.status === "pending").length;
+      const armed = this.batchArmed && Date.now() - this.batchArmed.at < 3_000 ? this.batchArmed.decision : undefined;
+      hint = armed
+        ? `Press ${armed === "allowed" ? "A" : "D"} again to ${armed === "allowed" ? "allow" : "deny"} all ${pendingFiltered} pending · esc cancels`
+        : this.searchActive
+          ? `Filter: /${text(this.searchQuery)}_ · enter lock · esc clear`
+          : pendingFiltered > 0
+            ? "↑↓ select · enter review · / filter · A/D batch · r refresh · esc close"
+            : "↑↓ select · enter review · / filter · r refresh · esc close";
     }
     const bodyLines = body.map(value => ` ${value}`);
     if (this.error && bodyLines.length > 0) bodyLines[bodyLines.length - 1] = ` ${theme.fg("error", text(this.error))}`;

@@ -91,6 +91,7 @@ export class FabricSessionApprovals {
   readonly #taintSources = new Set<string>();
   #generation = 0;
   #permissions: Promise<import("./permission-queue.js").FabricPermissionQueue> | undefined;
+  #loadedPermissions: import("./permission-queue.js").FabricPermissionQueue | undefined;
 
   get generation(): number { return this.#generation; }
   get isTainted(): boolean { return this.#taintSources.size > 0; }
@@ -119,7 +120,18 @@ export class FabricSessionApprovals {
   }
 
   permissions(): Promise<import("./permission-queue.js").FabricPermissionQueue> {
-    return this.#permissions ??= import("./permission-queue.js").then(({ FabricPermissionQueue }) => new FabricPermissionQueue());
+    if (this.#permissions) return this.#permissions;
+    const generation = this.#generation;
+    return this.#permissions = import("./permission-queue.js").then(({ FabricPermissionQueue }) => {
+      const queue = new FabricPermissionQueue();
+      if (this.#generation === generation) this.#loadedPermissions = queue;
+      return queue;
+    });
+  }
+
+  /** Synchronously return the already-loaded permission queue, preserving lazy startup. */
+  peekPermissions(): import("./permission-queue.js").FabricPermissionQueue | undefined {
+    return this.#loadedPermissions;
   }
 
   clear(): void {
@@ -129,6 +141,7 @@ export class FabricSessionApprovals {
     this.#taintSources.clear();
     const previous = this.#permissions;
     this.#permissions = undefined;
+    this.#loadedPermissions = undefined;
     void previous?.then(queue => queue.clear(), () => {});
   }
   #tail: Promise<void> = Promise.resolve();

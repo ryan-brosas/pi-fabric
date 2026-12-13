@@ -77,8 +77,18 @@ export interface FabricUiStateEntry {
   updatedAt: number;
 }
 
+export interface FabricUiPendingPermission {
+  id: string;
+  ref: string;
+  risk: string;
+  preview: string;
+  reason: string;
+  cwd: string;
+}
+
 export interface FabricDashboardSnapshot {
   shells?: import("../core/shell-jobs.js").FabricShellJobInfo[];
+  pendingPermissions?: FabricUiPendingPermission[];
   now: number;
   /** This root session's peer label, such as `FAB-3`; it heads the widget. */
   sessionLabel?: string;
