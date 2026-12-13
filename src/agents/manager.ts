@@ -62,6 +62,11 @@ import {
   type FabricTraceContextV1,
 } from "./trace-context.js";
 import type { FabricTokenUsagePayload } from "../lifecycle/types.js";
+import type {
+  CodingPipelineDefaults,
+  ResolvedVerifyConfig,
+} from "./coding-pipeline.js";
+import type { VerifiedVerifyGateState } from "../verified/daemon.js";
 import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, toWaitTimeoutSnapshot, type AgentLifecycleState } from "./lifecycle.js";
 import { removeTree } from "./rm.js";
 import {
@@ -104,6 +109,10 @@ import type {
   AgentUsage,
   AgentWaitOptions,
   AgentWaitResult,
+  CodingPipelineAutoMergeInput,
+  CodingPipelineSettlement,
+  CodingPipelineVerifyAttempt,
+  CodingPipelineVerifyInput,
 } from "./types.js";
 import {
   WorktreeManager,
@@ -357,6 +366,17 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
    *  the gap against the status file's cumulative snapshot so the ledger total
    *  is identical whether the stream arrived live or only at settle. */
   usageEmitted: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+  pipelineOptions?: {
+    verify?: CodingPipelineVerifyInput;
+    autoCommit?: boolean;
+    autoMerge?: CodingPipelineAutoMergeInput;
+    commitMessage?: string;
+    hasWorktree: boolean;
+    verifyState?: VerifiedVerifyGateState;
+    verifyConfig?: ResolvedVerifyConfig;
+    verifyAttempts?: CodingPipelineVerifyAttempt[];
+    postWorktreeDone?: boolean;
+  };
 }
 
 const terminalStatuses = terminalAgentStatuses;
@@ -1397,10 +1417,17 @@ export class AgentManager {
       this.#scheduleRetentionSweep();
     }
 
+    const useWorktree =
+      request.worktree === true ||
+      (request.worktree === undefined &&
+        this.config.codingPipeline?.defaultWorktree === true &&
+        !request.readOnly &&
+        (await (await import("./coding-pipeline.js")).isGitRepository(selectedCwd)));
+
     let agentCwd = selectedCwd;
     let branch: string | undefined;
     let worktree: string | undefined;
-    if (request.worktree) {
+    if (useWorktree) {
       try {
         const lease = await this.#worktrees.create(id, selectedCwd, name, request.cwd !== undefined, this.config.worktree);
         agentCwd = lease.cwd;
@@ -1492,6 +1519,29 @@ export class AgentManager {
       const sessionExportFile = sessionExportDir
         ? sessionExportFileFor(sessionExportDir, agentCwd, id, new Date())
         : undefined;
+      const effectiveVerify: CodingPipelineVerifyInput | undefined =
+        request.verify !== undefined
+          ? request.verify
+          : this.config.codingPipeline?.defaultVerifyCommand
+            ? this.config.codingPipeline.defaultVerifyCommand
+            : undefined;
+      const effectiveAutoCommit =
+        request.autoCommit ?? (useWorktree ? this.config.codingPipeline?.defaultAutoCommit : undefined);
+      const effectiveAutoMerge =
+        request.autoMerge ?? (useWorktree ? this.config.codingPipeline?.defaultAutoMerge : undefined);
+      const pipelineOptions: ManagedAgent["pipelineOptions"] | undefined =
+        effectiveVerify !== undefined ||
+        effectiveAutoCommit !== undefined ||
+        effectiveAutoMerge !== undefined ||
+        request.commitMessage
+          ? {
+              ...(effectiveVerify !== undefined ? { verify: effectiveVerify } : {}),
+              ...(effectiveAutoCommit !== undefined ? { autoCommit: effectiveAutoCommit } : {}),
+              ...(effectiveAutoMerge !== undefined ? { autoMerge: effectiveAutoMerge } : {}),
+              ...(request.commitMessage ? { commitMessage: request.commitMessage } : {}),
+              hasWorktree: Boolean(worktree),
+            }
+          : undefined;
       const traceContext = this.#traceContext(request, { runId: id, runner, name });
       const launchContext: FabricRunnerLaunchContext = {
         id,
@@ -1523,6 +1573,7 @@ export class AgentManager {
         ...(request.childSkills
           ? { childSkills: { catalog: request.childSkills.catalog, noSkills: true } }
           : {}),
+        ...(effectiveVerify !== undefined && effectiveVerify !== false ? { verify: effectiveVerify } : {}),
       };
       const detectedSandbox =
         !this.config.launchWrapper &&
@@ -1566,6 +1617,7 @@ export class AgentManager {
           ...(clampedFrom ? { requestedThinking: clampedFrom } : {}),
           ...(branch ? { branch } : {}),
           ...(worktree ? { worktree } : {}),
+          ...(pipelineOptions ? { pipelineOptions } : {}),
         });
       }
       const adapter = await this.#resolveTransport(request.transport ?? this.config.transport);
@@ -1785,6 +1837,7 @@ export class AgentManager {
         ...(request.traceOrigin ? { traceOrigin: request.traceOrigin } : {}),
         ...(branch ? { branch } : {}),
         ...(worktree ? { worktree } : {}),
+        ...(pipelineOptions ? { pipelineOptions } : {}),
         settled: false,
         background: false,
         lastLivenessCheckAt: 0,
@@ -1878,6 +1931,7 @@ export class AgentManager {
       requestedThinking?: AgentRunRequest["thinking"];
       branch?: string;
       worktree?: string;
+      pipelineOptions?: ManagedAgent["pipelineOptions"];
     },
   ): Promise<AgentHandleInfo> {
     const now = Date.now();
@@ -1923,6 +1977,7 @@ export class AgentManager {
       ...(launch.request.modelMatch ? { modelMatch: launch.request.modelMatch } : {}),
       ...(launch.request.fallbackModels?.length ? { fallbackModels: [...launch.request.fallbackModels] } : {}),
       ...(launch.requestedThinking ? { requestedThinking: launch.requestedThinking } : {}),
+      ...(launch.pipelineOptions ? { pipelineOptions: launch.pipelineOptions } : {}),
     });
     await hosted.start();
     void this.#monitor(managed, launch.timeoutMs);
@@ -1956,6 +2011,7 @@ export class AgentManager {
       modelMatch?: FabricModelMatch;
       fallbackModels?: string[];
       requestedThinking?: AgentRunRequest["thinking"];
+      pipelineOptions?: ManagedAgent["pipelineOptions"];
     },
   ): ManagedAgent {
     const record = hosted.record;
@@ -1993,6 +2049,7 @@ export class AgentManager {
       ...(hosted.context.actorName ? { actorName: hosted.context.actorName } : {}),
       ...(record.branch ? { branch: record.branch } : {}),
       ...(record.worktree ? { worktree: record.worktree } : {}),
+      ...(options.pipelineOptions ? { pipelineOptions: options.pipelineOptions } : {}),
       ...(hosted.hooks.holdQuestions ? { holdQuestions: true as const } : {}),
       settled: false,
       background: recovered,
@@ -2775,6 +2832,8 @@ export class AgentManager {
     options: {
       strategy?: AgentWorktreeMergeStrategy;
       commitMessage?: string;
+      autoCommit?: boolean;
+      parkOnDirtyParent?: boolean;
       dryRun?: boolean;
       cleanup?: boolean;
       deleteBranch?: boolean;
@@ -3419,6 +3478,7 @@ export class AgentManager {
       if (record && terminalStatuses.has(record.status)) {
         if (await this.#resumeStopped(managed, record, deadline)) continue;
         if (await this.#retryStartup(managed, record, deadline)) continue;
+        if (await this.#runPostTurnPipeline(managed, record, deadline)) continue;
         await this.#captureWorktree(managed);
         this.#settle(managed, this.#withTransportMetadata(record, managed) as AgentRunResult);
         return;
@@ -3540,6 +3600,170 @@ export class AgentManager {
       // transient error: leave the worktree and lease intact for explicit cleanup.
       return false;
     }
+  }
+
+  #codingPipelineDefaults(): CodingPipelineDefaults {
+    const cfg = this.config.codingPipeline;
+    return {
+      ...(cfg?.defaultVerifyCommand ? { defaultVerifyCommand: cfg.defaultVerifyCommand } : {}),
+      ...(cfg?.maxFixRounds !== undefined ? { maxFixRounds: cfg.maxFixRounds } : {}),
+      ...(cfg?.verifyTimeoutMs !== undefined ? { verifyTimeoutMs: cfg.verifyTimeoutMs } : {}),
+      ...(cfg?.parkOnDirtyParent !== undefined ? { parkOnDirtyParent: cfg.parkOnDirtyParent } : {}),
+    };
+  }
+
+  async #runPostTurnPipeline(
+    managed: ManagedAgent,
+    record: AgentRunRecord,
+    deadline: number,
+  ): Promise<boolean> {
+    if (
+      managed.settled ||
+      this.#closing ||
+      managed.stopRequested ||
+      managed.abortSignal?.aborted ||
+      record.status !== "completed" ||
+      !managed.pipelineOptions
+    ) {
+      return false;
+    }
+    const opts = managed.pipelineOptions;
+    const cp = await import("./coding-pipeline.js");
+    const defaults = this.#codingPipelineDefaults();
+
+    if (!managed.hosted && opts.verify !== undefined && opts.verify !== false) {
+      const verifyCfg =
+        opts.verifyConfig ?? cp.normalizeVerifyConfig(opts.verify, managed.cwd, defaults);
+      if (verifyCfg) {
+        opts.verifyConfig = verifyCfg;
+        opts.verifyState ??= { phase: "Idle", fixRounds: 0 };
+        opts.verifyAttempts ??= [];
+        const { stepDaemonVerifyGate } = cp;
+        if (opts.verifyState.phase === "Idle") {
+          opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+            type: "Evaluate",
+            hasVerify: true,
+            passed: false,
+          }).next;
+        }
+        const attempt = await cp.runVerifyCommand(managed.cwd, verifyCfg.command, {
+          timeoutMs: verifyCfg.timeoutMs,
+          maxOutputChars: verifyCfg.maxOutputChars,
+          round: opts.verifyAttempts.length + 1,
+          ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+        });
+        opts.verifyAttempts.push(attempt);
+        const outcome = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+          type: "Evaluate",
+          hasVerify: true,
+          passed: attempt.passed,
+        });
+        opts.verifyState = outcome.next;
+        if (outcome.action === "DispatchFix") {
+          const canDispatch =
+            Date.now() < deadline &&
+            BUILT_IN_RUNNER_IDS.has(managed.runner);
+          if (canDispatch) {
+            const repairPrompt = cp.formatVerifyRepairPrompt(
+              attempt,
+              opts.verifyState.fixRounds,
+              verifyCfg.maxFixRounds,
+            );
+            const relaunched = await this.#relaunch(managed, record, {
+              task: repairPrompt,
+              carryOver: {
+                turns: managed.observedProgress.turns,
+                toolCalls: managed.observedProgress.toolCalls,
+                usage: { ...managed.observedProgress.usage },
+              },
+            });
+            if (relaunched) {
+              opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+                type: "RepairDone",
+              }).next;
+              return true;
+            }
+          }
+          opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+            type: "Abort",
+          }).next;
+        }
+        const verifyResult = {
+          command: verifyCfg.command,
+          passed: opts.verifyState.phase === "Passed",
+          attempts: [...opts.verifyAttempts],
+          fixRoundsUsed: opts.verifyState.fixRounds,
+          maxFixRounds: verifyCfg.maxFixRounds,
+          finalPhase: opts.verifyState.phase,
+        };
+        record.pipeline = { ...(record.pipeline ?? {}), verify: verifyResult };
+        if (!verifyResult.passed) {
+          record.status = "failed";
+          const tail = attempt.outputTail ? `\n${attempt.outputTail.slice(-1000)}` : "";
+          record.error = `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${attempt.exitCode})${tail}`;
+          try {
+            writeRecord(managed.statusFile, record);
+          } catch {
+            managed.unpersistedResult = record as AgentRunResult;
+          }
+          return false;
+        }
+      }
+    }
+
+    if (!opts.postWorktreeDone) {
+      opts.postWorktreeDone = true;
+      const pipeline: CodingPipelineSettlement = { ...(record.pipeline ?? {}) };
+      const projectCwd = this.#worktrees.get(managed.id)?.gitRoot ?? managed.cwd;
+      if (opts.hasWorktree && managed.worktree) {
+        const autoMergeCfg = cp.normalizeAutoMergeConfig(opts.autoMerge, defaults);
+        const shouldAutoCommit = opts.autoCommit ?? (autoMergeCfg !== undefined);
+        if (shouldAutoCommit) {
+          pipeline.commit = await this.#worktrees.commitAll(managed.id, {
+            ...(opts.commitMessage ? { message: opts.commitMessage } : {}),
+          });
+        }
+        await this.#captureWorktree(managed);
+        if (autoMergeCfg) {
+          const commitMessage = autoMergeCfg.commitMessage ?? opts.commitMessage;
+          const mergeRes = await this.#worktrees.merge(managed.id, {
+            ...(autoMergeCfg.strategy ? { strategy: autoMergeCfg.strategy } : {}),
+            autoCommit: true,
+            parkOnDirtyParent: autoMergeCfg.parkOnDirtyParent ?? defaults.parkOnDirtyParent ?? true,
+            cleanup: autoMergeCfg.cleanup ?? false,
+            ...(autoMergeCfg.deleteBranch !== undefined ? { deleteBranch: autoMergeCfg.deleteBranch } : {}),
+            ...(commitMessage ? { commitMessage } : {}),
+          });
+          pipeline.merge = mergeRes;
+          if (mergeRes.cleanedUp && managed.worktreeResult) {
+            managed.worktreeResult.kept = false;
+          }
+        }
+      }
+      if (pipeline.verify || pipeline.commit || pipeline.merge) {
+        record.pipeline = pipeline;
+        try {
+          writeRecord(managed.statusFile, record);
+        } catch {
+          managed.unpersistedResult = record as AgentRunResult;
+        }
+        const obsPipeline: CodingPipelineSettlement = managed.hosted
+          ? {
+              ...(pipeline.commit ? { commit: pipeline.commit } : {}),
+              ...(pipeline.merge ? { merge: pipeline.merge } : {}),
+            }
+          : pipeline;
+        if (obsPipeline.verify || obsPipeline.commit || obsPipeline.merge) {
+          await cp.recordPipelineObservations({
+            cwd: projectCwd,
+            ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
+            pipeline: obsPipeline,
+            sessionId: managed.id,
+          });
+        }
+      }
+    }
+    return false;
   }
 
   /** Bounded worktree diff, captured once before settlement (single-flight). */

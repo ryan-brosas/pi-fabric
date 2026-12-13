@@ -98,10 +98,54 @@ const runProperties = {
     maxLength: 8192,
     description: "Shell command run in a new worktree before the child starts; overrides agents.worktree.setup. Non-zero exit fails the run.",
   },
+  verify: {
+    anyOf: [
+      { type: "boolean" },
+      { type: "string", minLength: 1 },
+      {
+        type: "object",
+        properties: {
+          command: { type: "string", minLength: 1 },
+          maxFixRounds: { type: "integer", minimum: 0, maximum: 5 },
+          timeoutMs: { type: "integer", minimum: 1000, maximum: 600000 },
+          maxOutputChars: { type: "integer", minimum: 256, maximum: 16000 },
+        },
+        additionalProperties: false,
+      },
+    ],
+    description: "Verification command run after completion with bounded repair loop (true infers test/typecheck command).",
+  },
+  autoCommit: {
+    type: "boolean",
+    description: "Automatically stage and commit worktree changes on verified completion.",
+  },
+  autoMerge: {
+    anyOf: [
+      { type: "boolean" },
+      {
+        type: "object",
+        properties: {
+          strategy: { type: "string", enum: ["ff-only", "merge", "squash"] },
+          cleanup: { type: "boolean" },
+          deleteBranch: { type: "boolean" },
+          parkOnDirtyParent: { type: "boolean" },
+          commitMessage: { type: "string", minLength: 1 },
+        },
+        additionalProperties: false,
+      },
+    ],
+    description: "Automatically merge the worktree branch into target HEAD on verified completion, parking cleanly on conflict or dirty parent.",
+  },
+  commitMessage: {
+    type: "string",
+    minLength: 1,
+    description: "Optional commit message used for autoCommit and autoMerge.",
+  },
   seed: {
     type: "string",
-    enum: ["task", "branch", "snippet"],
-    description: "Child context (Pi only). task (default): the task alone. branch: a non-blocking fork of this conversation up to its last completed turn, then the task. snippet: the last seedMessages user/assistant texts prefixed to the task.",
+    enum: ["task", "branch", "snippet", "context-pack"],
+    description:
+      "Child context (Pi only). task (default): the task alone. branch: a non-blocking fork of this conversation up to its last completed turn, then the task. snippet: the last seedMessages user/assistant texts prefixed to the task. context-pack: bounded goal, carry facts, touched files, recent errors, conclusions, and verify command (works for local and durable runs).",
   },
   seedMessages: { type: "integer", minimum: 1, maximum: 50, description: "snippet only; default 12" },
   readOnly: { type: "boolean", description: "Pi only: refuse write/edit (and shell unless shell: \"unconfined\") in the child" },
@@ -545,6 +589,8 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
         id: { type: "string", minLength: 1 },
         strategy: { type: "string", enum: ["ff-only", "merge", "squash"] },
         commitMessage: { type: "string", minLength: 1 },
+        autoCommit: { type: "boolean" },
+        parkOnDirtyParent: { type: "boolean" },
         dryRun: { type: "boolean" },
         cleanup: { type: "boolean" },
         deleteBranch: { type: "boolean" },

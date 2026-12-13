@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { decideDaemonMergeQueue } from "../verified/daemon.js";
 import { addCloneFirstWorktree, removeWorktree, worktreeRollbackError } from "./clone-first-worktree.js";
 import {
   addOvnfsWorktree,
@@ -74,6 +76,17 @@ export interface AgentWorktreeMergeResult {
   conflicts?: string[];
   cleanedUp?: boolean;
   dryRun?: boolean;
+  parked?: boolean;
+  parkReason?: "dirty_parent" | "conflicts" | "diverged";
+  patch?: string;
+  committed?: boolean;
+  commitSha?: string;
+}
+
+export interface AgentWorktreeCommitResult {
+  committed: boolean;
+  sha?: string;
+  changedFiles: string[];
 }
 
 const MAX_CHANGED_FILES = 500;
@@ -145,10 +158,46 @@ const worktreePrefixParts = (prefix: string): string[] | undefined => {
 export class WorktreeManager {
   readonly #leases = new Map<string, WorktreeLease>();
   readonly #cleaning = new Map<string, Promise<unknown>>();
+  readonly #mergeQueues = new Map<string, Promise<unknown>>();
   readonly #dockerMountProbe: DockerBindMountProbe;
 
   constructor(options: WorktreeManagerOptions = {}) {
     this.#dockerMountProbe = options.dockerMountProbe ?? probeDockerBindMounts;
+  }
+
+  rehydrateLease(id: string, lease: WorktreeLease): WorktreeLease | undefined {
+    const existing = this.#leases.get(id);
+    if (existing) return existing;
+    if (!fs.existsSync(lease.path)) return undefined;
+    const copy: WorktreeLease = { ...lease };
+    this.#leases.set(id, copy);
+    return copy;
+  }
+
+  async #gitIdentityPrefix(cwd: string): Promise<string[]> {
+    const prefix: string[] = [];
+    const readConfig = async (key: string): Promise<string> =>
+      executeFile("git", ["config", "--get", key], { cwd, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
+        .then((r) => r.stdout.trim(), () => "");
+    if (!(await readConfig("user.name"))) prefix.push("-c", "user.name=pi-fabric");
+    if (!(await readConfig("user.email"))) prefix.push("-c", "user.email=pi-fabric@local");
+    return prefix;
+  }
+
+  #enqueueMerge<T>(gitRoot: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.#mergeQueues.get(gitRoot) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#mergeQueues.set(gitRoot, tail);
+    void tail.finally(() => {
+      if (this.#mergeQueues.get(gitRoot) === tail) {
+        this.#mergeQueues.delete(gitRoot);
+      }
+    });
+    return run;
   }
 
   /** Returns a per-sweep memoized wrapper over this manager's Docker bind-mount probe. */
@@ -182,8 +231,12 @@ export class WorktreeManager {
       const detail = (failure.stderr?.trim() || failure.message || String(error)).split("\n", 1)[0]!.slice(0, 500);
       throw new Error(`Worktree isolation requires a Git repository: ${detail}`, { cause: error });
     }
+    const safeId = /^[a-zA-Z0-9_:-]+$/.test(id) ? id.replaceAll(":", "-") : id;
+    const id8 = id.includes(":")
+      ? createHash("sha256").update(id).digest("hex").slice(0, 8)
+      : safeId.slice(0, 8);
     const template = options.branch ?? "pi-fabric/{name}-{id8}";
-    const values: Record<string, string> = { name: safeLabel(name), id, id8: id.slice(0, 8) };
+    const values: Record<string, string> = { name: safeLabel(name), id: safeId, id8 };
     const branch = template.replace(/\{([^{}]+)\}/g, (token, key: string) => Object.hasOwn(values, key) ? values[key]! : token);
     if (/[{}]/.test(branch) || !branch || branch.startsWith("-")) {
       throw new Error("Invalid agents.worktree.branch template (use {name}, {id}, {id8})");
@@ -193,7 +246,7 @@ export class WorktreeManager {
     let worktreePath: string;
     let ovnfsName: string | undefined;
     if (backend === "ovnfs") {
-      ovnfsName = ovnfsCheckoutName(id, name);
+      ovnfsName = ovnfsCheckoutName(safeId, name);
       const created = await addOvnfsWorktree({
         gitRoot,
         checkoutName: ovnfsName,
@@ -202,7 +255,7 @@ export class WorktreeManager {
       });
       worktreePath = created.path;
     } else {
-      worktreePath = fabricWorktreePath(gitRoot, id, options.root);
+      worktreePath = fabricWorktreePath(gitRoot, safeId, options.root);
       assertWorktreePathSafe(gitRoot, worktreePath);
       await addCloneFirstWorktree({
         gitRoot,
@@ -369,8 +422,54 @@ export class WorktreeManager {
   }
 
   /**
+   * Stage and commit all changes in a leased worktree on its branch.
+   */
+  async commitAll(
+    id: string,
+    options: { message?: string; allowEmpty?: boolean } = {},
+  ): Promise<AgentWorktreeCommitResult> {
+    const lease = this.#leases.get(id);
+    if (!lease || !fs.existsSync(lease.path)) {
+      throw new Error(`No active worktree found for agent ${id}`);
+    }
+    if (lease.backend !== "ovnfs") {
+      assertWorktreePathSafe(lease.gitRoot, lease.path);
+    }
+    const status = await executeFile(
+      "git",
+      ["status", "--porcelain", "--untracked-files=normal"],
+      { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+    );
+    if (status.stdout.trim() === "" && options.allowEmpty !== true) {
+      return { committed: false, changedFiles: [] };
+    }
+    await executeFile("git", ["add", "-A"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+    const staged = await executeFile(
+      "git",
+      ["diff", "--cached", "--name-only"],
+      { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+    );
+    const changedFiles = staged.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (changedFiles.length === 0 && options.allowEmpty !== true) {
+      return { committed: false, changedFiles: [] };
+    }
+    const commitMessage =
+      typeof options.message === "string" && options.message.trim()
+        ? options.message.trim()
+        : `chore(fabric): ${lease.branch}`;
+    const identity = await this.#gitIdentityPrefix(lease.path);
+    const commitArgs = [...identity, "commit", ...(options.allowEmpty === true ? ["--allow-empty"] : []), "-m", commitMessage];
+    await executeFile("git", commitArgs, { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+    const sha = (await executeFile("git", ["rev-parse", "HEAD"], { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
+    return { committed: true, sha, changedFiles };
+  }
+
+  /**
    * Merge a leased worktree branch back into the repository's current HEAD with
-   * fail-closed clean-tree checks and preflight conflict detection via `git merge-tree`.
+   * fail-closed clean-tree checks, verified queue admission, and preflight conflict detection.
    */
   async merge(
     id: string,
@@ -380,6 +479,8 @@ export class WorktreeManager {
       dryRun?: boolean;
       cleanup?: boolean;
       deleteBranch?: boolean;
+      autoCommit?: boolean;
+      parkOnDirtyParent?: boolean;
       dockerMountProbe?: DockerBindMountProbe;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
@@ -389,151 +490,272 @@ export class WorktreeManager {
     }
     const lease = this.#leases.get(id);
     if (!lease || !fs.existsSync(lease.path)) {
+      decideDaemonMergeQueue({
+        hasLease: false,
+        worktreeDirty: false,
+        autoCommit: false,
+        parentTrackedDirty: false,
+        dryRun: options.dryRun === true,
+        hasConflicts: false,
+        ffOnlyDiverged: false,
+      });
       throw new Error(`No active worktree found for agent ${id}`);
     }
     if (lease.backend !== "ovnfs") {
       assertWorktreePathSafe(lease.gitRoot, lease.path);
     }
-    const wtStatus = await executeFile(
-      "git",
-      ["status", "--porcelain", "--untracked-files=normal"],
-      { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-    );
-    if (wtStatus.stdout.trim() !== "") {
-      throw new Error("Worktree has uncommitted changes; commit them in the worktree before merging");
-    }
-    const dryRun = options.dryRun === true;
-    if (!dryRun) {
-      const rootStatus = await executeFile(
+    const executeMerge = async (): Promise<AgentWorktreeMergeResult> => {
+      const currentLease = this.#leases.get(id);
+      if (!currentLease || !fs.existsSync(currentLease.path)) {
+        decideDaemonMergeQueue({
+          hasLease: false,
+          worktreeDirty: false,
+          autoCommit: false,
+          parentTrackedDirty: false,
+          dryRun: options.dryRun === true,
+          hasConflicts: false,
+          ffOnlyDiverged: false,
+        });
+        throw new Error(`No active worktree found for agent ${id}`);
+      }
+      const autoCommit = options.autoCommit === true;
+      const dryRun = options.dryRun === true;
+      const parkOnDirtyParent = options.parkOnDirtyParent === true;
+      const commitMessage =
+        typeof options.commitMessage === "string" && options.commitMessage.trim()
+          ? options.commitMessage.trim()
+          : undefined;
+
+      const wtStatus = await executeFile(
         "git",
-        ["status", "--porcelain", "--untracked-files=no"],
+        ["status", "--porcelain", "--untracked-files=normal"],
+        { cwd: currentLease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+      );
+      const initialWtDirty = wtStatus.stdout.trim() !== "";
+      if (initialWtDirty && (!autoCommit || dryRun)) {
+        decideDaemonMergeQueue({
+          hasLease: true,
+          worktreeDirty: true,
+          autoCommit: false,
+          parentTrackedDirty: false,
+          dryRun,
+          hasConflicts: false,
+          ffOnlyDiverged: false,
+        });
+        throw new Error(
+          dryRun
+            ? "Cannot dry-run merge while worktree has uncommitted changes; commit them in the worktree first"
+            : "Worktree has uncommitted changes; commit them in the worktree before merging",
+        );
+      }
+
+      let committed = false;
+      let commitSha: string | undefined;
+      if (initialWtDirty && autoCommit && !dryRun) {
+        const res = await this.commitAll(id, {
+          message: commitMessage ?? `chore(fabric): ${lease.branch}`,
+        });
+        committed = res.committed;
+        commitSha = res.sha;
+      }
+
+      const rootStatus = dryRun
+        ? { stdout: "" }
+        : await executeFile("git", ["status", "--porcelain", "--untracked-files=no"], {
+            cwd: lease.gitRoot,
+            timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+          });
+      const parentTrackedDirty = !dryRun && rootStatus.stdout.trim() !== "";
+
+      if (lease.backend === "ovnfs") {
+        await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef);
+      }
+      await executeFile(
+        "git",
+        ["rev-parse", "--verify", `refs/heads/${lease.branch}`],
         { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
       );
-      if (rootStatus.stdout.trim() !== "") {
-        throw new Error("Target repository has uncommitted changes; commit or stash them before merging");
-      }
-    }
-    if (lease.backend === "ovnfs") {
-      await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef);
-    }
-    await executeFile(
-      "git",
-      ["rev-parse", "--verify", `refs/heads/${lease.branch}`],
-      { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-    );
-    const targetBranch = await executeFile(
-      "git",
-      ["symbolic-ref", "--quiet", "--short", "HEAD"],
-      { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-    ).then((r) => r.stdout.trim() || "HEAD", () => "HEAD");
+      const targetBranch = await executeFile(
+        "git",
+        ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+      ).then(
+        (r) => r.stdout.trim() || "HEAD",
+        () => "HEAD",
+      );
 
-    if (strategy === "ff-only") {
-      let isAncestor = false;
-      try {
-        await executeFile(
-          "git",
-          ["merge-base", "--is-ancestor", "HEAD", lease.branch],
-          { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-        );
-        isAncestor = true;
-      } catch (error) {
-        const err = error as { code?: unknown };
-        if (err.code !== 1) throw error;
+      let ffOnlyDiverged = false;
+      if (strategy === "ff-only") {
+        let isAncestor = false;
+        try {
+          await executeFile(
+            "git",
+            ["merge-base", "--is-ancestor", "HEAD", lease.branch],
+            { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+          );
+          isAncestor = true;
+        } catch (error) {
+          const err = error as { code?: unknown };
+          if (err.code !== 1) throw error;
+        }
+        ffOnlyDiverged = !isAncestor;
       }
-      if (!isAncestor) {
+
+      let conflictList: string[] | undefined;
+      if (!ffOnlyDiverged) {
+        try {
+          await executeFile(
+            "git",
+            ["merge-tree", "--write-tree", "HEAD", lease.branch],
+            { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+          );
+        } catch (error) {
+          const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+          if (err.code === 1) {
+            const parsed = parseMergeTreeConflicts(`${String(err.stdout ?? "")}\n${String(err.stderr ?? "")}`);
+            conflictList = parsed.length > 0 ? parsed : ["Merge conflict detected"];
+          } else if (isUnknownOptionError(error) && !dryRun) {
+            // Older Git without `--write-tree`: live merge below still reports conflicts.
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      const worktreeDirtyRemaining = dryRun ? initialWtDirty : false;
+      const decision = decideDaemonMergeQueue({
+        hasLease: true,
+        worktreeDirty: worktreeDirtyRemaining,
+        autoCommit,
+        parentTrackedDirty,
+        dryRun,
+        hasConflicts: Boolean(conflictList),
+        ffOnlyDiverged,
+      });
+
+      const capturePatch = async (): Promise<string | undefined> => {
+        try {
+          const d = await this.diff(id, { maxChars: DEFAULT_DIFF_MAX_CHARS });
+          return d.patch || undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
+      if (decision.action === "ParkDiverged") {
+        const patch = await capturePatch();
         return {
           merged: false,
+          parked: true,
+          parkReason: "diverged",
           strategy,
           branch: lease.branch,
           targetBranch,
           conflicts: ["Target branch has diverged; fast-forward is not possible"],
+          ...(patch ? { patch } : {}),
+          ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
           ...(dryRun ? { dryRun: true } : {}),
         };
       }
-    }
-
-    let conflictList: string[] | undefined;
-    try {
-      await executeFile(
-        "git",
-        ["merge-tree", "--write-tree", "HEAD", lease.branch],
-        { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-      );
-    } catch (error) {
-      const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
-      if (err.code === 1) {
-        const parsed = parseMergeTreeConflicts(`${String(err.stdout ?? "")}\n${String(err.stderr ?? "")}`);
-        conflictList = parsed.length > 0 ? parsed : ["Merge conflict detected"];
-      } else if (isUnknownOptionError(error) && !dryRun) {
-        // Older Git without `--write-tree`: live merge below still reports conflicts.
-      } else {
-        throw error;
+      if (decision.action === "ParkConflicts") {
+        const patch = await capturePatch();
+        return {
+          merged: false,
+          parked: true,
+          parkReason: "conflicts",
+          strategy,
+          branch: lease.branch,
+          targetBranch,
+          conflicts: conflictList ?? ["Merge conflict detected"],
+          ...(patch ? { patch } : {}),
+          ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
+          ...(dryRun ? { dryRun: true } : {}),
+        };
       }
-    }
-    if (conflictList) {
-      return {
-        merged: false,
-        strategy,
-        branch: lease.branch,
-        targetBranch,
-        conflicts: conflictList,
-        ...(dryRun ? { dryRun: true } : {}),
-      };
-    }
-    if (dryRun) {
+      if (decision.action === "ParkParentDirty") {
+        if (!parkOnDirtyParent) {
+          throw new Error("Target repository has uncommitted changes; commit or stash them before merging");
+        }
+        const patch = await capturePatch();
+        return {
+          merged: false,
+          parked: true,
+          parkReason: "dirty_parent",
+          strategy,
+          branch: lease.branch,
+          targetBranch,
+          conflicts: ["Target repository has uncommitted tracked changes; worktree parked with patch"],
+          ...(patch ? { patch } : {}),
+          ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
+        };
+      }
+      if (decision.action === "DryRunOk") {
+        return {
+          merged: true,
+          strategy,
+          branch: lease.branch,
+          targetBranch,
+          dryRun: true,
+        };
+      }
+
+      const identity = await this.#gitIdentityPrefix(lease.gitRoot);
+      if (strategy === "ff-only") {
+        await executeFile("git", ["merge", "--ff-only", lease.branch], {
+          cwd: lease.gitRoot,
+          timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+        });
+      } else if (strategy === "merge") {
+        const args = commitMessage
+          ? [...identity, "merge", "-m", commitMessage, lease.branch]
+          : [...identity, "merge", "--no-edit", lease.branch];
+        await executeFile("git", args, { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+      } else {
+        await executeFile("git", ["merge", "--squash", lease.branch], {
+          cwd: lease.gitRoot,
+          timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+        });
+        let hasStagedChanges = false;
+        try {
+          await executeFile("git", ["diff", "--cached", "--quiet"], {
+            cwd: lease.gitRoot,
+            timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+          });
+        } catch (error) {
+          const err = error as { code?: unknown };
+          if (err.code === 1) hasStagedChanges = true;
+          else throw error;
+        }
+        if (hasStagedChanges) {
+          await executeFile(
+            "git",
+            [...identity, "commit", "-m", commitMessage ?? `Squash merge ${lease.branch}`],
+            { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+          );
+        }
+      }
+
+      const targetHead = (
+        await executeFile("git", ["rev-parse", "HEAD"], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
+      ).stdout.trim();
+      let cleanedUp = false;
+      if (options.cleanup === true) {
+        cleanedUp = await this.cleanup(id, options.deleteBranch ?? true, {
+          ...(options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : {}),
+        });
+      }
       return {
         merged: true,
         strategy,
         branch: lease.branch,
         targetBranch,
-        dryRun: true,
+        targetHead,
+        ...(cleanedUp ? { cleanedUp: true } : {}),
+        ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
       };
-    }
-
-    const commitMessage = typeof options.commitMessage === "string" && options.commitMessage.trim()
-      ? options.commitMessage.trim()
-      : undefined;
-    if (strategy === "ff-only") {
-      await executeFile("git", ["merge", "--ff-only", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
-    } else if (strategy === "merge") {
-      const args = commitMessage
-        ? ["merge", "-m", commitMessage, lease.branch]
-        : ["merge", "--no-edit", lease.branch];
-      await executeFile("git", args, { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
-    } else {
-      await executeFile("git", ["merge", "--squash", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
-      let hasStagedChanges = false;
-      try {
-        await executeFile("git", ["diff", "--cached", "--quiet"], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
-      } catch (error) {
-        const err = error as { code?: unknown };
-        if (err.code === 1) hasStagedChanges = true;
-        else throw error;
-      }
-      if (hasStagedChanges) {
-        await executeFile(
-          "git",
-          ["commit", "-m", commitMessage ?? `Squash merge ${lease.branch}`],
-          { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-        );
-      }
-    }
-
-    const targetHead = (await executeFile("git", ["rev-parse", "HEAD"], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
-    let cleanedUp = false;
-    if (options.cleanup === true) {
-      cleanedUp = await this.cleanup(id, options.deleteBranch ?? true, {
-        ...(options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : {}),
-      });
-    }
-    return {
-      merged: true,
-      strategy,
-      branch: lease.branch,
-      targetBranch,
-      targetHead,
-      ...(cleanedUp ? { cleanedUp: true } : {}),
     };
+
+    return options.dryRun === true ? executeMerge() : this.#enqueueMerge(lease.gitRoot, executeMerge);
   }
 
   /**

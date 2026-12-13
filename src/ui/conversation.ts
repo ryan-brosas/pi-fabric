@@ -1219,7 +1219,12 @@ export class FabricConversationView implements Component, Focusable {
       void Promise.resolve()
         .then(() => this.options.worktreeDiff!(target.id))
         .then((result) => {
-          if (current()) this.notifyCommand(result.summary || "Worktree is clean.");
+          if (current()) {
+            const text = result.diff?.trim()
+              ? `${result.summary || "Worktree diff"}\n${result.diff.trimEnd()}`
+              : result.summary || "Worktree is clean.";
+            this.notifyCommand(text);
+          }
         }, (error: unknown) => {
           if (current()) this.notifyCommand(`Worktree diff failed: ${errorText(error)}`, "error");
         });

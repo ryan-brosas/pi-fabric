@@ -86,6 +86,8 @@ interface FabricExecutorConfig {
   zeroVmBypass: boolean;
   /** Use the zero-heap C11 posix_spawn forwarder for simple direct non-shell pi.bash commands on POSIX. */
   nativeExecForwarder: boolean;
+  /** Run TypeScript semantic type correctness checks alongside syntactic transpilation in ts kernel. */
+  strictTypes?: boolean;
   /** Opt into line-hash prefixes on pi.read and anchor-verified pi.edit batches. */
   hashline?: boolean;
   timeoutMs: number;
@@ -326,6 +328,16 @@ export interface FabricSharedDaemonConfig {
   desktopNotifications?: boolean;
 }
 
+interface FabricCodingPipelineConfig {
+  defaultWorktree?: boolean;
+  defaultAutoCommit?: boolean;
+  defaultAutoMerge?: boolean;
+  defaultVerifyCommand?: string;
+  maxFixRounds?: number;
+  verifyTimeoutMs?: number;
+  parkOnDirtyParent?: boolean;
+}
+
 export interface FabricAgentConfig {
   enabled: boolean;
   runner: FabricAgentRunner;
@@ -381,6 +393,8 @@ export interface FabricAgentConfig {
     backend?: "auto" | "git" | "ovnfs";
     cleanup?: "manual" | "on-close" | "on-settle";
   };
+  /** Coding pipeline defaults for agent/factory runs (worktree isolation, verify-and-fix, auto-commit, auto-merge). */
+  codingPipeline?: FabricCodingPipelineConfig;
   /** Child UI dialogs: "cancel" (absent) or "route" to the parent UI or a decision. */
   childQuestions?: "cancel" | "route";
   /** Routed child question deadline; absent means 10 minutes. */
@@ -665,6 +679,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     runtime: "quickjs",
     codemodeProfile: "additive",
     typeCheck: "full",
+    strictTypes: false,
     zeroVmBypass: true,
     nativeExecForwarder: true,
     timeoutMs: 120_000,
@@ -1258,6 +1273,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       runtime: executorRuntime,
       codemodeProfile: executor.codemodeProfile === "native" ? "native" : "additive",
       typeCheck: executor.typeCheck === "fast" ? "fast" : "full",
+      strictTypes: executor.strictTypes === true,
       zeroVmBypass: booleanValue(
         executor.zeroVmBypass,
         DEFAULT_FABRIC_CONFIG.executor.zeroVmBypass,
@@ -1560,6 +1576,19 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           ? { cleanup: objectValue(agents.worktree).cleanup as "manual" | "on-close" | "on-settle" }
           : {}),
       } } : {}),
+      ...(() => {
+        const cpRaw = objectValue(agents.codingPipeline);
+        const cp: FabricCodingPipelineConfig = {
+          ...(typeof cpRaw.defaultWorktree === "boolean" ? { defaultWorktree: cpRaw.defaultWorktree } : {}),
+          ...(typeof cpRaw.defaultAutoCommit === "boolean" ? { defaultAutoCommit: cpRaw.defaultAutoCommit } : {}),
+          ...(typeof cpRaw.defaultAutoMerge === "boolean" ? { defaultAutoMerge: cpRaw.defaultAutoMerge } : {}),
+          ...(stringValue(cpRaw.defaultVerifyCommand)?.trim() ? { defaultVerifyCommand: stringValue(cpRaw.defaultVerifyCommand)!.trim() } : {}),
+          ...(cpRaw.maxFixRounds !== undefined ? { maxFixRounds: boundedInteger(cpRaw.maxFixRounds, 2, 0, 5) } : {}),
+          ...(cpRaw.verifyTimeoutMs !== undefined ? { verifyTimeoutMs: boundedInteger(cpRaw.verifyTimeoutMs, 120_000, 1_000, 600_000) } : {}),
+          ...(typeof cpRaw.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: cpRaw.parkOnDirtyParent } : {}),
+        };
+        return Object.keys(cp).length > 0 ? { codingPipeline: cp } : {};
+      })(),
       ...(agents.childQuestions === "route" ? { childQuestions: "route" as const } : {}),
       ...(agents.childQuestionTimeoutMs === undefined ? {} : {
         childQuestionTimeoutMs: boundedInteger(agents.childQuestionTimeoutMs, 600_000, 1_000, 86_400_000),

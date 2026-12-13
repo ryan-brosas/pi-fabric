@@ -100,6 +100,21 @@ export const normalizeAgentRunRequest = (
     ...(options.allowCwd !== false && typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
     ...(typeof args.worktree === "boolean" ? { worktree: args.worktree } : {}),
     ...(args.worktreeSetup !== undefined ? { worktreeSetup: args.worktreeSetup as string } : {}),
+    ...(args.verify !== undefined &&
+      (typeof args.verify === "boolean" ||
+        (typeof args.verify === "string" && args.verify.trim().length > 0) ||
+        (typeof args.verify === "object" && args.verify !== null && !Array.isArray(args.verify)))
+      ? { verify: args.verify as NonNullable<AgentRunRequest["verify"]> }
+      : {}),
+    ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
+    ...(args.autoMerge !== undefined &&
+      (typeof args.autoMerge === "boolean" ||
+        (typeof args.autoMerge === "object" && args.autoMerge !== null && !Array.isArray(args.autoMerge)))
+      ? { autoMerge: args.autoMerge as NonNullable<AgentRunRequest["autoMerge"]> }
+      : {}),
+    ...(typeof args.commitMessage === "string" && args.commitMessage.trim()
+      ? { commitMessage: args.commitMessage.trim() }
+      : {}),
     // Shapes are checked fail-closed by the manager before launch.
     ...(args.readOnly !== undefined ? { readOnly: args.readOnly as boolean } : {}),
     ...(args.writableRoots !== undefined ? { writableRoots: args.writableRoots as string[] } : {}),

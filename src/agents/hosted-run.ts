@@ -505,10 +505,11 @@ export class HostedRun {
       }
       if (truncated) value = { fabricTruncated: true };
     }
-    const settled: { status: AgentRunRecord["status"]; text: string; value?: unknown; error?: string } = {
+    const settled: Partial<AgentRunRecord> & { status: AgentRunRecord["status"]; text: string } = {
       status,
       text: output,
       ...(value !== undefined ? { value } : {}),
+      ...(result.pipeline ? { pipeline: result.pipeline } : {}),
       ...(status === "completed" ? {} : { error: output.slice(0, MAX_ERROR_CHARS) || `Hosted run ${status}` }),
     };
     // The same check a Fabric worker applies: a completed run with a schema

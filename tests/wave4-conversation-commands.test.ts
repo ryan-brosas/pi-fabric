@@ -111,12 +111,16 @@ describe("wave 4 focused conversation /model, /diff, and /merge commands", () =>
     await tick();
     expect(bare.render()).toContain("Worktree diff unavailable for advisor");
 
-    const worktreeDiff = vi.fn(async () => ({ summary: "2 changed, 1 untracked on feat/worker" }));
+    const worktreeDiff = vi.fn(async () => ({
+      summary: "2 changed, 1 untracked on feat/worker",
+      diff: "diff --git a/foo.ts b/foo.ts\n+const ok = true;",
+    }));
     const h = setup({ worktreeDiff });
     h.command("/diff");
     await tick();
     expect(worktreeDiff).toHaveBeenCalledWith("actor-1");
     expect(h.render()).toContain("2 changed, 1 untracked on feat/worker");
+    expect(h.render()).toContain("+const ok = true;");
     expect(h.send).not.toHaveBeenCalled();
   });
 
@@ -142,5 +146,14 @@ describe("wave 4 focused conversation /model, /diff, and /merge commands", () =>
     expect(worktreeMerge).toHaveBeenCalledWith("actor-1");
     expect(h.render()).toContain("Merged feat/worker into main (ff-only)");
     expect(h.send).not.toHaveBeenCalled();
+
+    const parkedMerge = vi.fn(async () => ({
+      summary: "Merge not completed for feat/worker → main · parked (dirty_parent) · Target repository has uncommitted tracked changes",
+    }));
+    const parked = setup({ worktreeMerge: parkedMerge });
+    parked.command("/merge");
+    parked.view.handleInput("\r");
+    await tick();
+    expect(parked.render()).toContain("parked (dirty_parent)");
   });
 });

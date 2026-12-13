@@ -32,6 +32,19 @@ export const UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as co
 export const FACTORY_JOB_PHASES = ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"] as const;
 export const FACTORY_JOB_EVENTS = ["Claim", "Start", "Complete", "Fail", "RequeueDue", "Cancel", "Recover"] as const;
 export const FACTORY_JOB_ACTIONS = ["Noop", "Dispatch", "RecordComplete", "ScheduleRetry", "DeadLetter", "Cancel"] as const;
+export const VERIFY_GATE_PHASES = ["Idle", "Verifying", "Repairing", "Passed", "Failed"] as const;
+export const VERIFY_GATE_EVENTS = ["Evaluate", "RepairDone", "Abort"] as const;
+export const VERIFY_GATE_ACTIONS = ["Noop", "SettlePass", "DispatchFix", "SettleFail"] as const;
+export const MERGE_QUEUE_ACTIONS = [
+  "RejectMissingLease",
+  "RejectWorktreeDirty",
+  "AutoCommitThenMerge",
+  "ParkParentDirty",
+  "ParkConflicts",
+  "ParkDiverged",
+  "MergeReady",
+  "DryRunOk",
+] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -43,6 +56,18 @@ const [UIP_NONE, UIP_PENDING, UIP_RESOLVED, UIP_CANCELLED] = [0, 1, 2, 3];
 const [UIA_NOOP, UIA_DISPATCH, UIA_COMPLETE, UIA_ABORT] = [0, 1, 2, 3];
 const [JOB_QUEUED, JOB_CLAIMED, JOB_RUNNING, JOB_COMPLETED, JOB_RETRY_WAIT, JOB_DEAD_LETTER, JOB_CANCELLED] = [0, 1, 2, 3, 4, 5, 6];
 const [JA_NOOP, JA_DISPATCH, JA_RECORD_COMPLETE, JA_SCHEDULE_RETRY, JA_DEAD_LETTER, JA_CANCEL] = [0, 1, 2, 3, 4, 5];
+const [VG_IDLE, VG_VERIFYING, VG_REPAIRING, VG_PASSED, VG_FAILED] = [0, 1, 2, 3, 4];
+const [VGA_NOOP, VGA_SETTLE_PASS, VGA_DISPATCH_FIX, VGA_SETTLE_FAIL] = [0, 1, 2, 3];
+const [
+  MQ_REJECT_MISSING_LEASE,
+  MQ_REJECT_WORKTREE_DIRTY,
+  MQ_AUTO_COMMIT_THEN_MERGE,
+  MQ_PARK_PARENT_DIRTY,
+  MQ_PARK_CONFLICTS,
+  MQ_PARK_DIVERGED,
+  MQ_MERGE_READY,
+  MQ_DRY_RUN_OK,
+] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 export type DaemonBug =
   // Eligibility
@@ -100,7 +125,16 @@ export type DaemonBug =
   | "job cancel reopens completed"
   | "job fail ignores deadletter"
   | "job recover skips attempt increment"
-  | "job claim runs deadletter";
+  | "job claim runs deadletter"
+  // Verify gate statechart
+  | "verify ignores maxFixRounds"
+  | "verify skips fix increment"
+  | "verify pass ignored"
+  | "verify abort reopens passed"
+  // Merge queue decision
+  | "merge ignores dirty parent"
+  | "merge ignores conflicts"
+  | "merge commits without autoCommit";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -448,6 +482,83 @@ export const uiPromptChart = (bug?: DaemonBug) => {
     });
 };
 
+export const verifyGateChart = (bug?: DaemonBug) => {
+  const abortFrom =
+    bug === "verify abort reopens passed"
+      ? (["Idle", "Verifying", "Repairing", "Passed"] as const)
+      : (["Idle", "Verifying", "Repairing"] as const);
+
+  return chart("daemon verify gate")
+    .params({ maxFixRounds: nat })
+    .events(...VERIFY_GATE_EVENTS)
+    .inputs({ passed: bool, hasVerify: bool })
+    .context({ fixRounds: 0 })
+    .outputs({ action: oneOf(...VERIFY_GATE_ACTIONS).from("Noop") })
+    .states(
+      {
+        Idle: {},
+        Verifying: {},
+        Repairing: {},
+        Passed: bug === "verify abort reopens passed" ? {} : { final: true },
+        Failed: { final: true },
+      },
+      { field: "phase" },
+    )
+    .on("Evaluate", {
+      from: "Idle",
+      to: "Passed",
+      when: ({ hasVerify }) => hasVerify.not(),
+      set: () => ({ action: "SettlePass" as const }),
+    })
+    .on("Evaluate", {
+      from: "Idle",
+      to: "Verifying",
+      when: ({ hasVerify }) => hasVerify,
+      set: () => ({ action: "Noop" as const }),
+    })
+    .on("Evaluate", {
+      from: "Verifying",
+      to: "Passed",
+      when: ({ passed }) => (bug === "verify pass ignored" ? passed.and(passed.not()) : passed),
+      set: () => ({ action: "SettlePass" as const }),
+    })
+    .on("Evaluate", {
+      from: "Verifying",
+      to: "Repairing",
+      when: ({ passed, fixRounds, maxFixRounds }) =>
+        bug === "verify pass ignored"
+          ? fixRounds.lt(maxFixRounds)
+          : bug === "verify ignores maxFixRounds"
+            ? passed.not().and(fixRounds.atMost(maxFixRounds))
+            : passed.not().and(fixRounds.lt(maxFixRounds)),
+      set: ({ fixRounds }) => ({
+        fixRounds: bug === "verify skips fix increment" ? fixRounds : fixRounds.plus(1),
+        action: "DispatchFix" as const,
+      }),
+    })
+    .on("Evaluate", {
+      from: "Verifying",
+      to: "Failed",
+      when: ({ passed, fixRounds, maxFixRounds }) =>
+        bug === "verify pass ignored"
+          ? fixRounds.atLeast(maxFixRounds)
+          : bug === "verify ignores maxFixRounds"
+            ? passed.not().and(fixRounds.gt(maxFixRounds))
+            : passed.not().and(fixRounds.atLeast(maxFixRounds)),
+      set: () => ({ action: "SettleFail" as const }),
+    })
+    .on("RepairDone", {
+      from: "Repairing",
+      to: "Verifying",
+      set: () => ({ action: "Noop" as const }),
+    })
+    .on("Abort", {
+      from: [...abortFrom],
+      to: "Failed",
+      set: () => ({ action: "SettleFail" as const }),
+    });
+};
+
 export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   // 1. Tier-1 vs Tier-2 routing eligibility decision.
   const eligibility = fun("shared daemon eligibility")
@@ -610,6 +721,68 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   const factoryJobC = factoryJobChart(bug);
   const factoryJobRule = factoryJobC.rule;
   const onJob = (name: (typeof FACTORY_JOB_EVENTS)[number]) => ({ event }: any) => event.is(name);
+
+  // 9. Bounded coding verify-and-fix gate statechart.
+  const verifyGateC = verifyGateChart(bug);
+  const verifyGateRule = verifyGateC.rule;
+  const onVerify = (name: (typeof VERIFY_GATE_EVENTS)[number]) => ({ event }: any) => event.is(name);
+
+  // 10. Worktree merge queue safety decision.
+  const mergeQueue = fun("daemon merge queue")
+    .inputs({
+      hasLease: bool,
+      worktreeDirty: bool,
+      autoCommit: bool,
+      parentTrackedDirty: bool,
+      dryRun: bool,
+      hasConflicts: bool,
+      ffOnlyDiverged: bool,
+    })
+    .returns((e) => {
+      const rejectDirty =
+        bug === "merge commits without autoCommit"
+          ? e.hasLease.and(e.hasLease.not())
+          : e.worktreeDirty.and(e.autoCommit.not());
+      const parkConflicts =
+        bug === "merge ignores conflicts"
+          ? e.hasLease.and(e.hasLease.not())
+          : e.hasConflicts;
+      const parkParentDirty =
+        bug === "merge ignores dirty parent"
+          ? e.hasLease.and(e.hasLease.not())
+          : e.parentTrackedDirty;
+
+      const action = when(
+        e.hasLease.not(),
+        MQ_REJECT_MISSING_LEASE,
+        when(
+          rejectDirty,
+          MQ_REJECT_WORKTREE_DIRTY,
+          when(
+            e.ffOnlyDiverged,
+            MQ_PARK_DIVERGED,
+            when(
+              parkConflicts,
+              MQ_PARK_CONFLICTS,
+              when(
+                e.dryRun,
+                MQ_DRY_RUN_OK,
+                when(
+                  parkParentDirty,
+                  MQ_PARK_PARENT_DIRTY,
+                  when(
+                    e.worktreeDirty.and(e.autoCommit),
+                    MQ_AUTO_COMMIT_THEN_MERGE,
+                    MQ_MERGE_READY,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return { action };
+    });
 
   // 6. Per-extension bridge classification (native durable, provider-only shared, scoped bridge, skip UI-only, or isolated fallback).
   const extensionBridge = fun("daemon extension bridge")
@@ -1340,6 +1513,142 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonVerifyGateStep",
+      rule: verifyGateRule,
+      chart: verifyGateC,
+      laws: [
+        verifyGateRule.law(
+          "verify_fix_rounds_bounded: fixRounds never exceeds maxFixRounds",
+          (s) => s.fixRounds.atMost(s.maxFixRounds),
+        ),
+      ],
+      stepLaws: [
+        verifyGateRule.stepLaw(
+          "verify_no_gate_passes_immediately: Idle transitions to Passed with SettlePass when hasVerify is false, or Verifying when true",
+          (b, a) =>
+            b.phase
+              .eq(VG_IDLE)
+              .implies(
+                b.hasVerify
+                  .not()
+                  .implies(all(a.phase.eq(VG_PASSED), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_SETTLE_PASS)))
+                  .and(
+                    b.hasVerify.implies(
+                      all(a.phase.eq(VG_VERIFYING), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_NOOP)),
+                    ),
+                  ),
+              ),
+          onVerify("Evaluate"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_pass_settles_pass: Verifying with passed moves to Passed with SettlePass",
+          (b, a) =>
+            b.phase
+              .eq(VG_VERIFYING)
+              .and(b.passed)
+              .implies(all(a.phase.eq(VG_PASSED), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_SETTLE_PASS))),
+          onVerify("Evaluate"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_fail_within_cap_dispatches_fix: failing verify with remaining fixRounds enters Repairing, increments fixRounds, and emits DispatchFix",
+          (b, a) =>
+            all(b.phase.eq(VG_VERIFYING), b.passed.not(), b.fixRounds.lt(b.maxFixRounds)).implies(
+              all(a.phase.eq(VG_REPAIRING), a.fixRounds.eq(b.fixRounds.plus(1)), a.action.eq(VGA_DISPATCH_FIX)),
+            ),
+          onVerify("Evaluate"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_fail_at_cap_settles_fail: failing verify at maxFixRounds enters Failed with SettleFail",
+          (b, a) =>
+            all(b.phase.eq(VG_VERIFYING), b.passed.not(), b.fixRounds.atLeast(b.maxFixRounds)).implies(
+              all(a.phase.eq(VG_FAILED), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_SETTLE_FAIL)),
+            ),
+          onVerify("Evaluate"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_repair_returns_to_verifying: RepairDone moves Repairing back to Verifying without changing fixRounds",
+          (b, a) =>
+            b.phase
+              .eq(VG_REPAIRING)
+              .implies(all(a.phase.eq(VG_VERIFYING), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_NOOP))),
+          onVerify("RepairDone"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_terminal_final: once Passed or Failed, no event changes phase or fixRounds",
+          (b, a) =>
+            b.phase
+              .eq(VG_PASSED)
+              .or(b.phase.eq(VG_FAILED))
+              .implies(all(a.phase.eq(b.phase), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_NOOP))),
+        ),
+      ],
+    },
+    {
+      id: "daemonMergeQueueDecision",
+      fun: mergeQueue,
+      decisions: [
+        mergeQueue.law(
+          "merge_missing_lease_rejected: absent lease always yields RejectMissingLease",
+          (e) => e.hasLease.not(),
+          (o) => o.action.eq(MQ_REJECT_MISSING_LEASE),
+        ),
+        mergeQueue.law(
+          "merge_dirty_worktree_requires_autocommit: dirty worktree without autoCommit never settles or merges",
+          (e) => all(e.hasLease, e.worktreeDirty, e.autoCommit.not()),
+          (o) => o.action.eq(MQ_REJECT_WORKTREE_DIRTY),
+        ),
+        mergeQueue.law(
+          "merge_diverged_parks: ff-only divergence parks before dryRun or merge when worktree is clean or autoCommitted",
+          (e) => all(e.hasLease, e.worktreeDirty.not().or(e.autoCommit), e.ffOnlyDiverged),
+          (o) => o.action.eq(MQ_PARK_DIVERGED),
+        ),
+        mergeQueue.law(
+          "merge_conflicts_never_ready: merge conflicts always yield ParkConflicts when admitted past diverged check",
+          (e) => all(e.hasLease, e.worktreeDirty.not().or(e.autoCommit), e.ffOnlyDiverged.not(), e.hasConflicts),
+          (o) => o.action.eq(MQ_PARK_CONFLICTS),
+        ),
+        mergeQueue.law(
+          "merge_dry_run_safe: clean or autoCommit dryRun without divergence/conflicts returns DryRunOk even on dirty parent",
+          (e) =>
+            all(
+              e.hasLease,
+              e.worktreeDirty.not().or(e.autoCommit),
+              e.ffOnlyDiverged.not(),
+              e.hasConflicts.not(),
+              e.dryRun,
+            ),
+          (o) => o.action.eq(MQ_DRY_RUN_OK),
+        ),
+        mergeQueue.law(
+          "merge_dirty_parent_parks: uncommitted tracked edits in parent always yield ParkParentDirty before merging",
+          (e) =>
+            all(
+              e.hasLease,
+              e.worktreeDirty.not().or(e.autoCommit),
+              e.ffOnlyDiverged.not(),
+              e.hasConflicts.not(),
+              e.dryRun.not(),
+              e.parentTrackedDirty,
+            ),
+          (o) => o.action.eq(MQ_PARK_PARENT_DIRTY),
+        ),
+        mergeQueue.law(
+          "merge_clean_ready: clean non-conflicting state yields AutoCommitThenMerge iff worktreeDirty else MergeReady",
+          (e) =>
+            all(
+              e.hasLease,
+              e.worktreeDirty.not().or(e.autoCommit),
+              e.ffOnlyDiverged.not(),
+              e.hasConflicts.not(),
+              e.dryRun.not(),
+              e.parentTrackedDirty.not(),
+            ),
+          (o, e) =>
+            when(e.worktreeDirty, o.action.eq(MQ_AUTO_COMMIT_THEN_MERGE), o.action.eq(MQ_MERGE_READY)),
+        ),
+      ],
+    },
   ];
 };
 
@@ -1392,4 +1701,11 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "job fail ignores deadletter",
   "job recover skips attempt increment",
   "job claim runs deadletter",
+  "verify ignores maxFixRounds",
+  "verify skips fix increment",
+  "verify pass ignored",
+  "verify abort reopens passed",
+  "merge ignores dirty parent",
+  "merge ignores conflicts",
+  "merge commits without autoCommit",
 ];

@@ -6,8 +6,10 @@ import {
   daemonExtensionBridge as extensionBridgeMachine,
   daemonFactoryJobStep as factoryJobMachine,
   daemonIdleStep as idleMachine,
+  daemonMergeQueueDecision as mergeQueueMachine,
   daemonShardRouting as shardRoutingMachine,
   daemonUiPromptStep as uiPromptMachine,
+  daemonVerifyGateStep as verifyGateMachine,
 } from "./generated/daemon.js";
 
 export const VERIFIED_DAEMON_MODES = ["auto", "always", "off"] as const;
@@ -30,6 +32,19 @@ export const VERIFIED_UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abor
 const VERIFIED_FACTORY_JOB_PHASES = ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"] as const;
 const VERIFIED_FACTORY_JOB_EVENTS = ["Claim", "Start", "Complete", "Fail", "RequeueDue", "Cancel", "Recover"] as const;
 const VERIFIED_FACTORY_JOB_ACTIONS = ["Noop", "Dispatch", "RecordComplete", "ScheduleRetry", "DeadLetter", "Cancel"] as const;
+const VERIFIED_VERIFY_GATE_PHASES = ["Idle", "Verifying", "Repairing", "Passed", "Failed"] as const;
+const VERIFIED_VERIFY_GATE_EVENTS = ["Evaluate", "RepairDone", "Abort"] as const;
+const VERIFIED_VERIFY_GATE_ACTIONS = ["Noop", "SettlePass", "DispatchFix", "SettleFail"] as const;
+const VERIFIED_MERGE_QUEUE_ACTIONS = [
+  "RejectMissingLease",
+  "RejectWorktreeDirty",
+  "AutoCommitThenMerge",
+  "ParkParentDirty",
+  "ParkConflicts",
+  "ParkDiverged",
+  "MergeReady",
+  "DryRunOk",
+] as const;
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
@@ -41,6 +56,9 @@ export type VerifiedUiPromptPhase = (typeof VERIFIED_UI_PROMPT_PHASES)[number];
 export type VerifiedUiPromptAction = (typeof VERIFIED_UI_PROMPT_ACTIONS)[number];
 type VerifiedFactoryJobPhase = (typeof VERIFIED_FACTORY_JOB_PHASES)[number];
 type VerifiedFactoryJobAction = (typeof VERIFIED_FACTORY_JOB_ACTIONS)[number];
+export type VerifiedVerifyGatePhase = (typeof VERIFIED_VERIFY_GATE_PHASES)[number];
+type VerifiedVerifyGateAction = (typeof VERIFIED_VERIFY_GATE_ACTIONS)[number];
+type VerifiedMergeQueueAction = (typeof VERIFIED_MERGE_QUEUE_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -383,5 +401,78 @@ export function stepDaemonFactoryJob(
       attempts: out.attempts!,
     },
     action: nameOf(VERIFIED_FACTORY_JOB_ACTIONS, out.action, "factory job action"),
+  };
+}
+
+export interface VerifiedVerifyGateState {
+  phase: VerifiedVerifyGatePhase;
+  fixRounds: number;
+}
+
+export type VerifiedVerifyGateEvent =
+  | { type: "Evaluate"; hasVerify: boolean; passed: boolean }
+  | { type: "RepairDone" | "Abort" };
+
+export interface VerifiedVerifyGateOutcome {
+  next: VerifiedVerifyGateState;
+  action: VerifiedVerifyGateAction;
+}
+
+/** Authoritative compiled bounded coding verify-and-fix gate statechart step. */
+export function stepDaemonVerifyGate(
+  maxFixRounds: number,
+  state: VerifiedVerifyGateState,
+  event: VerifiedVerifyGateEvent,
+): VerifiedVerifyGateOutcome {
+  const params = { maxFixRounds: safeNat(maxFixRounds, "maxFixRounds") };
+  const encoded = {
+    scalars: {
+      phase: indexOf(VERIFIED_VERIFY_GATE_PHASES, state.phase, "verify gate phase"),
+      fixRounds: safeNat(state.fixRounds, "fixRounds"),
+      action: 0,
+    },
+    maps: {},
+  };
+  const out = verifyGateMachine.step(params, encoded, {
+    event: indexOf(VERIFIED_VERIFY_GATE_EVENTS, event.type, "verify gate event"),
+    hasVerify: bit(event.type === "Evaluate" && event.hasVerify),
+    passed: bit(event.type === "Evaluate" && event.passed),
+  }).scalars;
+  return {
+    next: {
+      phase: nameOf(VERIFIED_VERIFY_GATE_PHASES, out.phase, "verify gate phase"),
+      fixRounds: out.fixRounds!,
+    },
+    action: nameOf(VERIFIED_VERIFY_GATE_ACTIONS, out.action, "verify gate action"),
+  };
+}
+
+export interface VerifiedMergeQueueInput {
+  hasLease: boolean;
+  worktreeDirty: boolean;
+  autoCommit: boolean;
+  parentTrackedDirty: boolean;
+  dryRun: boolean;
+  hasConflicts: boolean;
+  ffOnlyDiverged: boolean;
+}
+
+export interface VerifiedMergeQueueDecision {
+  action: VerifiedMergeQueueAction;
+}
+
+/** Authoritative compiled serialized worktree merge queue admission decision. */
+export function decideDaemonMergeQueue(input: VerifiedMergeQueueInput): VerifiedMergeQueueDecision {
+  const out = mergeQueueMachine.step({}, mergeQueueMachine.init({}), {
+    hasLease: bit(input.hasLease),
+    worktreeDirty: bit(input.worktreeDirty),
+    autoCommit: bit(input.autoCommit),
+    parentTrackedDirty: bit(input.parentTrackedDirty),
+    dryRun: bit(input.dryRun),
+    hasConflicts: bit(input.hasConflicts),
+    ffOnlyDiverged: bit(input.ffOnlyDiverged),
+  }).scalars;
+  return {
+    action: nameOf(VERIFIED_MERGE_QUEUE_ACTIONS, out["out.action"], "merge queue action"),
   };
 }

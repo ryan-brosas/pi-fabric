@@ -4,7 +4,12 @@ import type { FabricKernel } from "../runtime/kernel.js";
 import type { FabricThinking } from "../thinking.js";
 import type { FabricAgentLineage, FabricWritePolicy } from "./child-env.js";
 import type { FabricTraceContextV1 } from "./trace-context.js";
-import type { AgentChildQuestionResponse, AgentUsage } from "./types.js";
+import type {
+  AgentChildQuestionResponse,
+  AgentUsage,
+  CodingPipelineSettlement,
+  CodingPipelineVerifyInput,
+} from "./types.js";
 import { isValidRunnerModuleSpecifier } from "./runner-modules.js";
 
 export type BuiltInFabricAgentRunner = "pi" | "pi-durable" | "claude" | "veda";
@@ -104,6 +109,8 @@ export interface FabricRunnerLaunchContext {
   scope?: Readonly<FabricScope>;
   /** Parent-curated skill catalog narrowed for this child launch (`--no-skills` + explicit SKILL.md paths). */
   childSkills?: { catalog: readonly string[]; noSkills?: boolean };
+  /** Post-run verification command or config executed by hosted runners supporting it. */
+  verify?: CodingPipelineVerifyInput;
 }
 
 export interface FabricWorkerLaunchContext extends FabricRunnerLaunchContext {
@@ -191,6 +198,7 @@ export interface FabricHostedReporter {
     status: "completed" | "failed" | "stopped";
     output: string;
     structured?: unknown;
+    pipeline?: CodingPipelineSettlement;
   }): void;
   /** Fabric never retries; `retryable` is reported to the caller only. */
   fail(failure: { error: string; retryable?: boolean }): void;

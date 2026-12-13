@@ -15,11 +15,18 @@ import { GUEST_TYPE_DECLARATIONS } from "../src/runtime/guest-types.js";
 import { typeCheckFabricCode } from "../src/runtime/type-checker.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
-import { checkedSeed, completedBranchPrefix, snippetTask } from "../src/agents/fork-seed.js";
+import {
+  checkedSeed,
+  completedBranchPrefix,
+  contextPackFromDaemonEntries,
+  contextPackTask,
+  snippetTask,
+} from "../src/agents/fork-seed.js";
 import { writeForkSession } from "../src/agents/handoff.js";
 import fabricWriteGuard, { readWritePolicy, writePolicyDenial } from "../src/agents/write-guard.js";
 import { readAgentLineage, resolveChildWritePolicy } from "../src/agents/child-env.js";
 import { PiToolsProvider } from "../src/providers/pi-tools-provider.js";
+import type { ResidencyClient } from "../src/residency/client.js";
 import { parseWorkerOptions } from "../src/worker/options.js";
 import type { FabricInvocationContext } from "../src/protocol.js";
 
@@ -133,10 +140,68 @@ describe("agent seeds", () => {
   it("validates seed arguments fail-closed", () => {
     expect(checkedSeed(undefined, undefined)).toEqual({ seed: "task", seedMessages: 12 });
     expect(checkedSeed("snippet", 3)).toEqual({ seed: "snippet", seedMessages: 3 });
+    expect(checkedSeed("context-pack", undefined)).toEqual({ seed: "context-pack", seedMessages: 12 });
     expect(() => checkedSeed("everything", undefined)).toThrow(/seed must be/);
     expect(() => checkedSeed("branch", 3)).toThrow(/only to seed: "snippet"/);
+    expect(() => checkedSeed("context-pack", 3)).toThrow(/only to seed: "snippet"/);
     expect(() => checkedSeed("snippet", 51)).toThrow(/1 to 50/);
     expect(() => checkedSeed("snippet", 1.5)).toThrow(/1 to 50/);
+  });
+
+  it("builds a bounded deterministic context-pack from branch entries and daemon entries", () => {
+    const richBranch: SessionEntry[] = [
+      ...callerBranch().slice(0, 5),
+      {
+        type: "custom",
+        customType: "pi-fabric-compact-carry",
+        data: { items: ["Always rebuild dist/ before daemon restart", "Always rebuild dist/ before daemon restart"] },
+      } as unknown as SessionEntry,
+      message("a_err", "u2", {
+        role: "toolResult",
+        toolCallId: "t_err",
+        toolName: "bash",
+        isError: true,
+        content: [{ type: "text", text: "TS2304: cannot find name foo" }],
+      }),
+    ];
+    const packed = contextPackTask(richBranch, "Fix foo", { verifyCommand: "bun run typecheck" });
+    expect(packed).toContain("<context-pack>");
+    expect(packed).toContain("Goal:\nfork this work");
+    expect(packed).toContain("- Always rebuild dist/ before daemon restart");
+    expect(packed).toContain("- x");
+    expect(packed).toContain("- bash: TS2304: cannot find name foo");
+    expect(packed).toContain("- done reading");
+    expect(packed).toContain("Verify command:\nbun run typecheck");
+    expect(packed).toContain("Task:\nFix foo");
+    expect(packed.length).toBeLessThanOrEqual(6_200);
+
+    expect(contextPackTask([], "alone")).toBe("alone");
+
+    const hugeBranch = [
+      message("u_big", null, { role: "user", content: "g".repeat(2_000) }),
+      ...Array.from({ length: 10 }, (_, idx) =>
+        message(`a_${idx}`, "u_big", { role: "assistant", content: [{ type: "text", text: `c${idx}:${"z".repeat(2_000)}` }] }),
+      ),
+    ];
+    const bounded = contextPackTask(hugeBranch, "t");
+    const blockMatch = bounded.match(/<context-pack>[\s\S]*<\/context-pack>/);
+    expect(blockMatch).toBeTruthy();
+    expect(blockMatch![0].length).toBeLessThanOrEqual(6_000);
+
+    const daemonPacked = contextPackFromDaemonEntries(
+      [
+        {
+          model: [
+            { role: "user", content: "Daemon goal" },
+            { role: "assistant", content: [{ type: "toolCall", id: "1", name: "edit", arguments: { path: "src/a.ts" } }, { type: "text", text: "Updated src/a.ts" }] },
+          ],
+        },
+      ],
+      "Run verify",
+    );
+    expect(daemonPacked).toContain("Goal:\nDaemon goal");
+    expect(daemonPacked).toContain("- src/a.ts");
+    expect(daemonPacked).toContain("- Updated src/a.ts");
   });
 
   it("materializes a fork session without the dangling outer call", () => {
@@ -640,6 +705,35 @@ describe("agents provider seeds and confinement", () => {
       .rejects.toThrow(/requires a Pi session/);
     await expect(provider.invoke("spawn", { task: "x", seed: "branch", residency: "durable" }, context(callerBranch())))
       .rejects.toThrow(/unavailable for durable agents/);
+    const durableRequests: AgentRunRequest[] = [];
+    const durableManager = {
+      ...createProvider().provider.manager,
+      forwardedTraceContext: () => undefined,
+    } as unknown as AgentManager;
+    const durableResidency = {
+      spawnAgent: async (request: AgentRunRequest) => {
+        durableRequests.push(request);
+        return { id: "child", name: "child", status: "running", runner: "pi-durable", transport: "process", cwd: "/" };
+      },
+    } as unknown as ResidencyClient;
+    const durableProvider = new AgentsProvider(
+      durableManager,
+      {} as ActorManager,
+      {} as GlobalActorRegistry,
+      {} as FabricMainAgentTarget,
+      { scheduleRefresh() {}, self: () => ({ id: "self" }) } as unknown as FabricParticipantSource,
+      undefined,
+      {} as LifecycleBroker,
+      () => true,
+      durableResidency,
+    );
+    await durableProvider.invoke(
+      "spawn",
+      { task: "Do durable", runner: "pi-durable", residency: "durable", seed: "context-pack" },
+      context(callerBranch()),
+    );
+    expect(durableRequests[0]!.task).toContain("<context-pack>");
+    expect(durableRequests[0]!.task).toContain("Task:\nDo durable");
     expect(requests).toEqual([]);
   });
 

@@ -57,7 +57,12 @@ import {
 } from "../agents/manager.js";
 import { assertAgentWaitTimeoutMs, MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
 import { checkedHandoffCompaction } from "../agents/handoff.js";
-import { checkedSeed, completedBranchPrefix, snippetTask } from "../agents/fork-seed.js";
+import {
+  checkedSeed,
+  completedBranchPrefix,
+  contextPackTask,
+  snippetTask,
+} from "../agents/fork-seed.js";
 import { readAgentLineage } from "../agents/child-env.js";
 import { childScope, sessionScope } from "../scope.js";
 import { withInheritedSessionPins } from "../agents/session-pins.js";
@@ -1139,22 +1144,58 @@ export class AgentsProvider implements FabricProvider {
       }
       case "diff": {
         const id = String(args.id);
-        return this.manager.diffWorktree(id, {
+        const diffOptions = {
           ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
           ...(Array.isArray(args.files) ? { files: args.files as string[] } : {}),
-        });
+        };
+        if (this.manager.worktreeLease(id)) {
+          return this.manager.diffWorktree(id, diffOptions);
+        }
+        try {
+          const { FabricDaemonClient } = await import("../daemon/client.js");
+          const client = await FabricDaemonClient.connectExisting();
+          if (client) {
+            try {
+              return await client.diffConversation(id, diffOptions);
+            } finally {
+              client.close();
+            }
+          }
+        } catch {
+          // Fall back to local manager error when daemon has no matching worktree.
+        }
+        return this.manager.diffWorktree(id, diffOptions);
       }
       case "merge": {
         const id = String(args.id);
-        return this.manager.mergeWorktree(id, {
+        const mergeOptions = {
           ...(args.strategy === "ff-only" || args.strategy === "merge" || args.strategy === "squash"
-            ? { strategy: args.strategy }
+            ? { strategy: args.strategy as "ff-only" | "merge" | "squash" }
             : {}),
           ...(typeof args.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+          ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
+          ...(typeof args.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: args.parkOnDirtyParent } : {}),
           ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
           ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
           ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
-        });
+        };
+        if (this.manager.worktreeLease(id)) {
+          return this.manager.mergeWorktree(id, mergeOptions);
+        }
+        try {
+          const { FabricDaemonClient } = await import("../daemon/client.js");
+          const client = await FabricDaemonClient.connectExisting();
+          if (client) {
+            try {
+              return await client.mergeConversation(id, mergeOptions);
+            } finally {
+              client.close();
+            }
+          }
+        } catch {
+          // Fall back to local manager error when daemon has no matching worktree.
+        }
+        return this.manager.mergeWorktree(id, mergeOptions);
       }
       case "create": {
         await this.manager.ensureRunnerModules?.(
@@ -1963,8 +2004,20 @@ export class AgentsProvider implements FabricProvider {
     const branch = session?.getBranch?.();
     if (!session || !branch) throw new Error(`seed: "${seed}" requires a Pi session`);
     if (seed === "snippet") return { ...request, task: snippetTask(branch, seedMessages, request.task) };
+    if (seed === "context-pack") {
+      const verifyCommand =
+        typeof args.verify === "string"
+          ? args.verify
+          : typeof args.verify === "object" && args.verify !== null && typeof (args.verify as { command?: unknown }).command === "string"
+            ? (args.verify as { command: string }).command
+            : undefined;
+      return {
+        ...request,
+        task: contextPackTask(branch, request.task, verifyCommand ? { verifyCommand } : undefined),
+      };
+    }
     if (request.residency === "durable") {
-      throw new Error('seed: "branch" is unavailable for durable agents; use seed: "snippet"');
+      throw new Error('seed: "branch" is unavailable for durable agents; use seed: "snippet" or "context-pack"');
     }
     const model = context.extensionContext.model;
     const sourceSessionFile = session.getSessionFile?.();

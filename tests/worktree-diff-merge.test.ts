@@ -158,4 +158,39 @@ describe("WorktreeManager diff and merge", () => {
     expect(git(root, "log", "-1", "--pretty=%s").trim()).toBe("feat: squash worker output");
     expect(fs.readFileSync(path.join(root, "c.txt"), "utf8")).toBe("extra file\n");
   });
+
+  it("auto-commits dirty worktrees, parks cleanly when parent has tracked edits, and serializes concurrent merges", async () => {
+    const root = createRepo();
+    const manager = new WorktreeManager();
+
+    const id1 = "auto0000111122223333444455556666";
+    const lease1 = await manager.create(id1, root, "auto-worker-1");
+    fs.writeFileSync(path.join(lease1.path, "a.txt"), "one\nauto-one\n");
+    fs.writeFileSync(path.join(lease1.path, "extra1.txt"), "added-one\n");
+
+    const id2 = "auto0000777788889999aaaabbbbcccc";
+    const lease2 = await manager.create(id2, root, "auto-worker-2");
+    fs.writeFileSync(path.join(lease2.path, "b.txt"), "beta-two\n");
+
+    fs.writeFileSync(path.join(root, "a.txt"), "user uncommitted edit\n");
+    const parked = await manager.merge(id1, { autoCommit: true, parkOnDirtyParent: true });
+    expect(parked.merged).toBe(false);
+    expect(parked.parked).toBe(true);
+    expect(parked.parkReason).toBe("dirty_parent");
+    expect(parked.committed).toBe(true);
+    expect(parked.commitSha).toBeTruthy();
+    expect(parked.patch).toContain("+auto-one");
+    expect(fs.readFileSync(path.join(root, "a.txt"), "utf8")).toBe("user uncommitted edit\n");
+
+    git(root, "checkout", "--", "a.txt");
+    const [res1, res2] = await Promise.all([
+      manager.merge(id1, { autoCommit: true, cleanup: true, deleteBranch: true }),
+      manager.merge(id2, { autoCommit: true, cleanup: true, deleteBranch: true }),
+    ]);
+    expect(res1).toMatchObject({ merged: true, cleanedUp: true });
+    expect(res2).toMatchObject({ merged: true, committed: true, cleanedUp: true });
+    expect(fs.readFileSync(path.join(root, "a.txt"), "utf8")).toBe("one\nauto-one\n");
+    expect(fs.readFileSync(path.join(root, "extra1.txt"), "utf8")).toBe("added-one\n");
+    expect(fs.readFileSync(path.join(root, "b.txt"), "utf8")).toBe("beta-two\n");
+  });
 });

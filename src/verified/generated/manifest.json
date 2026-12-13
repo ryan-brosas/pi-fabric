@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "3807e1ef1fd9d7e6505ff7c49d7565383f3811eacb072eb9d074046c7402025d",
+    "proofs/daemon.ts": "d506e89821b202a26c1b9563b161520e6d73d2b416d83162b5f5cf4f39f5b431",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "d8dee27db20168b67d1d5d20ad28ce56d5ea2ae348c587a99697bbb904b4939a",
     "src/verified/generated/prompt-guidance.js": "f5765ca10ccd313937478ddaa53bf9a3e02d67c1d3324f1e7d8ad638500f8965",
     "src/verified/generated/prompt-guidance.d.ts": "892f1ab25e27538c688759b3c3f8fce2f11c9aa7c707824a678a48f7b57083c3",
-    "src/verified/generated/daemon.js": "e6ced8d2edb49a0c7e4ea6cc0bd18d7b0c6a0be063d50e0bbc6b3bc025c079d6",
-    "src/verified/generated/daemon.d.ts": "b3508ffb7d18b75cd74dbc73e0859b842fc8b2cb7ff14f207fc8e69d631def25"
+    "src/verified/generated/daemon.js": "de610346092925f5bc94398e9cb2e0f87eb7142ba60a74d2d04c68fe484195f2",
+    "src/verified/generated/daemon.d.ts": "d84b7c371d6c6e38f2d00315d439e16b98d649e26030ad46120eaac8d5cb8013"
   },
   "claims": {
     "policy": [
@@ -212,7 +212,15 @@
       "daemonExtensionBridge: ext_bridge_runtime_scoped: legacy runtime-hook or custom-tool extensions use the per-conversation scoped bridge",
       "daemonExtensionBridge: ext_bridge_fallback_exact: requiresFallback holds if and only if disposition is RequireIsolatedWorker",
       "daemonUiPromptStep: ui_prompt_headless_never_parks: Request from None without an interactive client immediately aborts to Cancelled; ui_prompt_interactive_dispatches: Request from None with an interactive client transitions to Pending with Dispatch; ui_prompt_answer_requires_owner: Answer moves Pending to Resolved with Complete iff clientMatches, and is a Noop otherwise; ui_prompt_owner_disconnect_aborts: ClientDisconnect moves Pending to Cancelled with Abort iff clientMatches; ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort iff clientMatches, and is a Noop otherwise; ui_prompt_timeout_aborts_pending: Timeout moves Pending to Cancelled with Abort and is a Noop otherwise; ui_prompt_terminal_final: once Resolved or Cancelled, no event changes phase or fires a non-Noop action",
-      "daemonFactoryJobStep: job_attempts_bounded: attempts never exceed maxAttempts when positive and Claimed, Running, and RetryWait keep attempts < maxAttempts; job_claim_requires_queued_and_budget: Claim moves Queued to Claimed only when attempts < maxAttempts and is Noop from DeadLetter; job_start_requires_claimed: Start moves Claimed to Running with Dispatch and is Noop otherwise; job_complete_requires_running: Complete moves Running to Completed with RecordComplete and is Noop otherwise; job_fail_routes_by_max_attempts: Fail increments attempts and moves inflight jobs to RetryWait iff attempts + 1 < maxAttempts else DeadLetter; job_recover_advances_attempts_and_routes: Recover increments attempts and moves inflight jobs to RetryWait or DeadLetter by maxAttempts; job_terminal_final: once Completed, DeadLetter, or Cancelled, no event changes state or attempts"
+      "daemonFactoryJobStep: job_attempts_bounded: attempts never exceed maxAttempts when positive and Claimed, Running, and RetryWait keep attempts < maxAttempts; job_claim_requires_queued_and_budget: Claim moves Queued to Claimed only when attempts < maxAttempts and is Noop from DeadLetter; job_start_requires_claimed: Start moves Claimed to Running with Dispatch and is Noop otherwise; job_complete_requires_running: Complete moves Running to Completed with RecordComplete and is Noop otherwise; job_fail_routes_by_max_attempts: Fail increments attempts and moves inflight jobs to RetryWait iff attempts + 1 < maxAttempts else DeadLetter; job_recover_advances_attempts_and_routes: Recover increments attempts and moves inflight jobs to RetryWait or DeadLetter by maxAttempts; job_terminal_final: once Completed, DeadLetter, or Cancelled, no event changes state or attempts",
+      "daemonVerifyGateStep: verify_fix_rounds_bounded: fixRounds never exceeds maxFixRounds; verify_no_gate_passes_immediately: Idle transitions to Passed with SettlePass when hasVerify is false, or Verifying when true; verify_pass_settles_pass: Verifying with passed moves to Passed with SettlePass; verify_fail_within_cap_dispatches_fix: failing verify with remaining fixRounds enters Repairing, increments fixRounds, and emits DispatchFix; verify_fail_at_cap_settles_fail: failing verify at maxFixRounds enters Failed with SettleFail; verify_repair_returns_to_verifying: RepairDone moves Repairing back to Verifying without changing fixRounds; verify_terminal_final: once Passed or Failed, no event changes phase or fixRounds",
+      "daemonMergeQueueDecision: merge_missing_lease_rejected: absent lease always yields RejectMissingLease",
+      "daemonMergeQueueDecision: merge_dirty_worktree_requires_autocommit: dirty worktree without autoCommit never settles or merges",
+      "daemonMergeQueueDecision: merge_diverged_parks: ff-only divergence parks before dryRun or merge when worktree is clean or autoCommitted",
+      "daemonMergeQueueDecision: merge_conflicts_never_ready: merge conflicts always yield ParkConflicts when admitted past diverged check",
+      "daemonMergeQueueDecision: merge_dry_run_safe: clean or autoCommit dryRun without divergence/conflicts returns DryRunOk even on dirty parent",
+      "daemonMergeQueueDecision: merge_dirty_parent_parks: uncommitted tracked edits in parent always yield ParkParentDirty before merging",
+      "daemonMergeQueueDecision: merge_clean_ready: clean non-conflicting state yields AutoCommitThenMerge iff worktreeDirty else MergeReady"
     ]
   }
 }

@@ -145,6 +145,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       status,
       output: settled?.error ?? settled?.text ?? summary.lastError ?? "",
       ...(settled?.structured !== undefined ? { structured: settled.structured } : {}),
+      ...(settled?.pipeline ? { pipeline: settled.pipeline } : {}),
     });
     return true;
   };
@@ -288,6 +289,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         reporter.finish({
           status: ev.reason === "aborted" ? "stopped" : "failed",
           output: ev.error,
+          ...(ev.pipeline ? { pipeline: ev.pipeline } : {}),
         });
         return;
       }
@@ -295,6 +297,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         status: ev.status === "done" ? "completed" : ev.reason === "aborted" ? "stopped" : "failed",
         output: ev.text ?? "",
         ...(ev.structured !== undefined ? { structured: ev.structured } : {}),
+        ...(ev.pipeline ? { pipeline: ev.pipeline } : {}),
       });
     };
 
@@ -425,6 +428,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         content,
         requestId: locator.requestId,
         ...(context.schema ? { schema: context.schema } : {}),
+        ...(context.verify !== undefined ? { verify: context.verify } : {}),
       });
       active.submissionId = submitted.submissionId;
     },

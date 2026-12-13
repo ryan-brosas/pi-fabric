@@ -157,6 +157,13 @@ const normalizePayload = (params: DaemonFactoryEnqueueParams): Record<string, un
   if (params.systemPrompt !== undefined && payload.systemPrompt === undefined) payload.systemPrompt = params.systemPrompt;
   if (params.maxTurns !== undefined && payload.maxTurns === undefined) payload.maxTurns = params.maxTurns;
   if (params.name !== undefined && payload.name === undefined) payload.name = params.name;
+  if (params.worktree !== undefined && payload.worktree === undefined) payload.worktree = params.worktree;
+  if (params.worktreeSetup !== undefined && payload.worktreeSetup === undefined) payload.worktreeSetup = params.worktreeSetup;
+  if (params.verify !== undefined && payload.verify === undefined) payload.verify = params.verify;
+  if (params.autoCommit !== undefined && payload.autoCommit === undefined) payload.autoCommit = params.autoCommit;
+  if (params.autoMerge !== undefined && payload.autoMerge === undefined) payload.autoMerge = params.autoMerge;
+  if (params.commitMessage !== undefined && payload.commitMessage === undefined) payload.commitMessage = params.commitMessage;
+  if (params.seed !== undefined && payload.seed === undefined) payload.seed = params.seed;
   return payload;
 };
 
