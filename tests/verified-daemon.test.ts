@@ -98,6 +98,8 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     // Auto mode without autoStart requires a live daemon owner.
     expect(decideSharedDaemonEligibility({ ...base, autoStart: false, liveOwnerPresent: false }).useSharedDaemon).toBe(false);
     expect(decideSharedDaemonEligibility({ ...base, autoStart: false, liveOwnerPresent: true }).useSharedDaemon).toBe(true);
+    // Auto mode admits child skills when all other guards hold.
+    expect(decideSharedDaemonEligibility({ ...base, hasChildSkills: true }).useSharedDaemon).toBe(true);
   });
 
   it("enforces shard routing bounds, softLimit pressure, and fails closed on invalid inputs", () => {
@@ -160,6 +162,16 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
         maxShards: 0,
         openShards: 0,
         softLimit: 10,
+        leastLoadedShard: 0,
+        leastLoadedCount: 0,
+      }).valid,
+    ).toBe(false);
+    expect(
+      decideDaemonShardRoute({
+        maxShards: Number.NaN,
+        openShards: 1,
+        softLimit: 10,
+        requestedShard: -1,
         leastLoadedShard: 0,
         leastLoadedCount: 0,
       }).valid,
@@ -268,8 +280,12 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
       action: "Dispatch",
     });
 
-    // Mismatched client cannot hijack Answer or ClientDisconnect.
+    // Mismatched client cannot hijack Answer, Cancel, or ClientDisconnect.
     expect(stepDaemonUiPrompt("Pending", { type: "Answer", clientMatches: false })).toEqual({
+      phase: "Pending",
+      action: "Noop",
+    });
+    expect(stepDaemonUiPrompt("Pending", { type: "Cancel", clientMatches: false })).toEqual({
       phase: "Pending",
       action: "Noop",
     });
@@ -281,7 +297,7 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     // Owner Answer resolves and terminal state rejects any further events.
     const resolved = stepDaemonUiPrompt("Pending", { type: "Answer", clientMatches: true });
     expect(resolved).toEqual({ phase: "Resolved", action: "Complete" });
-    expect(stepDaemonUiPrompt(resolved.phase, { type: "Cancel" })).toEqual({ phase: "Resolved", action: "Noop" });
+    expect(stepDaemonUiPrompt(resolved.phase, { type: "Cancel", clientMatches: true })).toEqual({ phase: "Resolved", action: "Noop" });
     expect(stepDaemonUiPrompt(resolved.phase, { type: "ClientDisconnect", clientMatches: true })).toEqual({
       phase: "Resolved",
       action: "Noop",
@@ -295,7 +311,7 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
       action: "Noop",
     });
     expect(stepDaemonUiPrompt("Pending", { type: "Timeout" })).toEqual({ phase: "Cancelled", action: "Abort" });
-    expect(stepDaemonUiPrompt("Pending", { type: "Cancel" })).toEqual({ phase: "Cancelled", action: "Abort" });
+    expect(stepDaemonUiPrompt("Pending", { type: "Cancel", clientMatches: true })).toEqual({ phase: "Cancelled", action: "Abort" });
   });
 
   it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {

@@ -126,6 +126,7 @@ import {
   clearOwnedBudgetEnv,
   initBudgetLedger,
   readBudgetLedger,
+  readBudgetLedgerStrict,
   readBudgetLedgerDetailed,
 } from "./budget-ledger.js";
 import type { BudgetLedgerDetail } from "./budget-ledger.js";
@@ -1299,7 +1300,7 @@ export class AgentManager {
     }
     const checkBudget = () => {
       if (!this.#budget) return;
-      const spent = readBudgetLedger(this.#budget.file).cost;
+      const spent = readBudgetLedgerStrict(this.#budget.file).cost;
       if (!budgetAdmits(spent, this.#budget.budget)) {
         throw new Error(
           `Fabric recursion budget exceeded: spent $${spent.toFixed(6)} of $${this.#budget.budget.toFixed(6)}. Increase agents.budgetUsd or simplify the task.`,
@@ -1497,6 +1498,9 @@ export class AgentManager {
         ...(request.actorId ? { actorId: request.actorId } : {}),
         ...(request.actorName ? { actorName: request.actorName } : {}),
         ...(scope ? { scope } : {}),
+        ...(request.childSkills
+          ? { childSkills: { catalog: request.childSkills.catalog, noSkills: true } }
+          : {}),
       };
       let activeHostedAdapter = hostedAdapter;
       if (!activeHostedAdapter && runner === "pi-durable") {

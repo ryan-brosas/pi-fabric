@@ -97,6 +97,119 @@ describe("Shared daemon eligibility matrix", () => {
     );
     expect(hasThirdPartyPiExtensions(project, agentDir)).toBe(false);
     expect(shouldUseSharedDaemon(baseInput())).toBe(true);
+    expect(shouldUseSharedDaemon(baseInput({ hasChildSkills: true }))).toBe(true);
+  });
+
+  it("renders curated childSkills in the warm daemon prompt section and omits them when empty", async () => {
+    const root = makeTempDir("pf-daemon-skills-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    const runsDir = path.join(root, "runs");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+
+    const skillDir = path.join(root, "skills", "writing");
+    fs.mkdirSync(skillDir, { recursive: true });
+    const skillPath = path.join(skillDir, "SKILL.md");
+    fs.writeFileSync(skillPath, "---\nname: writing\ndescription: Clear & concise <prose>\n---\n\nWrite clearly.\n");
+
+    const seenSystemPrompts: string[] = [];
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 10 }, () => (ctx) => {
+        const systemText = ctx.messages
+          .filter((m) => m.role === "system")
+          .flatMap((m) => {
+            const parts: string[] = [];
+            if (typeof m.content === "string") parts.push(m.content);
+            else if (Array.isArray(m.content)) parts.push(...m.content.map((b) => b.text));
+            if (m.sections) {
+              for (const value of Object.values(m.sections)) {
+                if (typeof value === "string") parts.push(value);
+              }
+            }
+            return parts;
+          })
+          .join("\n");
+        seenSystemPrompts.push(systemText);
+        return fauxAssistantMessage("ok");
+      }),
+    );
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "skilltest01",
+      maxShards: 1,
+      idleExitMs: 60_000,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "test",
+          name: "Offline Test",
+          key: "offline/test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "skilltest01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    await client!.createConversation({
+      id: "with-skills",
+      kind: "agent",
+      cwd: workDir,
+      fullCodeMode: false,
+      piExtensionsEnabled: false,
+      childSkills: { catalog: [skillPath], noSkills: true },
+    });
+    await client!.submit({ conversationId: "with-skills", content: "hi" });
+    await vi.waitFor(async () => expect((await client!.getConversation("with-skills")).status).toBe("completed"), {
+      timeout: 10_000,
+    });
+
+    await client!.createConversation({
+      id: "no-skills",
+      kind: "agent",
+      cwd: workDir,
+      fullCodeMode: false,
+      piExtensionsEnabled: false,
+      childSkills: { catalog: [], noSkills: true },
+    });
+    await client!.submit({ conversationId: "no-skills", content: "hi" });
+    await vi.waitFor(async () => expect((await client!.getConversation("no-skills")).status).toBe("completed"), {
+      timeout: 10_000,
+    });
+
+    expect(seenSystemPrompts).toHaveLength(2);
+    expect(seenSystemPrompts[0]).toContain("<available_skills>");
+    expect(seenSystemPrompts[0]).toContain("<name>writing</name>");
+    expect(seenSystemPrompts[0]).toContain("<description>Clear &amp; concise &lt;prose&gt;</description>");
+    expect(seenSystemPrompts[0]).toContain(`<location>${skillPath}</location>`);
+    expect(seenSystemPrompts[1]).not.toContain("<available_skills>");
   });
 });
 

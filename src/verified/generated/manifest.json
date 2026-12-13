@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "b87515a1cf67e49366828a0524103a1d230197be5e6b238605e5f898fbad470a",
+    "proofs/daemon.ts": "e5436a990edce2beb4defbc8fca2ffab2cc6a7ebd6cdfade8653690f056faafd",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,7 +52,7 @@
     "src/verified/generated/actor-name.d.ts": "d8dee27db20168b67d1d5d20ad28ce56d5ea2ae348c587a99697bbb904b4939a",
     "src/verified/generated/prompt-guidance.js": "f5765ca10ccd313937478ddaa53bf9a3e02d67c1d3324f1e7d8ad638500f8965",
     "src/verified/generated/prompt-guidance.d.ts": "892f1ab25e27538c688759b3c3f8fce2f11c9aa7c707824a678a48f7b57083c3",
-    "src/verified/generated/daemon.js": "cdb668707342a99f581810304b83f1b132669f839532ddd17e8d95e024c9352a",
+    "src/verified/generated/daemon.js": "20643bb72cbdaec7c889060b4a34b5be35f209ce919e2400b021f1b25f16de3b",
     "src/verified/generated/daemon.d.ts": "ef6c251e7154692c6cd2c65915015578b19891900072a2491de46a88ea0a4410"
   },
   "claims": {
@@ -181,7 +181,8 @@
       "daemonEligibility: eligibility_runner_and_transport_required: shared daemon requires pi-durable runner and an eligible transport",
       "daemonEligibility: eligibility_off_always_denies: effective mode off always disables shared daemon",
       "daemonEligibility: eligibility_auto_third_party_safe: auto mode falls back when third-party Pi extensions are active",
-      "daemonEligibility: eligibility_auto_legacy_flags_safe: auto mode falls back when legacy worker-only flags or skills/pins are set",
+      "daemonEligibility: eligibility_auto_legacy_flags_safe: auto mode falls back when legacy worker-only flags or pins are set",
+      "daemonEligibility: eligibility_auto_child_skills_admitted: auto mode admits child skills when all other guards hold",
       "daemonEligibility: eligibility_auto_liveness_required: auto mode without autoStart refuses when no live daemon owner exists",
       "daemonEligibility: eligibility_always_complete: always mode admits every pi-durable request meeting hard guards",
       "daemonEligibility: eligibility_auto_complete: auto mode admits every eligible request with autoStart or a live daemon",
@@ -209,7 +210,7 @@
       "daemonExtensionBridge: ext_bridge_provider_only_shared: provider-only legacy extensions share once per shard when bridging is enabled",
       "daemonExtensionBridge: ext_bridge_runtime_scoped: legacy runtime-hook or custom-tool extensions use the per-conversation scoped bridge",
       "daemonExtensionBridge: ext_bridge_fallback_exact: requiresFallback holds if and only if disposition is RequireIsolatedWorker",
-      "daemonUiPromptStep: ui_prompt_headless_never_parks: Request from None without an interactive client immediately aborts to Cancelled; ui_prompt_interactive_dispatches: Request from None with an interactive client transitions to Pending with Dispatch; ui_prompt_answer_requires_owner: Answer moves Pending to Resolved with Complete iff clientMatches, and is a Noop otherwise; ui_prompt_owner_disconnect_aborts: ClientDisconnect moves Pending to Cancelled with Abort iff clientMatches; ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort and is a Noop otherwise; ui_prompt_timeout_aborts_pending: Timeout moves Pending to Cancelled with Abort and is a Noop otherwise; ui_prompt_terminal_final: once Resolved or Cancelled, no event changes phase or fires a non-Noop action"
+      "daemonUiPromptStep: ui_prompt_headless_never_parks: Request from None without an interactive client immediately aborts to Cancelled; ui_prompt_interactive_dispatches: Request from None with an interactive client transitions to Pending with Dispatch; ui_prompt_answer_requires_owner: Answer moves Pending to Resolved with Complete iff clientMatches, and is a Noop otherwise; ui_prompt_owner_disconnect_aborts: ClientDisconnect moves Pending to Cancelled with Abort iff clientMatches; ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort iff clientMatches, and is a Noop otherwise; ui_prompt_timeout_aborts_pending: Timeout moves Pending to Cancelled with Abort and is a Noop otherwise; ui_prompt_terminal_final: once Resolved or Cancelled, no event changes phase or fires a non-Noop action"
     ]
   }
 }

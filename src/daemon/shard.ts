@@ -971,6 +971,14 @@ export class DaemonShard {
       piExtensionsEnabled,
       ...(params.scope ? { scope: params.scope } : {}),
       ...(params.lineage ? { lineage: params.lineage } : {}),
+      ...(params.childSkills
+        ? {
+            childSkills: {
+              catalog: [...params.childSkills.catalog],
+              ...(params.childSkills.noSkills ? { noSkills: true } : {}),
+            },
+          }
+        : {}),
       ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
       ...(params.appendSystemPrompt ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
       ...(params.schema ? { schema: params.schema } : {}),

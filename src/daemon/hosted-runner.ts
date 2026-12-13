@@ -409,6 +409,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         ...(options.maxTurnsPerChild && options.maxTurnsPerChild > 0 ? { maxTurns: options.maxTurnsPerChild } : {}),
         ...(context.writePolicy ? { writePolicy: context.writePolicy } : {}),
         ...(context.scope ? { scope: context.scope } : {}),
+        ...(context.childSkills ? { childSkills: { catalog: [...context.childSkills.catalog], ...(context.childSkills.noSkills ? { noSkills: true } : {}) } } : {}),
         lineage: context.lineage,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(seedMessages ? { seedMessages } : {}),

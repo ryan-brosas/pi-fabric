@@ -43,6 +43,7 @@ export interface DaemonConversationMeta {
   piExtensionsEnabled?: boolean;
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
+  childSkills?: { catalog: string[]; noSkills?: boolean };
   systemPrompt?: string;
   appendSystemPrompt?: string;
   schema?: Record<string, unknown>;
@@ -129,6 +130,79 @@ function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: st
   return results;
 }
 
+/** Escape XML character data inside generated `<available_skills>` blocks. */
+function escapeSkillXml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+/** Extract frontmatter `name` and `description` from a SKILL.md file without external YAML deps. */
+function parseSkillFrontmatter(content: string): { name?: string; description?: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!match?.[1]) return {};
+  let name: string | undefined;
+  let description: string | undefined;
+  const lines = match[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1]!;
+    let rawValue = kv[2]!.trim();
+    if ((rawValue === "|" || rawValue === ">" || rawValue === "|-" || rawValue === ">-") && i + 1 < lines.length) {
+      const blockLines: string[] = [];
+      let j = i + 1;
+      while (j < lines.length && (/^\s+/.test(lines[j]!) || lines[j]!.trim() === "")) {
+        blockLines.push(lines[j]!.trim());
+        j += 1;
+      }
+      rawValue = blockLines.filter(Boolean).join(" ").trim();
+      i = j - 1;
+    } else if (
+      (rawValue.startsWith('"') && rawValue.endsWith('"')) ||
+      (rawValue.startsWith("'") && rawValue.endsWith("'"))
+    ) {
+      rawValue = rawValue.slice(1, -1);
+    }
+    if (key === "name" && rawValue) name = rawValue;
+    else if (key === "description" && rawValue) description = rawValue;
+  }
+  return { ...(name ? { name } : {}), ...(description ? { description } : {}) };
+}
+
+/** Format explicit child skill catalog into `<available_skills>` section XML. */
+function formatChildSkillsSection(catalog: readonly string[]): string | undefined {
+  const entries: Array<{ name: string; description: string; location: string }> = [];
+  for (const filePath of catalog) {
+    let source: string;
+    try {
+      source = fs.readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    const meta = parseSkillFrontmatter(source);
+    const name = meta.name || path.basename(path.dirname(filePath)) || path.basename(filePath, ".md");
+    entries.push({
+      name,
+      description: meta.description ?? "",
+      location: filePath,
+    });
+  }
+  if (entries.length === 0) return undefined;
+  const lines = ["<available_skills>"];
+  for (const entry of entries) {
+    lines.push("  <skill>");
+    lines.push(`    <name>${escapeSkillXml(entry.name)}</name>`);
+    if (entry.description) lines.push(`    <description>${escapeSkillXml(entry.description)}</description>`);
+    lines.push(`    <location>${escapeSkillXml(entry.location)}</location>`);
+    lines.push("  </skill>");
+  }
+  lines.push("</available_skills>");
+  return lines.join("\n");
+}
+
 export interface PolicyExtensionCallbacks {
   onApprovalRequested?: (approval: DaemonPendingApproval) => void;
   workspaceCache?: DaemonWorkspaceCache;
@@ -171,6 +245,11 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
         const files = loadProjectContextFiles(cwd, meta.projectRoot);
         if (files.length === 0) return undefined;
         return files.map((file) => `## ${file.path}\n\n${file.content}`).join("\n\n");
+      }),
+      section("skills", async (input, context) => {
+        const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
+        if (!meta?.childSkills || meta.childSkills.catalog.length === 0) return undefined;
+        return formatChildSkillsSection(meta.childSkills.catalog);
       }),
     ],
     hooks: [

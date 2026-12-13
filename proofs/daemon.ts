@@ -51,6 +51,7 @@ export type DaemonBug =
   | "legacy recovery flag ignored"
   | "autoStart false without live owner admitted"
   | "auto refuses eligible"
+  | "auto refuses childSkills"
   // Extension bridge classification
   | "bridge ignores loadFailed"
   | "bridge double-loads fabric"
@@ -84,6 +85,7 @@ export type DaemonBug =
   // UI prompt lifecycle statechart
   | "ui prompt parks headless"
   | "ui prompt wrong client answers"
+  | "ui prompt wrong client cancels"
   | "ui prompt disconnect hangs"
   | "ui prompt answer reopens cancelled"
   | "ui prompt timeout ignored";
@@ -300,6 +302,10 @@ export const uiPromptChart = (bug?: DaemonBug) => {
     .on("Cancel", {
       from: "Pending",
       to: "Cancelled",
+      when: ({ clientMatches }) =>
+        bug === "ui prompt wrong client cancels"
+          ? clientMatches.or(clientMatches.not())
+          : clientMatches,
       set: () => ({ action: "Abort" as const }),
     })
     .on("ClientDisconnect", {
@@ -369,7 +375,7 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
       const autoGuards = all(
         bug === "legacy recovery flag ignored" ? e.transportEligible : e.durableWorkerRecovery.not(),
         e.durableWorkerSession.not(),
-        e.hasChildSkills.not(),
+        bug === "auto refuses childSkills" ? e.hasChildSkills.not() : e.transportEligible,
         e.hasSessionPins.not(),
         bug === "third-party extension ignored"
           ? e.transportEligible
@@ -552,7 +558,6 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
     all(
       e.durableWorkerRecovery.not(),
       e.durableWorkerSession.not(),
-      e.hasChildSkills.not(),
       e.hasSessionPins.not(),
       e.extensionsEnabled.and(e.hasThirdPartyExtensions).not(),
       e.autoStart.or(e.liveOwnerPresent),
@@ -601,12 +606,17 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           (o) => o.useSharedDaemon.not(),
         ),
         eligibility.law(
-          "eligibility_auto_legacy_flags_safe: auto mode falls back when legacy worker-only flags or skills/pins are set",
+          "eligibility_auto_legacy_flags_safe: auto mode falls back when legacy worker-only flags or pins are set",
           (e) =>
             expectedEffectiveMode(e.configuredMode, e.envOverride)
               .eq(MODE_AUTO)
-              .and(e.durableWorkerRecovery.or(e.durableWorkerSession, e.hasChildSkills, e.hasSessionPins)),
+              .and(e.durableWorkerRecovery.or(e.durableWorkerSession, e.hasSessionPins)),
           (o) => o.useSharedDaemon.not(),
+        ),
+        eligibility.law(
+          "eligibility_auto_child_skills_admitted: auto mode admits child skills when all other guards hold",
+          (e) => all(expectedEffectiveMode(e.configuredMode, e.envOverride).eq(MODE_AUTO), hardGuardsSpec(e), autoGuardsSpec(e), e.hasChildSkills),
+          (o) => o.useSharedDaemon,
         ),
         eligibility.law(
           "eligibility_auto_liveness_required: auto mode without autoStart refuses when no live daemon owner exists",
@@ -1016,12 +1026,18 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           onUiPrompt("ClientDisconnect"),
         ),
         uiPromptRule.stepLaw(
-          "ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort and is a Noop otherwise",
+          "ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort iff clientMatches, and is a Noop otherwise",
           (b, a) =>
             b.phase
               .eq(UIP_PENDING)
+              .and(b.clientMatches)
               .implies(a.phase.eq(UIP_CANCELLED).and(a.action.eq(UIA_ABORT)))
-              .and(b.phase.ne(UIP_PENDING).implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP)))),
+              .and(
+                b.phase
+                  .ne(UIP_PENDING)
+                  .or(b.clientMatches.not())
+                  .implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP))),
+              ),
           onUiPrompt("Cancel"),
         ),
         uiPromptRule.stepLaw(
@@ -1057,6 +1073,7 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "legacy recovery flag ignored",
   "autoStart false without live owner admitted",
   "auto refuses eligible",
+  "auto refuses childSkills",
   "bridge ignores loadFailed",
   "bridge double-loads fabric",
   "bridge ignores durableExport",
@@ -1084,6 +1101,7 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "connect reopens closing",
   "ui prompt parks headless",
   "ui prompt wrong client answers",
+  "ui prompt wrong client cancels",
   "ui prompt disconnect hangs",
   "ui prompt answer reopens cancelled",
   "ui prompt timeout ignored",

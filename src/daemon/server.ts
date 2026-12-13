@@ -839,20 +839,18 @@ export class FabricDaemonServer {
         leastLoadedShard = id;
       }
     }
-    const normalizedExplicit =
-      explicitShardId !== undefined && Number.isSafeInteger(explicitShardId) && explicitShardId >= 0
-        ? explicitShardId % this.maxShards
-        : undefined;
     const route = decideDaemonShardRoute({
       maxShards: this.maxShards,
       openShards,
       softLimit: this.shardSoftLimit,
-      ...(normalizedExplicit !== undefined ? { requestedShard: normalizedExplicit } : {}),
+      ...(explicitShardId !== undefined ? { requestedShard: explicitShardId } : {}),
       leastLoadedShard,
       leastLoadedCount,
     });
     if (!route.valid) {
-      throw new Error(`Invalid shard route configuration (maxShards=${this.maxShards}, openShards=${openShards})`);
+      throw new Error(
+        `Invalid shard route configuration (maxShards=${this.maxShards}, openShards=${openShards}${explicitShardId !== undefined ? `, requestedShard=${explicitShardId}` : ""})`,
+      );
     }
     const selected = route.selectedShard;
     this.#inFlightCreatesByShard.set(selected, (this.#inFlightCreatesByShard.get(selected) ?? 0) + 1);
@@ -1239,10 +1237,9 @@ export class FabricDaemonServer {
     if (!entry) return false;
     const isCancel = params.cancelled === true;
     const clientMatches = entry.ownerClientId === clientId;
-    if (isCancel && !clientMatches) return false;
     const step = stepDaemonUiPrompt(
       entry.phase,
-      isCancel ? { type: "Cancel" } : { type: "Answer", clientMatches },
+      isCancel ? { type: "Cancel", clientMatches } : { type: "Answer", clientMatches },
     );
     entry.phase = step.phase;
     if (step.action === "Noop") return false;

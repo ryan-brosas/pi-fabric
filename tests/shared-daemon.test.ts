@@ -1067,4 +1067,18 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(db.get("kept-session")?.status).toBe("stopped");
     expect(db.get("kept-actor")?.status).toBe("failed");
   });
+
+  it("rejects out-of-range explicit shardId and oversized HostNdjsonDecoder frames", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    const { client } = await startTestDaemon(offline, { maxShards: 2 });
+    await expect(
+      client.createConversation({ cwd: makeTempDir("pf-bad-shard-"), shardId: 5 }),
+    ).rejects.toThrow(/Invalid shard route/);
+
+    const { HostNdjsonDecoder } = await import("../src/cli/host/protocol.js");
+    const decoder = new HostNdjsonDecoder(16);
+    expect(() => decoder.push(`${JSON.stringify({ type: "ok", pad: "0123456789abcdef" })}\n`)).toThrow(/exceeded 16 bytes/);
+    const decoderPartial = new HostNdjsonDecoder(16);
+    expect(() => decoderPartial.push('{"type":"too_long_partial_line"')).toThrow(/exceeded 16 bytes/);
+  });
 });

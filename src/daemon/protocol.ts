@@ -156,6 +156,7 @@ export interface DaemonCreateConversationParams {
   writePolicy?: FabricWritePolicy;
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
+  childSkills?: { catalog: readonly string[]; noSkills?: boolean };
   approvalMode?: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions (tools/hooks/sections) are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;

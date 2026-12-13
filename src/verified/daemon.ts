@@ -170,11 +170,12 @@ export interface VerifiedShardRouteDecision {
 /** Authoritative compiled shard selection and maxShards bounds decision. */
 export function decideDaemonShardRoute(input: VerifiedShardRouteInput): VerifiedShardRouteDecision {
   const hasRequest = input.requestedShard !== undefined;
+  const safeMaxShards = Number.isSafeInteger(input.maxShards) && input.maxShards >= 0 ? input.maxShards : 0;
   const requestedValid = hasRequest && Number.isSafeInteger(input.requestedShard) && input.requestedShard! >= 0;
   // Invalid negative/NaN explicit requests fail closed as out-of-range (>= maxShards).
-  const encodedRequested = !hasRequest ? 0 : requestedValid ? input.requestedShard! : Math.max(1, input.maxShards);
+  const encodedRequested = !hasRequest ? 0 : requestedValid ? input.requestedShard! : Math.max(1, safeMaxShards);
   const out = shardRoutingMachine.step({}, shardRoutingMachine.init({}), {
-    maxShards: Number.isSafeInteger(input.maxShards) && input.maxShards >= 0 ? input.maxShards : 0,
+    maxShards: safeMaxShards,
     openShards: Number.isSafeInteger(input.openShards) && input.openShards >= 0 ? input.openShards : 0,
     softLimit: Number.isSafeInteger(input.softLimit) && input.softLimit >= 0 ? input.softLimit : 0,
     requestedValid: bit(hasRequest),
@@ -302,9 +303,8 @@ export function stepDaemonIdle(
 
 export type VerifiedUiPromptEvent =
   | { type: "Request"; hasInteractiveClient: boolean }
-  | { type: "Answer"; clientMatches: boolean }
-  | { type: "ClientDisconnect"; clientMatches: boolean }
-  | { type: "Cancel" | "Timeout" };
+  | { type: "Answer" | "Cancel" | "ClientDisconnect"; clientMatches: boolean }
+  | { type: "Timeout" };
 
 export interface VerifiedUiPromptOutcome {
   phase: VerifiedUiPromptPhase;
@@ -326,7 +326,7 @@ export function stepDaemonUiPrompt(
   const next = uiPromptMachine.step({}, state, {
     event: indexOf(VERIFIED_UI_PROMPT_EVENTS, event.type, "ui prompt event"),
     hasInteractiveClient: bit(event.type === "Request" && event.hasInteractiveClient),
-    clientMatches: bit((event.type === "Answer" || event.type === "ClientDisconnect") && event.clientMatches),
+    clientMatches: bit((event.type === "Answer" || event.type === "Cancel" || event.type === "ClientDisconnect") && event.clientMatches),
   }).scalars;
   return {
     phase: nameOf(VERIFIED_UI_PROMPT_PHASES, next.phase, "ui prompt phase"),
