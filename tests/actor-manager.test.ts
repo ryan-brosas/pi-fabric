@@ -2868,4 +2868,70 @@ describe("ActorManager extensions flag (read-only Pi actors)", () => {
       expect(request?.extensions).toBe(false);
       expect(request?.recursive).toBe(false);
     });
+
+    it("defers child actor root dir and mesh monitor when non-persistent and invokes onDeleteActorConversation on remove", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-child-lazy-"));
+      roots.push(root);
+      const actorRoot = path.join(root, "actors");
+      const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100);
+      const agents = new AgentManager(process.cwd(), DEFAULT_FABRIC_CONFIG.agents, {
+        workerPath: path.resolve("tests/fixtures/fake-worker.mjs"),
+        runRoot: path.join(root, "runs"),
+      });
+      agentManagers.push(agents);
+      const tailSpy = vi.spyOn(mesh, "tail");
+      const deletedConvIds: string[] = [];
+
+      const childActors = new ActorManager(
+        "child",
+        { id: "session:child", name: "child", kind: "agent", sessionId: "child" },
+        mesh,
+        { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 },
+        agents,
+        () => {},
+        {
+          actorRoot,
+          persistent: false,
+          relayParticipantSteering: false,
+          onDeleteActorConversation: (actorId) => {
+            deletedConvIds.push(actorId);
+          },
+        },
+      );
+      actorManagers.push(childActors);
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(fs.existsSync(actorRoot)).toBe(false);
+      expect(tailSpy).not.toHaveBeenCalled();
+
+      const created = await childActors.create({ name: "transient", instructions: "Observe." });
+      await childActors.remove(created.id);
+      expect(deletedConvIds).toEqual([created.id]);
+    });
+
+    it("reloads GlobalActorRegistry across writers under lock and preserves pythonRuntime", () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-global-lock-"));
+      roots.push(root);
+      const regA = new GlobalActorRegistry(root, 64 * 1024);
+      const regB = new GlobalActorRegistry(root, 64 * 1024);
+
+      const first = regA.create({
+        name: "py-actor",
+        instructions: "Run python.",
+        kernel: "python",
+        pythonRuntime: "cpython",
+      });
+      expect(first.runner).toBe("pi-durable");
+      expect(first.pythonRuntime).toBe("cpython");
+
+      // regB must reload regA's write under lock instead of clobbering it.
+      const second = regB.create({ name: "second-actor", instructions: "Second." });
+      expect(second.name).toBe("second-actor");
+      expect(regB.resolve(first.id)?.pythonRuntime).toBe("cpython");
+      expect(regA.resolve(second.id)?.id).toBe(second.id);
+
+      const patched = regA.update(first.id, { instructions: "Updated." });
+      expect(patched.pythonRuntime).toBe("cpython");
+      expect(regB.resolve(first.id)?.instructions).toBe("Updated.");
+    });
 });

@@ -20,6 +20,7 @@ import {
   decideDaemonShardRoute,
   decideSharedDaemonEligibility,
   stepDaemonApproval,
+  stepDaemonFactoryJob,
   stepDaemonIdle,
   stepDaemonUiPrompt,
   type VerifiedIdleState,
@@ -225,12 +226,12 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
   });
 
   it("enforces coordinator idle-exit lifecycle statechart invariants", () => {
-    let state: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
+    let state: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
 
     // Client connect prevents idle arming or exit.
     let res = stepDaemonIdle(5_000, state, { type: "ClientConnect" });
     state = res.next;
-    expect(state).toEqual({ phase: "Running", clients: 1, activeRuns: 0, idleSince: 0 });
+    expect(state).toEqual({ phase: "Running", clients: 1, activeRuns: 0, factoryPins: 0, idleSince: 0 });
     res = stepDaemonIdle(5_000, state, { type: "Tick", now: 100_000 });
     expect(res.shouldClose).toBe(false);
     expect(res.next.phase).toBe("Running");
@@ -241,10 +242,18 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     // Extra disconnect never underflows.
     expect(stepDaemonIdle(5_000, state, { type: "ClientDisconnect" }).next.clients).toBe(0);
 
+    // Factory pins prevent idle arming or closing even with zero clients and active runs.
+    state = stepDaemonIdle(5_000, state, { type: "SetFactoryPins", pins: 1 }).next;
+    expect(state.factoryPins).toBe(1);
+    res = stepDaemonIdle(5_000, state, { type: "Tick", now: 100_000 });
+    expect(res.shouldClose).toBe(false);
+    expect(res.next.phase).toBe("Running");
+    state = stepDaemonIdle(5_000, state, { type: "SetFactoryPins", pins: 0 }).next;
+
     res = stepDaemonIdle(5_000, state, { type: "Tick", now: 10_000 });
     state = res.next;
     expect(res.shouldClose).toBe(false);
-    expect(state).toEqual({ phase: "IdleArmed", clients: 0, activeRuns: 0, idleSince: 10_000 });
+    expect(state).toEqual({ phase: "IdleArmed", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 10_000 });
 
     res = stepDaemonIdle(5_000, state, { type: "Tick", now: 14_999 });
     state = res.next;
@@ -262,9 +271,43 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     expect(res.shouldClose).toBe(false);
 
     // idleExitMs == 0 never auto-closes on Tick.
-    const noExit = stepDaemonIdle(0, { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 }, { type: "Tick", now: 999_999 });
+    const noExit = stepDaemonIdle(0, { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 }, { type: "Tick", now: 999_999 });
     expect(noExit.shouldClose).toBe(false);
     expect(noExit.next.phase).toBe("Running");
+  });
+
+  it("enforces durable factory job lifecycle statechart invariants", () => {
+    // Happy path: Queued -> Claimed -> Running -> Completed (terminal).
+    const claimed = stepDaemonFactoryJob(2, { phase: "Queued", attempts: 0 }, { type: "Claim" });
+    expect(claimed).toEqual({ next: { phase: "Claimed", attempts: 0 }, action: "Noop" });
+    const running = stepDaemonFactoryJob(2, claimed.next, { type: "Start" });
+    expect(running).toEqual({ next: { phase: "Running", attempts: 0 }, action: "Dispatch" });
+    const done = stepDaemonFactoryJob(2, running.next, { type: "Complete" });
+    expect(done).toEqual({ next: { phase: "Completed", attempts: 0 }, action: "RecordComplete" });
+    expect(stepDaemonFactoryJob(2, done.next, { type: "Cancel" })).toEqual({
+      next: { phase: "Completed", attempts: 0 },
+      action: "Noop",
+    });
+
+    // Retry path & dead-lettering at maxAttempts.
+    const firstFail = stepDaemonFactoryJob(2, running.next, { type: "Fail" });
+    expect(firstFail).toEqual({ next: { phase: "RetryWait", attempts: 1 }, action: "ScheduleRetry" });
+    const requeued = stepDaemonFactoryJob(2, firstFail.next, { type: "RequeueDue" });
+    expect(requeued).toEqual({ next: { phase: "Queued", attempts: 1 }, action: "Noop" });
+    const claimed2 = stepDaemonFactoryJob(2, requeued.next, { type: "Claim" });
+    const secondFail = stepDaemonFactoryJob(2, claimed2.next, { type: "Fail" });
+    expect(secondFail).toEqual({ next: { phase: "DeadLetter", attempts: 2 }, action: "DeadLetter" });
+    // DeadLetter cannot be re-claimed directly.
+    expect(stepDaemonFactoryJob(2, secondFail.next, { type: "Claim" })).toEqual({
+      next: { phase: "DeadLetter", attempts: 2 },
+      action: "Noop",
+    });
+
+    // Crash recovery advances attempts just like Fail.
+    expect(stepDaemonFactoryJob(2, { phase: "Running", attempts: 1 }, { type: "Recover" })).toEqual({
+      next: { phase: "DeadLetter", attempts: 2 },
+      action: "DeadLetter",
+    });
   });
 
   it("enforces interactive UI prompt statechart invariants (headless fail-closed, owner-only answer, disconnect abort, finality)", () => {

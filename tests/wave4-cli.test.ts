@@ -458,4 +458,30 @@ describe("pi-fabric decisions CLI --all batch triage", () => {
     expect((await store.get(d1.id))?.status).toBe("open");
     expect((await store.get(d2.id))?.status).toBe("open");
   });
+
+  it("runDoctorCli emits non-failing warnings for legacy agents.runner and legacy daemon state dirs", async () => {
+    const { cwd, agentDir, runtimeDir } = makeWorkspace();
+    fs.writeFileSync(path.join(agentDir, "fabric.json"), JSON.stringify({ agents: { runner: "pi" } }), "utf8");
+    const stateDir = path.join(agentDir, "fabric-daemon", "v1");
+    const legacyDir = path.join(agentDir, "fabric-daemon", "old-state");
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(legacyDir, { recursive: true });
+
+    const res = await capture(runDoctorCli, [
+      "--cwd",
+      cwd,
+      "--agent-dir",
+      agentDir,
+      "--runtime-dir",
+      runtimeDir,
+      "--state-dir",
+      stateDir,
+      "--json",
+    ]);
+    expect(res.code).toBe(0);
+    const report = JSON.parse(res.stdout) as { ok: boolean; warnings?: string[] };
+    expect(report.ok).toBe(true);
+    expect(report.warnings?.some((w) => w.includes('agents.runner: "pi"'))).toBe(true);
+    expect(report.warnings?.some((w) => w.includes("old-state"))).toBe(true);
+  });
 });
