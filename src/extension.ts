@@ -1319,7 +1319,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       state.initialized && state.prewalk.planRequired(sessionId),
     );
     let changed = continuation.changed || planning.changed;
-    const messages = planning.messages.map((message) => {
+    let messages = planning.messages.map((message) => {
       if (message.role !== "user") return message;
       if (typeof message.content === "string") {
         const content = expandSkillDirMarkersInSkillBlock(message.content);
@@ -1338,6 +1338,18 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       });
       return messageChanged ? { ...message, content } : message;
     });
+    const branch = context.sessionManager.getBranch();
+    const hasFoldEntries = branch.some(
+      (entry) => entry.type === "custom" && entry.customType === "pi-fabric-context-fold",
+    );
+    if (hasFoldEntries) {
+      const { applyCompactionFolds, readCompactionFolds } = await import("./compaction/fold.js");
+      const folded = applyCompactionFolds(messages, readCompactionFolds(branch));
+      if (folded !== messages) {
+        messages = folded;
+        changed = true;
+      }
+    }
     const repairOrphans = (state.bootstrapped ? state.config : DEFAULT_FABRIC_CONFIG).compaction.repairOrphans;
     if (!repairOrphans) return changed ? { messages } : undefined;
     // Identity-preserving: a defect-free list comes back unchanged.

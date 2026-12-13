@@ -348,6 +348,7 @@ describe("carry-forward focus", () => {
       status: "read",
       pressure: "read",
       carry: "write",
+      fold: "write",
       cancel: "write",
     });
   });
