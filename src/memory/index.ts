@@ -6,9 +6,9 @@ import path from "node:path";
 import { foldSessionDigest, type SessionDigest } from "./digest.js";
 import type { SessionRef } from "./discovery.js";
 import type { LiveSessionBranch, MemoryBranches, SessionLineage } from "./lineage.js";
-import { reconstructSessionLineage } from "./lineage.js";
+import { reconstructRecordsLineage, reconstructSessionLineage } from "./lineage.js";
 import type { NormalizedEntry } from "./normalize.js";
-import { DEFAULT_MEMORY_INDEX_PRIVACY, normalizeSession } from "./normalize.js";
+import { DEFAULT_MEMORY_INDEX_PRIVACY, normalizeRecords, parseSessionRecords } from "./normalize.js";
 import { compareLexical, lexicalTermCounts, tokenizeLexical } from "./tokenize.js";
 
 export const MEMORY_CACHE_VERSION = 6;
@@ -288,6 +288,94 @@ export interface SourceState {
   sourceHash: string;
 }
 
+type OkSourceSnapshot = {
+  kind: "ok";
+  state: SourceState;
+  ino: number;
+  buffer: Buffer;
+  records?: unknown[];
+  liveBranchUsed?: LiveSessionBranch | undefined;
+  lineage?: SessionLineage;
+};
+
+type SourceSnapshot = OkSourceSnapshot | { kind: "changed" };
+
+const snapshotRecords = (snapshot: OkSourceSnapshot): unknown[] => {
+  if (!snapshot.records) {
+    snapshot.records = parseSessionRecords(snapshot.buffer.toString("utf8"));
+  }
+  return snapshot.records;
+};
+
+const snapshotLineage = (
+  snapshot: OkSourceSnapshot,
+  sessionFile: string,
+  options: MemoryIndexOptions,
+): SessionLineage => {
+  const branches = options.branches ?? "active";
+  const liveBranch = branches === "active" ? options.liveBranchForFile?.(sessionFile) : undefined;
+  if (snapshot.lineage && snapshot.lineage.branches === branches && snapshot.liveBranchUsed === liveBranch) {
+    return snapshot.lineage;
+  }
+  const lineage = branches === "all"
+    ? reconstructRecordsLineage([], "all")
+    : reconstructRecordsLineage(snapshotRecords(snapshot), "active", liveBranch);
+  snapshot.liveBranchUsed = liveBranch;
+  snapshot.lineage = lineage;
+  return lineage;
+};
+
+const readSourceSnapshot = (file: string): SourceSnapshot | null => {
+  try {
+    const before = fs.statSync(file);
+    if (!before.isFile()) return null;
+    const buffer = fs.readFileSync(file);
+    const after = fs.statSync(file);
+    if (
+      !after.isFile() ||
+      after.ino !== before.ino ||
+      after.mtimeMs !== before.mtimeMs ||
+      after.size !== before.size ||
+      buffer.length !== after.size
+    ) {
+      return { kind: "changed" };
+    }
+    return {
+      kind: "ok",
+      state: {
+        mtime: after.mtimeMs,
+        size: after.size,
+        sourceHash: crypto.createHash("sha256").update(buffer).digest("hex"),
+      },
+      ino: after.ino,
+      buffer,
+    };
+  } catch {
+    return null;
+  }
+};
+
+const sourceMatchesAfterNormalize = (
+  file: string,
+  snapshot: OkSourceSnapshot,
+): boolean => {
+  try {
+    const after = fs.statSync(file);
+    if (!after.isFile()) return false;
+    if (
+      after.ino === snapshot.ino &&
+      after.mtimeMs === snapshot.state.mtime &&
+      after.size === snapshot.state.size
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  const finalState = fingerprintSource(file);
+  return finalState !== null && finalState.sourceHash === snapshot.state.sourceHash;
+};
+
 export const fingerprintSource = (file: string): SourceState | null => {
   try {
     const content = fs.readFileSync(file);
@@ -338,39 +426,49 @@ export const missingShard = (
   indexReason: reason,
 });
 
-export const loadShard = (ref: SessionRef, options: MemoryIndexOptions): Shard => {
-  const lineage = resolveLineage(ref.file, options);
-  const filePath = shardPathForSession(ref.file, options.indexDir, lineage.branches);
-  const state = fingerprintSource(ref.file);
-  if (!state) {
+export const loadShard = (
+  ref: SessionRef,
+  options: MemoryIndexOptions,
+  preloaded?: SourceSnapshot | null,
+): Shard => {
+  const snapshot = preloaded !== undefined ? preloaded : readSourceSnapshot(ref.file);
+  if (snapshot === null) {
+    const lineage = resolveLineage(ref.file, options);
+    const filePath = shardPathForSession(ref.file, options.indexDir, lineage.branches);
     evictCacheFile(filePath, () => !fs.existsSync(ref.file));
     return missingShard(ref, lineage);
   }
+  if (snapshot.kind === "changed") {
+    return missingShard(ref, resolveLineage(ref.file, options), "source_changed_during_index");
+  }
+  const lineage = snapshotLineage(snapshot, ref.file, options);
+  const filePath = shardPathForSession(ref.file, options.indexDir, lineage.branches);
   const policy = shardPolicy(options, lineage);
+  const state = snapshot.state;
   const cached = readCacheFile(
     filePath,
     options.maxSyncSourceBytes ?? DEFAULT_MAX_SYNC_SOURCE_BYTES,
     validShardRecord,
   );
   if (isCacheFresh(cached, state, policy) && cached?.sessionFile === ref.file) return cached;
-  const { entries, header, indexCoverage } = normalizeSession(
-    ref.file,
+  const { entries, header, indexCoverage } = normalizeRecords(
+    snapshotRecords(snapshot),
+    { sessionFile: ref.file },
     options.maxEntryChars,
     normalizationOptions(options, lineage),
   );
-  const finalState = fingerprintSource(ref.file);
-  const finalLineage = resolveLineage(ref.file, options);
-  if (
-    !finalState ||
-    finalState.sourceHash !== state.sourceHash ||
-    finalLineage.fingerprint !== lineage.fingerprint
-  ) {
+  const sourceStable = sourceMatchesAfterNormalize(ref.file, snapshot);
+  const branches = options.branches ?? "active";
+  const finalLineage = sourceStable
+    ? (branches === "active" && options.liveBranchForFile?.(ref.file) !== snapshot.liveBranchUsed
+      ? resolveLineage(ref.file, options)
+      : lineage)
+    : resolveLineage(ref.file, options);
+  if (!sourceStable || finalLineage.fingerprint !== lineage.fingerprint) {
     return missingShard(
       ref,
       finalLineage,
-      finalState?.sourceHash === state.sourceHash
-        ? "lineage_changed_during_index"
-        : "source_changed_during_index",
+      sourceStable ? "lineage_changed_during_index" : "source_changed_during_index",
     );
   }
   const shard = applyCacheMetrics<Shard>({
@@ -397,29 +495,37 @@ const hydrateShard = (
   ref: SessionRef,
   options: MemoryIndexOptions,
   entryRange?: EntryRange,
+  preloaded?: SourceSnapshot | null,
 ): Shard => {
-  const lineage = resolveLineage(ref.file, options);
-  const state = fingerprintSource(ref.file);
-  if (!state) return { ...missingShard(ref, lineage), tier: "cold" };
-  const { entries, header, indexCoverage } = normalizeSession(
-    ref.file,
+  const snapshot = preloaded !== undefined ? preloaded : readSourceSnapshot(ref.file);
+  if (snapshot === null) return { ...missingShard(ref, resolveLineage(ref.file, options)), tier: "cold" };
+  if (snapshot.kind === "changed") {
+    return {
+      ...missingShard(ref, resolveLineage(ref.file, options), "source_changed_during_index"),
+      tier: "cold",
+    };
+  }
+  const lineage = snapshotLineage(snapshot, ref.file, options);
+  const state = snapshot.state;
+  const { entries, header, indexCoverage } = normalizeRecords(
+    snapshotRecords(snapshot),
+    { sessionFile: ref.file },
     options.maxEntryChars,
     normalizationOptions(options, lineage),
   );
-  const finalState = fingerprintSource(ref.file);
-  const finalLineage = resolveLineage(ref.file, options);
-  if (
-    !finalState ||
-    finalState.sourceHash !== state.sourceHash ||
-    finalLineage.fingerprint !== lineage.fingerprint
-  ) {
+  const sourceStable = sourceMatchesAfterNormalize(ref.file, snapshot);
+  const branches = options.branches ?? "active";
+  const finalLineage = sourceStable
+    ? (branches === "active" && options.liveBranchForFile?.(ref.file) !== snapshot.liveBranchUsed
+      ? resolveLineage(ref.file, options)
+      : lineage)
+    : resolveLineage(ref.file, options);
+  if (!sourceStable || finalLineage.fingerprint !== lineage.fingerprint) {
     return {
       ...missingShard(
         ref,
         finalLineage,
-        finalState?.sourceHash === state.sourceHash
-          ? "lineage_changed_during_index"
-          : "source_changed_during_index",
+        sourceStable ? "lineage_changed_during_index" : "source_changed_during_index",
       ),
       tier: "cold",
     };
@@ -514,41 +620,53 @@ export const fitDigestCache = (digest: DigestShard, maxBytes: number): DigestSha
   return applyCacheMetrics(digest);
 };
 
-export const loadDigest = (ref: SessionRef, options: MemoryIndexOptions): DigestShard => {
-  const lineage = resolveLineage(ref.file, options);
-  const filePath = digestPathForSession(ref.file, options.indexDir, lineage.branches);
-  const state = fingerprintSource(ref.file);
-  if (!state) {
+export const loadDigest = (
+  ref: SessionRef,
+  options: MemoryIndexOptions,
+  preloaded?: SourceSnapshot | null,
+): DigestShard => {
+  const snapshot = preloaded !== undefined ? preloaded : readSourceSnapshot(ref.file);
+  if (snapshot === null) {
+    const lineage = resolveLineage(ref.file, options);
+    const filePath = digestPathForSession(ref.file, options.indexDir, lineage.branches);
     evictCacheFile(filePath, () => !fs.existsSync(ref.file));
     return missingDigest(ref, lineage);
   }
+  if (snapshot.kind === "changed") {
+    return missingDigest(ref, resolveLineage(ref.file, options), "source_changed_during_index");
+  }
+  const lineage = snapshotLineage(snapshot, ref.file, options);
+  const filePath = digestPathForSession(ref.file, options.indexDir, lineage.branches);
   const policy = digestPolicy(options, lineage);
   const maxCacheBytes = options.maxColdCacheBytes ?? DEFAULT_MAX_COLD_CACHE_BYTES;
+  const state = snapshot.state;
   const cached = readCacheFile(filePath, maxCacheBytes, validDigestRecord);
   if (
     isCacheFresh(cached, state, policy) &&
     cached?.file === ref.file &&
     serializedBytes(cached) <= maxCacheBytes
-  ) return cached;
+  ) {
+    return cached;
+  }
 
-  const { entries, header, indexCoverage } = normalizeSession(
-    ref.file,
+  const { entries, header, indexCoverage } = normalizeRecords(
+    snapshotRecords(snapshot),
+    { sessionFile: ref.file },
     Number.MAX_SAFE_INTEGER,
     normalizationOptions(options, lineage),
   );
-  const finalState = fingerprintSource(ref.file);
-  const finalLineage = resolveLineage(ref.file, options);
-  if (
-    !finalState ||
-    finalState.sourceHash !== state.sourceHash ||
-    finalLineage.fingerprint !== lineage.fingerprint
-  ) {
+  const sourceStable = sourceMatchesAfterNormalize(ref.file, snapshot);
+  const branches = options.branches ?? "active";
+  const finalLineage = sourceStable
+    ? (branches === "active" && options.liveBranchForFile?.(ref.file) !== snapshot.liveBranchUsed
+      ? resolveLineage(ref.file, options)
+      : lineage)
+    : resolveLineage(ref.file, options);
+  if (!sourceStable || finalLineage.fingerprint !== lineage.fingerprint) {
     return missingDigest(
       ref,
       finalLineage,
-      finalState?.sourceHash === state.sourceHash
-        ? "lineage_changed_during_index"
-        : "source_changed_during_index",
+      sourceStable ? "lineage_changed_during_index" : "source_changed_during_index",
     );
   }
   const digest = foldSessionDigest({
@@ -714,6 +832,69 @@ const sourceSize = (file: string): number | null => {
   }
 };
 
+const CLEANUP_THROTTLE_MS = 10_000;
+const MAX_CLEANUP_CACHE_ENTRIES = 64;
+const cleanupThrottleCache = new Map<
+  string,
+  { dirMtimeMs: number; dirCtimeMs: number; checkedAt: number; maxFiles: number; maxBytes: number }
+>();
+
+const currentDirTimes = (indexDir: string): { mtimeMs: number; ctimeMs: number } | undefined => {
+  try {
+    const st = fs.statSync(indexDir);
+    return { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+  } catch {
+    return undefined;
+  }
+};
+
+const cleanupCacheDirectoryThrottled = (
+  indexDir: string,
+  branchesToClean: MemoryBranches,
+  maxFiles: number,
+  maxBytes: number,
+  allowThrottle: boolean,
+): { complete: boolean; reasons: string[] } => {
+  const key = `${path.resolve(indexDir)}\0${branchesToClean}`;
+  const now = Date.now();
+  const timesBefore = allowThrottle ? currentDirTimes(indexDir) : undefined;
+  const prev = allowThrottle ? cleanupThrottleCache.get(key) : undefined;
+  if (
+    prev &&
+    timesBefore &&
+    timesBefore.mtimeMs === prev.dirMtimeMs &&
+    timesBefore.ctimeMs === prev.dirCtimeMs &&
+    now - prev.checkedAt < CLEANUP_THROTTLE_MS &&
+    maxFiles <= prev.maxFiles &&
+    maxBytes <= prev.maxBytes
+  ) {
+    cleanupThrottleCache.delete(key);
+    cleanupThrottleCache.set(key, prev);
+    return { complete: true, reasons: [] };
+  }
+
+  const cleanup = cleanupCacheDirectory(indexDir, branchesToClean, maxFiles, maxBytes);
+  const timesAfter = currentDirTimes(indexDir);
+  if (cleanup.complete && timesAfter) {
+    cleanupThrottleCache.delete(key);
+    cleanupThrottleCache.set(key, {
+      dirMtimeMs: timesAfter.mtimeMs,
+      dirCtimeMs: timesAfter.ctimeMs,
+      checkedAt: Date.now(),
+      maxFiles,
+      maxBytes,
+    });
+    while (cleanupThrottleCache.size > MAX_CLEANUP_CACHE_ENTRIES) {
+      const oldest = cleanupThrottleCache.keys().next().value;
+      if (oldest === undefined) break;
+      cleanupThrottleCache.delete(oldest);
+    }
+  } else {
+    cleanupThrottleCache.delete(key);
+  }
+  return cleanup;
+};
+
 export const loadTieredIndex = (
   refs: SessionRef[],
   allRefs: SessionRef[],
@@ -721,16 +902,20 @@ export const loadTieredIndex = (
   hydrate = false,
   entryRange?: EntryRange,
 ): TieredIndexBundle => {
-  const cleanup = cleanupCacheDirectory(
+  const branches = options.branches ?? "active";
+  const maxCleanupFiles = options.maxCacheCleanupFiles ?? DEFAULT_MAX_CACHE_CLEANUP_FILES;
+  const maxSyncSourceBytes = options.maxSyncSourceBytes ?? DEFAULT_MAX_SYNC_SOURCE_BYTES;
+  const cleanup = cleanupCacheDirectoryThrottled(
     options.indexDir,
-    options.branches ?? "active",
-    options.maxCacheCleanupFiles ?? DEFAULT_MAX_CACHE_CLEANUP_FILES,
-    options.maxSyncSourceBytes ?? DEFAULT_MAX_SYNC_SOURCE_BYTES,
+    branches,
+    maxCleanupFiles,
+    maxSyncSourceBytes,
+    refs.length > 0 && hydrate,
   );
   const tierRefs = allRefs.length > 0 ? allRefs : refs;
   const tiers = classifySessionTiers(tierRefs, options.hotSessions ?? DEFAULT_HOT_SESSIONS);
   const maxSessions = options.maxSyncSessions ?? DEFAULT_MAX_SYNC_SESSIONS;
-  const maxSourceBytes = options.maxSyncSourceBytes ?? DEFAULT_MAX_SYNC_SOURCE_BYTES;
+  const maxSourceBytes = maxSyncSourceBytes;
   const shards: Shard[] = [];
   const digests: DigestShard[] = [];
   const reasons = new Set(cleanup.reasons);
@@ -759,8 +944,9 @@ export const loadTieredIndex = (
     processedSourceBytes += sourceWorkBytes;
     try {
       if (hydrate) {
-        if (tier === "cold") loadDigest(ref, options);
-        const shard = hydrateShard(ref, options, entryRange);
+        const snapshot = tier === "cold" ? readSourceSnapshot(ref.file) : undefined;
+        if (tier === "cold") loadDigest(ref, options, snapshot);
+        const shard = hydrateShard(ref, options, entryRange, snapshot);
         shards.push(shard);
         if (shard.sourceHash) indexedSessions += 1;
         else reasons.add(shard.indexReason ?? "source_unavailable");

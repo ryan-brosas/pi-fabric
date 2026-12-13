@@ -10,10 +10,22 @@ interface FtsRankedEntry {
   rank: number;
 }
 
+interface FtsSearchFilters {
+  role?: string;
+  tool?: string;
+  ref?: string;
+  sessionFiles?: readonly string[];
+}
+
 export interface MemoryFtsIndex {
   readonly dbPath: string;
   syncShards(shards: readonly Shard[]): void;
-  search(query: string, limit?: number, match?: MemoryQueryMatch): FtsRankedEntry[];
+  search(
+    query: string,
+    limit?: number,
+    match?: MemoryQueryMatch,
+    filters?: FtsSearchFilters,
+  ): FtsRankedEntry[];
   close(): void;
 }
 
@@ -170,18 +182,64 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
     }
   }
 
-  search(query: string, limit = 50, match: MemoryQueryMatch = "any"): FtsRankedEntry[] {
+  search(
+    query: string,
+    limit = 50,
+    match: MemoryQueryMatch = "any",
+    filters?: FtsSearchFilters,
+  ): FtsRankedEntry[] {
     const matchExpr = buildFtsMatchQuery(query, match);
     if (!matchExpr) return [];
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-    const rows = this.#searchEntries.all(matchExpr, safeLimit) as Array<{
+    let rows: Array<{
       session_file: unknown;
       entry_index: unknown;
       rank: unknown;
     }>;
+    const hasSqlFilters = Boolean(
+      filters?.role !== undefined ||
+        filters?.tool !== undefined ||
+        filters?.ref !== undefined ||
+        (filters?.sessionFiles && filters.sessionFiles.length > 0 && filters.sessionFiles.length <= 200),
+    );
+    if (!hasSqlFilters) {
+      rows = this.#searchEntries.all(matchExpr, safeLimit) as typeof rows;
+    } else {
+      const clauses = ["fts_entries MATCH ?"];
+      const params: Array<string | number> = [matchExpr];
+      if (filters?.role !== undefined) {
+        clauses.push("role = ?");
+        params.push(filters.role);
+      }
+      if (filters?.tool !== undefined) {
+        clauses.push("tool = ?");
+        params.push(filters.tool);
+      }
+      if (filters?.ref !== undefined) {
+        clauses.push("ref = ?");
+        params.push(filters.ref);
+      }
+      if (filters?.sessionFiles && filters.sessionFiles.length > 0 && filters.sessionFiles.length <= 200) {
+        clauses.push(`session_file IN (${filters.sessionFiles.map(() => "?").join(", ")})`);
+        params.push(...filters.sessionFiles);
+      }
+      params.push(safeLimit);
+      const stmt = this.db.prepare(
+        `SELECT session_file, entry_index, bm25(fts_entries) AS rank
+         FROM fts_entries
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY rank ASC, CAST(entry_index AS INTEGER) ASC
+         LIMIT ?`,
+      );
+      rows = stmt.all(...params) as typeof rows;
+    }
+    const allowedFiles = filters?.sessionFiles && filters.sessionFiles.length > 200
+      ? new Set(filters.sessionFiles)
+      : undefined;
     const hits: FtsRankedEntry[] = [];
     for (const row of rows) {
       if (typeof row.session_file !== "string") continue;
+      if (allowedFiles && !allowedFiles.has(row.session_file)) continue;
       const entryIndex = typeof row.entry_index === "number"
         ? row.entry_index
         : Number(row.entry_index);
@@ -201,9 +259,47 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
   }
 }
 
-export const openMemoryFtsIndex = async (
+const MAX_POOLED_FTS_HANDLES = 8;
+const FTS_POOL_IDLE_MS = 15_000;
+
+interface PooledFtsEntry {
+  key: string;
+  index: SqliteMemoryFtsIndex;
+  wrapper: MemoryFtsIndex;
+  ino: number | undefined;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const ftsPool = new Map<string, PooledFtsEntry>();
+
+const statIno = (dbPath: string): number | undefined => {
+  try {
+    return fs.statSync(dbPath).ino;
+  } catch {
+    return undefined;
+  }
+};
+
+const evictPooledFtsEntry = (key: string): void => {
+  const existing = ftsPool.get(key);
+  if (!existing) return;
+  ftsPool.delete(key);
+  clearTimeout(existing.timer);
+  existing.index.close();
+};
+
+const schedulePoolIdleEviction = (entry: PooledFtsEntry): void => {
+  clearTimeout(entry.timer);
+  const timer = setTimeout(() => {
+    if (ftsPool.get(entry.key) === entry) evictPooledFtsEntry(entry.key);
+  }, FTS_POOL_IDLE_MS);
+  timer.unref?.();
+  entry.timer = timer;
+};
+
+const openRawSqliteMemoryFtsIndex = async (
   indexDir: string,
-): Promise<MemoryFtsIndex | undefined> => {
+): Promise<SqliteMemoryFtsIndex | undefined> => {
   const ftsDir = path.join(indexDir, "fts");
   const dbPath = path.join(ftsDir, "index.sqlite");
   let db: DatabaseSync | undefined;
@@ -222,4 +318,59 @@ export const openMemoryFtsIndex = async (
     }
     return undefined;
   }
+};
+
+export const openMemoryFtsIndex = async (
+  indexDir: string,
+): Promise<MemoryFtsIndex | undefined> => openRawSqliteMemoryFtsIndex(indexDir);
+
+let registeredBeforeExit = false;
+
+export const acquirePooledMemoryFtsIndex = async (
+  indexDir: string,
+): Promise<MemoryFtsIndex | undefined> => {
+  if (!registeredBeforeExit) {
+    registeredBeforeExit = true;
+    process.once("beforeExit", closePooledMemoryFtsIndexes);
+  }
+  const key = path.resolve(indexDir, "fts", "index.sqlite");
+  const existing = ftsPool.get(key);
+  if (existing) {
+    const currentIno = statIno(key);
+    if (currentIno !== undefined && currentIno === existing.ino) {
+      ftsPool.delete(key);
+      ftsPool.set(key, existing);
+      schedulePoolIdleEviction(existing);
+      return existing.wrapper;
+    }
+    evictPooledFtsEntry(key);
+  }
+  const index = await openRawSqliteMemoryFtsIndex(indexDir);
+  if (!index) return undefined;
+  const entry: PooledFtsEntry = {
+    key,
+    index,
+    wrapper: {
+      dbPath: index.dbPath,
+      syncShards: (shards) => index.syncShards(shards),
+      search: (query, limit, match, filters) => index.search(query, limit, match, filters),
+      close: () => {
+        // Pooled handles stay open until idle eviction or directory replacement.
+      },
+    },
+    ino: statIno(key),
+    timer: undefined as unknown as ReturnType<typeof setTimeout>,
+  };
+  schedulePoolIdleEviction(entry);
+  ftsPool.set(key, entry);
+  while (ftsPool.size > MAX_POOLED_FTS_HANDLES) {
+    const oldestKey = ftsPool.keys().next().value;
+    if (oldestKey === undefined) break;
+    evictPooledFtsEntry(oldestKey);
+  }
+  return entry.wrapper;
+};
+
+const closePooledMemoryFtsIndexes = (): void => {
+  for (const key of [...ftsPool.keys()]) evictPooledFtsEntry(key);
 };

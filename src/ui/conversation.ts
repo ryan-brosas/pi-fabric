@@ -275,6 +275,8 @@ export class FabricConversationView implements Component, Focusable {
   private lastBodyLength = 0;
   private lastBody: readonly string[] = [];
   private lastBodyBudget = 1;
+  private bodyIsPartial = false;
+  private lastRenderedWidth = 0;
   private editorTop = 0;
   private editorHeight = 0;
   private ownsMouseMode = false;
@@ -518,6 +520,9 @@ export class FabricConversationView implements Component, Focusable {
       this.tui.requestRender();
       return { handled: true };
     }
+    if (this.currentId && !this.textSelection.dragging && event.type === "press") {
+      this.materializeFullBody();
+    }
     if (this.currentId && !this.textSelection.dragging &&
       this.scrollbar.handleMouse(event, (position) => {
         const entry = this.state.view(this.currentId!);
@@ -538,6 +543,9 @@ export class FabricConversationView implements Component, Focusable {
     }
     if (!this.currentId) return { handled: true };
     const entry = this.state.view(this.currentId);
+    if (event.type === "press" && event.button === "left") {
+      this.materializeFullBody();
+    }
     const inBody = event.y >= this.bodyTop && event.y < this.bodyTop + this.bodyHeight;
     const footerTop = this.editorTop + this.editorHeight;
     const inFooter = event.y >= footerTop && event.y < footerTop + this.lastFooter.length;
@@ -588,6 +596,7 @@ export class FabricConversationView implements Component, Focusable {
       this.textSelection.clear();
       this.selectionWidth = width;
     }
+    this.lastRenderedWidth = width;
     const rows = Math.max(1, this.terminalRows());
     this.markCurrentTargetSeen();
     this.reconcileEditor();
@@ -595,8 +604,6 @@ export class FabricConversationView implements Component, Focusable {
     const queue = this.currentQueue();
     this.observe();
     const contentWidth = this.scrollbar.contentWidth(width);
-    const liveTranscriptLines = this.transcriptLines(contentWidth);
-    const transcriptLines = (this.selectionRegion === "body" ? this.textSelection.source : undefined) ?? liveTranscriptLines;
     let queueLines = queue?.render(width) ?? [];
     // Native components own their interior padding. Giving them the full width
     // keeps user backgrounds and editor rules flush with both terminal edges.
@@ -647,6 +654,20 @@ export class FabricConversationView implements Component, Focusable {
     this.editorTop = rows - editorLines.length - footer.length - list.length;
     this.listTop = rows - list.length;
     this.editorHeight = editorLines.length;
+    const activeEntry = this.currentId ? this.state.view(this.currentId) : undefined;
+    const selectionBody = this.selectionRegion === "body" ? this.textSelection.source : undefined;
+    let transcriptLines: readonly string[];
+    if (selectionBody) {
+      transcriptLines = selectionBody;
+      this.bodyIsPartial = false;
+    } else if (activeEntry?.following && !activeEntry.pageAnchor && remaining > 0) {
+      const tailResult = this.transcriptLinesTail(contentWidth, remaining + 32);
+      transcriptLines = tailResult.lines;
+      this.bodyIsPartial = tailResult.partial;
+    } else {
+      transcriptLines = this.transcriptLines(contentWidth);
+      this.bodyIsPartial = false;
+    }
     const window = remaining > 0
       ? this.windowBody(transcriptLines, remaining, this.transcriptTail(contentWidth, remaining, editorShowsTopBorder))
       : undefined;
@@ -790,6 +811,8 @@ export class FabricConversationView implements Component, Focusable {
     this.editor = undefined;
     this.observedTranscript = undefined;
     this.lastBody = [];
+    this.lastBodyLength = 0;
+    this.bodyIsPartial = false;
     this.renderer.dispose();
     this.imageViewport.clear();
     if (this.ownsMouseMode) {
@@ -837,6 +860,7 @@ export class FabricConversationView implements Component, Focusable {
       this.observationKey = "";
       this.lastBody = [];
       this.lastBodyLength = 0;
+      this.bodyIsPartial = false;
       this.renderer.invalidate();
       this.options.onTargetChange?.(id);
     }
@@ -1350,6 +1374,7 @@ export class FabricConversationView implements Component, Focusable {
   private scrollBy(delta: number): void {
     if (!this.currentId || !Number.isFinite(delta) || delta === 0) return;
     if (!this.textSelection.dragging) this.textSelection.clear();
+    if (this.bodyIsPartial && delta < 0) this.materializeFullBody();
     const entry = this.state.view(this.currentId);
     const maxScroll = Math.max(0, this.lastBodyLength - this.lastBodyBudget);
     const position = entry.following ? maxScroll : entry.scroll;
@@ -1379,6 +1404,7 @@ export class FabricConversationView implements Component, Focusable {
 
   private scrollPrompt(direction: -1 | 1): void {
     if (!this.currentId) return;
+    this.materializeFullBody();
     const entry = this.state.view(this.currentId);
     const position = entry.following ? Math.max(0, this.lastBodyLength - this.lastBodyBudget) : entry.scroll;
     const prompts = this.lastBody.flatMap((line, index) => line.includes("\x1b]133;A") ? [index] : []);
@@ -1459,20 +1485,67 @@ export class FabricConversationView implements Component, Focusable {
     });
   }
 
+  private transcriptRenderOptions(
+    target: FabricConversationTarget,
+    toolsExpanded: boolean,
+    hideThinking?: boolean,
+  ) {
+    return {
+      target,
+      toolsExpanded,
+      hideThinking: hideThinking ?? this.options.appearance?.hideThinkingBlock ?? false,
+      showImages: this.options.appearance?.showImages ?? true,
+      outputPad: this.options.appearance?.outputPad ?? 1,
+      ...(this.options.appearance?.codeBlockIndent !== undefined ? { codeBlockIndent: this.options.appearance.codeBlockIndent } : {}),
+      codePreviewSettings: this.options.codePreviewSettings,
+    };
+  }
+
   private transcriptLines(innerWidth: number): readonly string[] {
     const target = this.currentTarget();
     if (!target || !this.currentId) return [this.theme.fg("dim", "No target selected.")];
     const entry = this.state.view(this.currentId);
     const transcript = this.observedTranscript ?? this.options.transcript(this.currentId, entry.following);
-    return this.renderer.render(transcript, innerWidth, {
-      target,
-      toolsExpanded: entry.toolsExpanded,
-      hideThinking: entry.hideThinking ?? this.options.appearance?.hideThinkingBlock ?? false,
-      showImages: this.options.appearance?.showImages ?? true,
-      outputPad: this.options.appearance?.outputPad ?? 1,
-      ...(this.options.appearance?.codeBlockIndent !== undefined ? { codeBlockIndent: this.options.appearance.codeBlockIndent } : {}),
-      codePreviewSettings: this.options.codePreviewSettings,
-    }, "borrow");
+    return this.renderer.render(
+      transcript,
+      innerWidth,
+      this.transcriptRenderOptions(target, entry.toolsExpanded, entry.hideThinking),
+      "borrow",
+    );
+  }
+
+  private transcriptLinesTail(
+    innerWidth: number,
+    minLines: number,
+  ): { lines: readonly string[]; partial: boolean } {
+    const target = this.currentTarget();
+    if (!target || !this.currentId) {
+      return { lines: [this.theme.fg("dim", "No target selected.")], partial: false };
+    }
+    const entry = this.state.view(this.currentId);
+    const transcript = this.observedTranscript ?? this.options.transcript(this.currentId, entry.following);
+    return this.renderer.renderTail(
+      transcript,
+      innerWidth,
+      this.transcriptRenderOptions(target, entry.toolsExpanded, entry.hideThinking),
+      minLines,
+    );
+  }
+
+  private materializeFullBody(): void {
+    if (!this.bodyIsPartial) return;
+    const width = this.lastRenderedWidth || Math.max(1, this.tui.terminal.columns || 80);
+    const contentWidth = this.scrollbar.contentWidth(width);
+    const fullBody = this.transcriptLines(contentWidth);
+    const tailExtra = Math.max(0, this.lastBodyLength - this.lastBody.length);
+    const entry = this.currentId ? this.state.view(this.currentId) : undefined;
+    const wasFollowing = entry?.following ?? false;
+    this.lastBody = fullBody;
+    this.lastBodyLength = fullBody.length + tailExtra;
+    this.bodyIsPartial = false;
+    if (entry && wasFollowing) {
+      entry.scroll = Math.max(0, this.lastBodyLength - this.lastBodyBudget);
+    }
   }
 
   private transcriptTail(width: number, budget: number, editorVisible: boolean): string[] {
