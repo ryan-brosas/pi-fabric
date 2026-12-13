@@ -413,6 +413,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         lineage: context.lineage,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(seedMessages ? { seedMessages } : {}),
+        ...(context.actorId ? { updateIfExists: true } : {}),
       });
 
       const active = await attachWatch(client, locator, reporter);

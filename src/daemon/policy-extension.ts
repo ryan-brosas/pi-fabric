@@ -74,6 +74,7 @@ export interface DaemonConversationMeta {
   schema?: Record<string, unknown>;
   createdAt: number;
   completedAt?: number;
+  deletedAt?: number;
 }
 
 /** Per-conversation policy, identity, and prompt metadata stored durably in the Harness. */

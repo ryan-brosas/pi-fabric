@@ -26,6 +26,9 @@ export {
   type DaemonWatchCallbacks,
 } from "./daemon/shard.js";
 export { DaemonIndexDb } from "./daemon/index-db.js";
+export { DaemonFactoryStore } from "./daemon/factory-store.js";
+export { DaemonFactoryEngine, type DaemonFactoryEngineOptions } from "./daemon/factory-engine.js";
+export { validateCron, nextCronAt } from "./daemon/cron.js";
 export {
   createSharedDaemonHostedRunner,
   type SharedDaemonHostedRunner,
@@ -118,7 +121,22 @@ export {
   type DaemonConversationStatus,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
+  type DaemonDeleteConversationResult,
   type DaemonEntriesParams,
+  type DaemonFactoryActor,
+  type DaemonFactoryActorDefinition,
+  type DaemonFactoryActorUpsertParams,
+  type DaemonFactoryEnqueueParams,
+  type DaemonFactoryJob,
+  type DaemonFactoryJobKind,
+  type DaemonFactoryJobsFilter,
+  type DaemonFactoryJobStatus,
+  type DaemonFactorySchedule,
+  type DaemonFactoryScheduleKind,
+  type DaemonFactoryScheduleUpsertParams,
+  type DaemonFactoryStatusSnapshot,
+  type DaemonGcParams,
+  type DaemonGcResult,
   type DaemonListConversationsParams,
   type DaemonModelSummary,
   type DaemonOwnerRecord,

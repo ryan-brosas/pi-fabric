@@ -22,12 +22,16 @@ import {
   type VerifiedIdleState,
   type VerifiedUiPromptPhase,
 } from "../verified/daemon.js";
+import { budgetAdmits } from "../verified/budget.js";
 import { loadFabricConfigForScope } from "../config.js";
 import { loadRunnerModules } from "../agents/runner-modules.js";
+import { DaemonFactoryEngine } from "./factory-engine.js";
+import { DaemonFactoryStore } from "./factory-store.js";
 import { DaemonIndexDb } from "./index-db.js";
 import {
   DAEMON_OWNER_FORMAT,
   DAEMON_PROTOCOL_VERSION,
+  DAEMON_STATE_SCHEMA_VERSION,
   DEFAULT_DAEMON_CONTEXT_RETENTION_MS,
   DEFAULT_DAEMON_DOCUMENT_RETENTION_MS,
   DEFAULT_DAEMON_IDLE_EXIT_MS,
@@ -47,6 +51,14 @@ import {
   type DaemonCreateConversationParams,
   type DaemonDiscoveredResources,
   type DaemonEntriesParams,
+  type DaemonFactoryActor,
+  type DaemonFactoryActorUpsertParams,
+  type DaemonFactoryEnqueueParams,
+  type DaemonFactoryJob,
+  type DaemonFactoryJobsFilter,
+  type DaemonFactoryScheduleUpsertParams,
+  type DaemonGcParams,
+  type DaemonGcResult,
   type DaemonListConversationsParams,
   type DaemonModelSummary,
   type DaemonOwnerRecord,
@@ -64,6 +76,7 @@ import {
   type DaemonTransformMarkdownParams,
   type DaemonUiEffect,
   type DaemonUiPromptRequest,
+  type DaemonDeleteConversationResult,
   type DaemonUiPromptResult,
   type DaemonUiStateSnapshot,
   type DaemonWatchParams,
@@ -107,6 +120,14 @@ export interface DaemonServerOptions {
   piExtensionFactories?: readonly PiExtensionFactoryEntry[];
   /** Explicit native `pi-durable` extension module paths to load directly. */
   durableExtensionPaths?: readonly string[];
+  /** Max concurrent daemon factory jobs (default 4). */
+  factoryMaxConcurrent?: number;
+  /** Max active nested child agents per root conversation (0 disables, default 0). */
+  maxConcurrentAgents?: number;
+  /** Max nested child agent recursion depth (0 disables, default 4). */
+  maxAgentDepth?: number;
+  /** Soft budget ceiling in USD per root conversation for nested agents (0 disables, default 0). */
+  budgetUsd?: number;
 }
 
 interface ShardHandle {
@@ -131,6 +152,7 @@ interface ShardHandle {
   continueConversation(id: string): Promise<{ submissionId: number; conversationId: string }>;
   abort(id: string): Promise<void>;
   configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary>;
+  deleteConversation(id: string): Promise<{ deleted: boolean }>;
   compact(id: string, instructions?: string): Promise<{ taskId: number }>;
   fork(id: string, entryId: number, newId?: string, name?: string): Promise<DaemonConversationSummary>;
   entries(params: DaemonEntriesParams): Promise<{ items: unknown[]; next?: unknown }>;
@@ -188,6 +210,20 @@ const readJson = <T>(filePath: string): T | undefined => {
   }
 };
 
+const measurePathBytes = (targetPath: string): number => {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return stat.size;
+    let total = 0;
+    for (const entry of fs.readdirSync(targetPath)) {
+      total += measurePathBytes(path.join(targetPath, entry));
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+};
+
 function wrapLocalShard(shard: DaemonShard): ShardHandle {
   return {
     shardId: shard.shardId,
@@ -213,6 +249,7 @@ function wrapLocalShard(shard: DaemonShard): ShardHandle {
     continueConversation: (id) => shard.continueConversation(id),
     abort: (id) => shard.abort(id),
     configure: (params) => shard.configure(params),
+    deleteConversation: (id) => shard.deleteConversation(id),
     compact: (id, instructions) => shard.compact(id, instructions),
     fork: (id, entryId, newId, name) => shard.fork(id, entryId, newId, name),
     entries: (params) => shard.entries(params),
@@ -341,6 +378,48 @@ async function spawnRemoteShard(options: {
           case "stopAgent":
             await options.bridge.stopAgent(String(p.id));
             return { ok: true };
+          case "factoryStatus":
+            return options.bridge.factoryStatus?.();
+          case "factoryEnqueueJob":
+            return options.bridge.factoryEnqueueJob?.(p as unknown as DaemonFactoryEnqueueParams);
+          case "factoryGetJob":
+            return options.bridge.factoryGetJob?.(String(p.id));
+          case "factoryListJobs":
+            return options.bridge.factoryListJobs?.(p as DaemonFactoryJobsFilter);
+          case "factoryRetryJob":
+            return options.bridge.factoryRetryJob?.(String(p.id));
+          case "factoryCancelJob":
+            return options.bridge.factoryCancelJob?.(String(p.id));
+          case "factoryUpsertSchedule":
+            return options.bridge.factoryUpsertSchedule?.(p as unknown as DaemonFactoryScheduleUpsertParams);
+          case "factoryListSchedules":
+            return options.bridge.factoryListSchedules?.();
+          case "factoryDeleteSchedule":
+            return options.bridge.factoryDeleteSchedule?.(String(p.id));
+          case "factoryUpsertActor":
+            return options.bridge.factoryUpsertActor?.(p as unknown as DaemonFactoryActorUpsertParams);
+          case "factoryListActors":
+            return options.bridge.factoryListActors?.(typeof p.cwd === "string" ? p.cwd : undefined);
+          case "factoryDeleteActor":
+            return options.bridge.factoryDeleteActor?.(
+              String(p.idOrName),
+              typeof p.cwd === "string" ? p.cwd : undefined,
+            );
+          case "factoryAskActor":
+            return options.bridge.factoryAskActor?.(
+              String(p.idOrName),
+              String(p.message),
+              p.data,
+              typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+              typeof p.cwd === "string" ? p.cwd : undefined,
+            );
+          case "factoryTellActor":
+            return options.bridge.factoryTellActor?.(
+              String(p.idOrName),
+              String(p.message),
+              p.data,
+              typeof p.cwd === "string" ? p.cwd : undefined,
+            );
           case "requestUiPrompt":
             return options.bridge.requestUiPrompt(
               String(p.conversationId),
@@ -430,6 +509,7 @@ async function spawnRemoteShard(options: {
     continueConversation: (id) => callRpc("conversation.continue", { conversationId: id }),
     abort: async (id) => { await callRpc("conversation.abort", { conversationId: id }); },
     configure: (params) => callRpc("conversation.configure", params),
+    deleteConversation: (id) => callRpc<{ deleted: boolean }>("conversation.delete", { conversationId: id }),
     compact: (id, instructions) => callRpc("conversation.compact", { conversationId: id, instructions }),
     fork: (id, entryId, newId, name) => callRpc("conversation.fork", { conversationId: id, entryId, newId, name }),
     entries: (params) => callRpc("conversation.entries", params),
@@ -503,8 +583,13 @@ export class FabricDaemonServer {
   readonly maxShards: number;
   readonly shardSoftLimit: number;
   readonly idleExitMs: number;
+  readonly maxConcurrentAgents: number;
+  readonly maxAgentDepth: number;
+  readonly budgetUsd: number;
   readonly #options: DaemonServerOptions;
   readonly #indexDb: DaemonIndexDb;
+  readonly #factoryStore: DaemonFactoryStore;
+  readonly #factoryEngine: DaemonFactoryEngine;
   readonly #server: net.Server;
   readonly #shards = new Map<number, ShardHandle>();
   readonly #openingShards = new Map<number, Promise<ShardHandle>>();
@@ -520,7 +605,7 @@ export class FabricDaemonServer {
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
-  #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
+  #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
   #closing = false;
   #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
@@ -529,17 +614,39 @@ export class FabricDaemonServer {
     paths: DaemonPaths,
     token: string,
     indexDb: DaemonIndexDb,
+    factoryStore: DaemonFactoryStore,
     server: net.Server,
     options: DaemonServerOptions,
   ) {
     this.paths = paths;
     this.token = token;
     this.#indexDb = indexDb;
+    this.#factoryStore = factoryStore;
     this.#server = server;
     this.#options = options;
     this.maxShards = Math.max(1, Math.min(options.maxShards ?? DEFAULT_DAEMON_MAX_SHARDS, 32));
     this.shardSoftLimit = Math.max(1, options.shardSoftLimit ?? DEFAULT_DAEMON_SHARD_SOFT_LIMIT);
     this.idleExitMs = options.idleExitMs ?? DEFAULT_DAEMON_IDLE_EXIT_MS;
+    this.maxConcurrentAgents = Math.max(0, Math.trunc(options.maxConcurrentAgents ?? 0));
+    this.maxAgentDepth = Math.max(0, Math.trunc(options.maxAgentDepth ?? 4));
+    this.budgetUsd = typeof options.budgetUsd === "number" && Number.isFinite(options.budgetUsd) && options.budgetUsd > 0
+      ? options.budgetUsd
+      : 0;
+    this.#factoryEngine = new DaemonFactoryEngine({
+      store: factoryStore,
+      stateDir: paths.stateDir,
+      maxConcurrent: options.factoryMaxConcurrent ?? 4,
+      runPromptJob: (job) => this.#runFactoryPromptJob(job),
+      runActorTurn: (actor, job) => this.#runFactoryActorTurn(actor, job),
+      deleteActorConversation: async (actorId) => {
+        await this.deleteConversation(`actor:${actorId}`);
+      },
+      onPinsChanged: (pins) => {
+        if (!this.#closing && pins !== this.#idleState.factoryPins) {
+          this.#stepIdle({ type: "SetFactoryPins", pins });
+        }
+      },
+    });
   }
 
   static async start(options: DaemonServerOptions = {}): Promise<FabricDaemonServer> {
@@ -564,9 +671,17 @@ export class FabricDaemonServer {
     }
 
     const indexDb = await DaemonIndexDb.open(paths.indexDbPath);
+    indexDb.reconcileStaleActive();
+    let factoryStore: DaemonFactoryStore;
+    try {
+      factoryStore = await DaemonFactoryStore.open(path.join(paths.stateDir, "factory.sqlite"));
+    } catch (error) {
+      indexDb.close();
+      throw error;
+    }
     const token = randomBytes(24).toString("hex");
     const server = net.createServer();
-    const daemon = new FabricDaemonServer(paths, token, indexDb, server, options);
+    const daemon = new FabricDaemonServer(paths, token, indexDb, factoryStore, server, options);
 
     try {
       // Preload global agents.runnerModules so custom runners are available
@@ -633,6 +748,8 @@ export class FabricDaemonServer {
         daemon.#idleTimer.unref();
       }
 
+      daemon.#factoryEngine.start();
+
       return daemon;
     } catch (error) {
       await daemon.close().catch(() => undefined);
@@ -645,14 +762,46 @@ export class FabricDaemonServer {
       spawnAgent: async (parentMeta, request) => {
         const task = typeof request.task === "string" ? request.task : "";
         if (!task.trim()) throw new Error("agents.spawn requires a non-empty task");
+        const rootId = parentMeta.rootId ?? parentMeta.externalId;
+        const parentDepth = this.#resolveParentDepth(parentMeta);
+        const childDepth = parentDepth + 1;
+        if (this.maxAgentDepth > 0 && childDepth > this.maxAgentDepth) {
+          throw new Error(`Nested agent depth limit exceeded (${childDepth} > ${this.maxAgentDepth})`);
+        }
+        if (this.maxConcurrentAgents > 0) {
+          const active = this.#indexDb.countActiveByRoot(rootId, "agent");
+          if (active >= this.maxConcurrentAgents) {
+            throw new Error(
+              `Nested agent concurrency limit reached (${active}/${this.maxConcurrentAgents} active for root ${rootId})`,
+            );
+          }
+        }
+        if (this.budgetUsd > 0) {
+          const spent = this.#indexDb.sumCostByRoot(rootId);
+          if (!budgetAdmits(spent, this.budgetUsd)) {
+            throw new Error(`Root conversation budget exhausted ($${spent.toFixed(4)} >= $${this.budgetUsd.toFixed(4)})`);
+          }
+        }
+        const childId = randomUUID().replaceAll("-", "");
         const created = await this.createConversation({
+          id: childId,
           kind: "agent",
           name: typeof request.name === "string" ? request.name : "agent",
           cwd: typeof request.cwd === "string" ? path.resolve(parentMeta.cwd, request.cwd) : parentMeta.cwd,
           ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
           ...(parentMeta.meshRoot ? { meshRoot: parentMeta.meshRoot } : {}),
           parentId: parentMeta.externalId,
-          rootId: parentMeta.rootId ?? parentMeta.externalId,
+          rootId,
+          lineage: {
+            version: 1,
+            rootSessionId: parentMeta.lineage?.rootSessionId ?? rootId,
+            parentSessionId: parentMeta.externalId,
+            parentRunId: parentMeta.externalId,
+            runId: childId,
+            depth: childDepth,
+            childIndex: 0,
+            worker: true,
+          },
           ...(typeof request.model === "string" ? { model: request.model } : {}),
           ...(typeof request.thinking === "string" ? { thinking: request.thinking as any } : {}),
           ...(Array.isArray(request.tools) ? { tools: request.tools.filter((t): t is string => typeof t === "string") } : {}),
@@ -688,6 +837,22 @@ export class FabricDaemonServer {
       stopAgent: async (id) => {
         await this.abort(id);
       },
+      factoryStatus: async () => this.#factoryEngine.status(),
+      factoryEnqueueJob: async (params) => this.#factoryEngine.enqueueJob(params),
+      factoryGetJob: async (id) => this.#factoryEngine.getJob(id) ?? null,
+      factoryListJobs: async (filter) => this.#factoryEngine.listJobs(filter),
+      factoryRetryJob: async (id) => this.#factoryEngine.retryJob(id),
+      factoryCancelJob: async (id) => this.#factoryEngine.cancelJob(id),
+      factoryUpsertSchedule: async (params) => this.#factoryEngine.upsertSchedule(params),
+      factoryListSchedules: async () => this.#factoryEngine.listSchedules(),
+      factoryDeleteSchedule: async (id) => ({ deleted: this.#factoryEngine.deleteSchedule(id) }),
+      factoryUpsertActor: async (params) => this.#factoryEngine.upsertActor(params),
+      factoryListActors: async (cwd) => this.#factoryEngine.listActors(cwd),
+      factoryDeleteActor: async (idOrName, cwd) => ({ deleted: await this.#factoryEngine.deleteActor(idOrName, cwd) }),
+      factoryAskActor: async (idOrName, message, data, timeoutMs, cwd) =>
+        this.#factoryEngine.askActor(idOrName, message, data, timeoutMs, cwd),
+      factoryTellActor: async (idOrName, message, data, cwd) =>
+        this.#factoryEngine.tellActor(idOrName, message, data, cwd),
       onConversationUpdated: (summary) => {
         this.#indexDb.upsert(summary);
       },
@@ -876,6 +1041,11 @@ export class FabricDaemonServer {
       const existing = this.#indexDb.get(explicitId);
       if (existing) {
         const shard = await this.#ensureShard(existing.shardId);
+        if (params.updateIfExists === true) {
+          const updated = await shard.createConversation({ ...params, id: existing.id });
+          this.#indexDb.upsert(updated);
+          return updated;
+        }
         return shard.getConversation(existing.id);
       }
       const inFlight = this.#inFlightCreatesById.get(explicitId);
@@ -923,6 +1093,38 @@ export class FabricDaemonServer {
   async abort(id: string): Promise<void> {
     const { shard, summary } = await this.#shardForConversation(id);
     await shard.abort(summary.id);
+  }
+
+  async deleteConversation(idOrPrefix: string): Promise<DaemonDeleteConversationResult> {
+    const summary = this.#indexDb.resolve(idOrPrefix);
+    if (!summary) return { deleted: false };
+    const shard = await this.#ensureShard(summary.shardId);
+    const res = await shard.deleteConversation(summary.id);
+    this.#indexDb.remove(summary.id);
+    this.#lastSettlement.delete(summary.id);
+    this.#uiStateByConversation.delete(summary.id);
+    for (const [key, approval] of [...this.#pendingApprovals]) {
+      if (approval.conversationId === summary.id) this.#pendingApprovals.delete(key);
+    }
+    for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
+      if (entry.conversationId !== summary.id) continue;
+      if (entry.timer) clearTimeout(entry.timer);
+      this.#pendingUiPrompts.delete(requestId);
+      entry.resolve({ cancelled: true });
+    }
+    const waiters = this.#waiters.get(summary.id);
+    if (waiters) {
+      this.#waiters.delete(summary.id);
+      const settled: SettlementResult = {
+        conversationId: summary.id,
+        submissionId: 0,
+        status: "unanswered",
+        reason: "deleted",
+        error: "Conversation deleted",
+      };
+      for (const resolve of waiters) resolve(settled);
+    }
+    return { deleted: res.deleted, conversationId: summary.id };
   }
 
   waitForSettlement(id: string, timeoutMs?: number): Promise<SettlementResult> {
@@ -991,6 +1193,150 @@ export class FabricDaemonServer {
       activeConversations,
       totalRssBytes,
       shards: shardStatuses,
+      factory: this.#factoryEngine.status(),
+    };
+  }
+
+  #resolveParentDepth(parentMeta: DaemonConversationMeta): number {
+    if (typeof parentMeta.lineage?.depth === "number" && Number.isSafeInteger(parentMeta.lineage.depth)) {
+      return parentMeta.lineage.depth;
+    }
+    let depth = 0;
+    const seen = new Set<string>([parentMeta.externalId]);
+    let cursor = parentMeta.parentId;
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor);
+      depth += 1;
+      cursor = this.#indexDb.get(cursor)?.parentId;
+    }
+    return depth;
+  }
+
+  async #runFactoryPromptJob(job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown }> {
+    const payload = job.payload;
+    const text =
+      typeof payload.task === "string"
+        ? payload.task
+        : typeof payload.prompt === "string"
+          ? payload.prompt
+          : "";
+    if (!text.trim()) throw new Error(`Factory job ${job.id} missing task/prompt`);
+
+    const conversation = await this.createConversation({
+      id: `job:${job.id}`,
+      kind: job.kind === "agent" ? "agent" : "session",
+      name: typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : `job-${job.id.slice(4, 12)}`,
+      cwd: job.cwd,
+      ...(job.rootId ? { rootId: job.rootId } : {}),
+      ...(typeof payload.model === "string" ? { model: payload.model } : {}),
+      ...(typeof payload.thinking === "string" ? { thinking: payload.thinking as any } : {}),
+      ...(Array.isArray(payload.tools)
+        ? { tools: payload.tools.filter((t): t is string => typeof t === "string") }
+        : {}),
+      ...(typeof payload.systemPrompt === "string" ? { systemPrompt: payload.systemPrompt } : {}),
+      ...(typeof payload.maxTurns === "number" ? { maxTurns: payload.maxTurns } : {}),
+      fullCodeMode: true,
+      updateIfExists: true,
+    });
+    this.#factoryStore.markJobRunning(job.id, conversation.id);
+    await this.submit({ conversationId: conversation.id, content: text, requestId: job.id });
+    const settled = await this.waitForSettlement(conversation.id);
+    if (settled.status !== "done") {
+      throw new Error(settled.error ?? `Factory job ${job.id} ended ${settled.status}`);
+    }
+    return {
+      conversationId: conversation.id,
+      result: {
+        conversationId: conversation.id,
+        text: settled.text ?? "",
+        ...(settled.structured !== undefined ? { structured: settled.structured } : {}),
+        ...(settled.usage ? { usage: settled.usage } : {}),
+      },
+    };
+  }
+
+  async #runFactoryActorTurn(
+    actor: DaemonFactoryActor,
+    job: DaemonFactoryJob,
+  ): Promise<{ conversationId?: string; result: unknown }> {
+    const conversationId = `actor:${actor.id}`;
+    const def = actor.definition;
+    const conversation = await this.createConversation({
+      id: conversationId,
+      kind: "actor",
+      name: actor.name,
+      cwd: actor.cwd,
+      ...(actor.meshRoot ? { meshRoot: actor.meshRoot } : {}),
+      ...(def.model ? { model: def.model } : {}),
+      ...(def.thinking ? { thinking: def.thinking } : {}),
+      ...(def.tools ? { tools: def.tools } : {}),
+      ...(def.extensions !== undefined ? { piExtensionsEnabled: def.extensions } : {}),
+      ...(def.maxTurns !== undefined ? { maxTurns: def.maxTurns } : {}),
+      systemPrompt: def.instructions,
+      fullCodeMode: true,
+      recursive: true,
+      updateIfExists: true,
+    });
+    this.#factoryStore.markJobRunning(job.id, conversation.id);
+    const message = typeof job.payload.message === "string" ? job.payload.message : "";
+    const content =
+      job.payload.data !== undefined
+        ? `${message}\n\n[Actor Event Data]\n${JSON.stringify(job.payload.data, null, 2)}`
+        : message;
+    await this.submit({ conversationId: conversation.id, content, requestId: job.id, whenBusy: "followUp" });
+    const settled = await this.waitForSettlement(conversation.id, def.timeoutMs);
+    if (settled.status !== "done") {
+      throw new Error(settled.error ?? `Actor ${actor.name} turn ended ${settled.status}`);
+    }
+    return {
+      conversationId: conversation.id,
+      result: {
+        actorId: actor.id,
+        actorName: actor.name,
+        conversationId: conversation.id,
+        text: settled.text ?? "",
+        ...(settled.structured !== undefined ? { structured: settled.structured } : {}),
+        ...(settled.usage ? { usage: settled.usage } : {}),
+      },
+    };
+  }
+
+  runGc(params: DaemonGcParams = {}): DaemonGcResult {
+    const dryRun = params.dryRun === true;
+    const olderThanDays = typeof params.olderThanDays === "number" && Number.isFinite(params.olderThanDays)
+      ? Math.max(0, params.olderThanDays)
+      : 30;
+    const maxAgeMs = olderThanDays * 24 * 60 * 60 * 1000;
+    const prunedConversations = dryRun
+      ? this.#indexDb.countPrunableTerminal({ maxAgeMs })
+      : this.#indexDb.pruneTerminal({ maxAgeMs });
+    const prunedFactoryJobs = this.#factoryStore.pruneTerminalJobs(maxAgeMs, dryRun);
+    const prunedLegacyDirs: string[] = [];
+    let freedBytes = 0;
+
+    if (params.pruneLegacyDirs && path.basename(this.paths.stateDir) === DAEMON_STATE_SCHEMA_VERSION) {
+      const parentDir = path.dirname(this.paths.stateDir);
+      try {
+        for (const entry of fs.readdirSync(parentDir)) {
+          if (entry === DAEMON_STATE_SCHEMA_VERSION) continue;
+          const full = path.join(parentDir, entry);
+          freedBytes += measurePathBytes(full);
+          prunedLegacyDirs.push(full);
+          if (!dryRun) {
+            fs.rmSync(full, { recursive: true, force: true });
+          }
+        }
+      } catch {
+        // Ignore unreadable parent directory.
+      }
+    }
+
+    return {
+      dryRun,
+      prunedConversations,
+      prunedFactoryJobs,
+      prunedLegacyDirs,
+      freedBytes,
     };
   }
 
@@ -1455,7 +1801,13 @@ export class FabricDaemonServer {
         case "conversation.configure": {
           const p = params as unknown as DaemonConfigureParams;
           const { shard, summary } = await this.#shardForConversation(p.conversationId);
-          replyOk(await shard.configure({ ...p, conversationId: summary.id }));
+          const updated = await shard.configure({ ...p, conversationId: summary.id });
+          this.#indexDb.upsert(updated);
+          replyOk(updated);
+          return;
+        }
+        case "conversation.delete": {
+          replyOk(await this.deleteConversation(String(params.conversationId ?? "")));
           return;
         }
         case "conversation.compact": {
@@ -1642,11 +1994,91 @@ export class FabricDaemonServer {
           replyOk({ ok: true });
           return;
         }
-        default:
+        default: {
+          const factory = await this.#handleFactoryRequest(req.method, params);
+          if (factory.handled) {
+            replyOk(factory.result);
+            return;
+          }
           replyErr(new Error(`Unknown daemon method: ${req.method}`), "METHOD_NOT_FOUND");
+        }
       }
     } catch (error) {
       replyErr(error);
+    }
+  }
+
+  async #handleFactoryRequest(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<{ handled: true; result: unknown } | { handled: false }> {
+    const cwd = typeof params.cwd === "string" ? params.cwd : undefined;
+    const actorKey = String(params.id ?? params.name ?? "");
+    switch (method) {
+      case "factory.status":
+        return { handled: true, result: this.#factoryEngine.status() };
+      case "factory.jobs.enqueue":
+        return {
+          handled: true,
+          result: this.#factoryEngine.enqueueJob(params as unknown as DaemonFactoryEnqueueParams),
+        };
+      case "factory.jobs.get":
+        return { handled: true, result: this.#factoryEngine.getJob(String(params.id ?? "")) ?? null };
+      case "factory.jobs.list":
+        return {
+          handled: true,
+          result: { jobs: this.#factoryEngine.listJobs(params as DaemonFactoryJobsFilter) },
+        };
+      case "factory.jobs.retry":
+        return { handled: true, result: this.#factoryEngine.retryJob(String(params.id ?? "")) };
+      case "factory.jobs.cancel":
+        return { handled: true, result: this.#factoryEngine.cancelJob(String(params.id ?? "")) };
+      case "factory.schedules.upsert":
+        return {
+          handled: true,
+          result: this.#factoryEngine.upsertSchedule(params as unknown as DaemonFactoryScheduleUpsertParams),
+        };
+      case "factory.schedules.list":
+        return { handled: true, result: { schedules: this.#factoryEngine.listSchedules() } };
+      case "factory.schedules.delete":
+        return {
+          handled: true,
+          result: { deleted: this.#factoryEngine.deleteSchedule(String(params.id ?? "")) },
+        };
+      case "factory.actors.upsert":
+        return {
+          handled: true,
+          result: this.#factoryEngine.upsertActor(params as unknown as DaemonFactoryActorUpsertParams),
+        };
+      case "factory.actors.list":
+        return { handled: true, result: { actors: this.#factoryEngine.listActors(cwd) } };
+      case "factory.actors.get":
+        return { handled: true, result: this.#factoryEngine.getActor(actorKey, cwd) ?? null };
+      case "factory.actors.delete":
+        return {
+          handled: true,
+          result: { deleted: await this.#factoryEngine.deleteActor(actorKey, cwd) },
+        };
+      case "factory.actors.ask":
+        return {
+          handled: true,
+          result: await this.#factoryEngine.askActor(
+            actorKey,
+            String(params.message ?? ""),
+            params.data,
+            typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+            cwd,
+          ),
+        };
+      case "factory.actors.tell":
+        return {
+          handled: true,
+          result: this.#factoryEngine.tellActor(actorKey, String(params.message ?? ""), params.data, cwd),
+        };
+      case "daemon.gc":
+        return { handled: true, result: this.runGc(params as DaemonGcParams) };
+      default:
+        return { handled: false };
     }
   }
 
@@ -1654,6 +2086,10 @@ export class FabricDaemonServer {
     if (this.#closing || this.idleExitMs <= 0) return;
     if (Date.now() - this.#lastPruneAt >= 60_000) this.#pruneIndex();
     const snap = await this.status().catch(() => undefined);
+    const pins = this.#factoryStore.countFactoryPins();
+    if (pins !== this.#idleState.factoryPins) {
+      this.#stepIdle({ type: "SetFactoryPins", pins });
+    }
     // Reconcile verified idle state against live shard activity counts before ticking.
     this.#idleState = {
       ...this.#idleState,
@@ -1694,8 +2130,10 @@ export class FabricDaemonServer {
         this.#server.close(() => resolve());
       });
 
+      await this.#factoryEngine.stop().catch(() => undefined);
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));
       this.#shards.clear();
+      this.#factoryStore.close();
       this.#indexDb.close();
 
       try {

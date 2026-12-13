@@ -80,28 +80,30 @@ export const daemonIdleStep = /* @__PURE__ */ (() => {
 // Generated from the machine daemon idle lifecycle. step consumes its state: keep the one it returns (fork to branch).
 function init(params) {
   const env = {"idleExitMs": $n(params["idleExitMs"], "param idleExitMs")}, s = {};
-  return {scalars: {"phase": 0, "clients": 0, "activeRuns": 0, "idleSince": 0, "shouldClose": 0}, maps: {}};
+  return {scalars: {"phase": 0, "clients": 0, "activeRuns": 0, "factoryPins": 0, "idleSince": 0, "shouldClose": 0}, maps: {}};
 }
 function step(params, state, input) {
-  const env = {"idleExitMs": $n(params["idleExitMs"], "param idleExitMs"), "event": $n(input["event"], "input event"), "now": $n(input["now"], "input now")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const env = {"idleExitMs": $n(params["idleExitMs"], "param idleExitMs"), "event": $n(input["event"], "input event"), "now": $n(input["now"], "input now"), "pins": $n(input["pins"], "input pins")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
   const flag0 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] <= 1));
   const flag1 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] <= 1) && (1 <= s["clients"]));
   const flag2 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] <= 1));
   const flag3 = ((env["event"] === 3) && (0 <= 0) && (s["phase"] <= 1) && (1 <= s["activeRuns"]));
-  const flag4 = ((env["event"] === 4) && (0 <= 0) && (s["phase"] === 0) && (((s["clients"] === 0) && (s["activeRuns"] === 0)) && (0 < env["idleExitMs"])));
-  const flag5 = ((env["event"] === 4) && (0 <= 0) && (s["phase"] === 1) && (((s["clients"] === 0) && (s["activeRuns"] === 0)) && (0 < env["idleExitMs"]) && ($x(s["idleSince"] + env["idleExitMs"]) <= env["now"])));
-  const flag6 = ((env["event"] === 4) && (0 <= 0) && (s["phase"] === 1) && ((!((s["clients"] === 0) && (s["activeRuns"] === 0))) || (env["idleExitMs"] === 0)));
-  const flag7 = ((env["event"] === 5) && (0 <= 0) && (s["phase"] <= 1));
-  const flag8 = flag0;
-  const flag9 = flag1;
-  const flag10 = flag2;
-  const flag11 = flag3;
-  const flag12 = flag4;
-  const flag13 = flag5;
-  const flag14 = (flag6 && (!flag5));
-  const flag15 = flag7;
-  if (!(env["event"] < 6)) throw new RangeError("daemon idle lifecycle: the request fails the rule's assumption, so no proof covers the step it would take");
-  const scalars = {...s, "clients": (flag8 ? $x(s["clients"] + 1) : (flag9 ? Math.max(0, s["clients"] - 1) : s["clients"])), "activeRuns": (flag10 ? $x(s["activeRuns"] + 1) : (flag11 ? Math.max(0, s["activeRuns"] - 1) : s["activeRuns"])), "idleSince": ((flag8 || flag9 || flag10 || flag11 || flag14) ? 0 : (flag12 ? env["now"] : s["idleSince"])), "phase": ((flag8 || flag9 || flag10 || flag11 || flag14) ? 0 : (flag12 ? 1 : ((flag13 || flag15) ? 2 : s["phase"]))), "shouldClose": ((((flag8 || flag9 || flag10 || flag11 || flag12 || flag14) && (0 < 0)) || ((!(flag8 || flag9 || flag10 || flag11 || flag12 || flag14)) && (((flag13 || flag15) && (0 <= 0)) || ((!(flag13 || flag15)) && (0 < 0))))) ? 1 : 0)};
+  const flag4 = ((env["event"] === 4) && (0 <= 0) && (s["phase"] <= 1));
+  const flag5 = ((env["event"] === 5) && (0 <= 0) && (s["phase"] === 0) && ((((s["clients"] === 0) && (s["activeRuns"] === 0)) && (s["factoryPins"] === 0)) && (0 < env["idleExitMs"])));
+  const flag6 = ((env["event"] === 5) && (0 <= 0) && (s["phase"] === 1) && ((((s["clients"] === 0) && (s["activeRuns"] === 0)) && (s["factoryPins"] === 0)) && (0 < env["idleExitMs"]) && ($x(s["idleSince"] + env["idleExitMs"]) <= env["now"])));
+  const flag7 = ((env["event"] === 5) && (0 <= 0) && (s["phase"] === 1) && ((!(((s["clients"] === 0) && (s["activeRuns"] === 0)) && (s["factoryPins"] === 0))) || (env["idleExitMs"] === 0)));
+  const flag8 = ((env["event"] === 6) && (0 <= 0) && (s["phase"] <= 1));
+  const flag9 = flag0;
+  const flag10 = flag1;
+  const flag11 = flag2;
+  const flag12 = flag3;
+  const flag13 = flag4;
+  const flag14 = flag5;
+  const flag15 = flag6;
+  const flag16 = (flag7 && (!flag6));
+  const flag17 = flag8;
+  if (!(env["event"] < 7)) throw new RangeError("daemon idle lifecycle: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "clients": (flag9 ? $x(s["clients"] + 1) : (flag10 ? Math.max(0, s["clients"] - 1) : s["clients"])), "activeRuns": (flag11 ? $x(s["activeRuns"] + 1) : (flag12 ? Math.max(0, s["activeRuns"] - 1) : s["activeRuns"])), "factoryPins": (flag13 ? env["pins"] : s["factoryPins"]), "idleSince": ((flag9 || flag10 || flag11 || flag12 || flag13 || flag16) ? 0 : (flag14 ? env["now"] : s["idleSince"])), "phase": ((flag9 || flag10 || flag11 || flag12 || flag13 || flag16) ? 0 : (flag14 ? 1 : ((flag15 || flag17) ? 2 : s["phase"]))), "shouldClose": ((((flag9 || flag10 || flag11 || flag12 || flag13 || flag14 || flag16) && (0 < 0)) || ((!(flag9 || flag10 || flag11 || flag12 || flag13 || flag14 || flag16)) && (((flag15 || flag17) && (0 <= 0)) || ((!(flag15 || flag17)) && (0 < 0))))) ? 1 : 0)};
   return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
 }
 return { init, step };
@@ -146,6 +148,39 @@ function step(params, state, input) {
   const flag13 = flag6;
   if (!((env["event"] < 5) && (env["hasInteractiveClient"] <= 1) && (env["clientMatches"] <= 1))) throw new RangeError("daemon ui prompt gate: the request fails the rule's assumption, so no proof covers the step it would take");
   const scalars = {...s, "phase": (flag7 ? 1 : ((flag8 || flag10 || flag11 || flag12) ? 3 : (flag9 ? 2 : s["phase"]))), "action": (flag7 ? 1 : ((flag8 || flag10 || flag11 || flag12) ? 3 : (flag9 ? 2 : (flag13 ? 0 : 0))))};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();
+
+export const daemonFactoryJobStep = /* @__PURE__ */ (() => {
+// Generated from the machine daemon factory job lifecycle. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {"maxAttempts": $n(params["maxAttempts"], "param maxAttempts")}, s = {};
+  return {scalars: {"phase": 0, "attempts": 0, "action": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"maxAttempts": $n(params["maxAttempts"], "param maxAttempts"), "event": $n(input["event"], "input event")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const flag0 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && (s["attempts"] < env["maxAttempts"]));
+  const flag1 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 1));
+  const flag2 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 2));
+  const flag3 = ((env["event"] === 3) && (0 <= 0) && ((1 <= s["phase"]) && (s["phase"] <= 2)) && ($x(s["attempts"] + 1) < env["maxAttempts"]));
+  const flag4 = ((env["event"] === 3) && (0 <= 0) && ((1 <= s["phase"]) && (s["phase"] <= 2)) && (env["maxAttempts"] <= $x(s["attempts"] + 1)));
+  const flag5 = ((env["event"] === 4) && (0 <= 0) && (s["phase"] === 4));
+  const flag6 = ((env["event"] === 5) && (0 <= 0) && ((s["phase"] <= 2) || (s["phase"] === 4)));
+  const flag7 = ((env["event"] === 6) && (0 <= 0) && ((1 <= s["phase"]) && (s["phase"] <= 2)) && ($x(s["attempts"] + 1) < env["maxAttempts"]));
+  const flag8 = ((env["event"] === 6) && (0 <= 0) && ((1 <= s["phase"]) && (s["phase"] <= 2)) && (env["maxAttempts"] <= $x(s["attempts"] + 1)));
+  const flag9 = flag0;
+  const flag10 = flag1;
+  const flag11 = flag2;
+  const flag12 = flag3;
+  const flag13 = (flag4 && (!flag3));
+  const flag14 = flag5;
+  const flag15 = flag6;
+  const flag16 = flag7;
+  const flag17 = (flag8 && (!flag7));
+  if (!(env["event"] < 7)) throw new RangeError("daemon factory job lifecycle: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "attempts": ((flag12 || flag13 || flag16 || flag17) ? $x(s["attempts"] + 1) : s["attempts"]), "phase": (flag9 ? 1 : (flag10 ? 2 : (flag11 ? 3 : ((flag12 || flag16) ? 4 : ((flag13 || flag17) ? 5 : (flag14 ? 0 : (flag15 ? 6 : s["phase"]))))))), "action": ((flag9 || flag14) ? 0 : (flag10 ? 1 : (flag11 ? 2 : ((flag12 || flag16) ? 3 : ((flag13 || flag17) ? 4 : (flag15 ? 5 : 0))))))};
   return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
 }
 return { init, step };

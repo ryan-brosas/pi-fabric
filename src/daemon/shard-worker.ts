@@ -6,6 +6,10 @@ import type {
   DaemonConfigureParams,
   DaemonCreateConversationParams,
   DaemonEntriesParams,
+  DaemonFactoryActorUpsertParams,
+  DaemonFactoryEnqueueParams,
+  DaemonFactoryJobsFilter,
+  DaemonFactoryScheduleUpsertParams,
   DaemonSubmitParams,
   DaemonSyncUiClientStateParams,
   DaemonTransformMarkdownParams,
@@ -79,6 +83,22 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       steerAgent: (id, message) => callBridge("steerAgent", { id, message }),
       followUpAgent: (id, message) => callBridge("followUpAgent", { id, message }),
       stopAgent: (id) => callBridge("stopAgent", { id }),
+      factoryStatus: () => callBridge("factoryStatus"),
+      factoryEnqueueJob: (params) => callBridge("factoryEnqueueJob", params),
+      factoryGetJob: (id) => callBridge("factoryGetJob", { id }),
+      factoryListJobs: (filter) => callBridge("factoryListJobs", filter),
+      factoryRetryJob: (id) => callBridge("factoryRetryJob", { id }),
+      factoryCancelJob: (id) => callBridge("factoryCancelJob", { id }),
+      factoryUpsertSchedule: (params) => callBridge("factoryUpsertSchedule", params),
+      factoryListSchedules: () => callBridge("factoryListSchedules"),
+      factoryDeleteSchedule: (id) => callBridge("factoryDeleteSchedule", { id }),
+      factoryUpsertActor: (params) => callBridge("factoryUpsertActor", params),
+      factoryListActors: (cwd) => callBridge("factoryListActors", { cwd }),
+      factoryDeleteActor: (idOrName, cwd) => callBridge("factoryDeleteActor", { idOrName, cwd }),
+      factoryAskActor: (idOrName, message, data, timeoutMs, cwd) =>
+        callBridge("factoryAskActor", { idOrName, message, data, timeoutMs, cwd }),
+      factoryTellActor: (idOrName, message, data, cwd) =>
+        callBridge("factoryTellActor", { idOrName, message, data, cwd }),
       onConversationUpdated: (summary) => send({ type: "event", event: { kind: "conversation_updated", summary } }),
       onApprovalRequested: (approval) => send({ type: "event", event: { kind: "approval_requested", approval } }),
       onUiEffect: (conversationId, effect) => send({ type: "event", event: { kind: "ui_effect", conversationId, effect } }),
@@ -111,6 +131,8 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
         return { ok: true };
       case "conversation.configure":
         return shard.configure(params as DaemonConfigureParams);
+      case "conversation.delete":
+        return shard.deleteConversation((params as { conversationId: string }).conversationId);
       case "conversation.compact": {
         const p = params as { conversationId: string; instructions?: string };
         return shard.compact(p.conversationId, p.instructions);

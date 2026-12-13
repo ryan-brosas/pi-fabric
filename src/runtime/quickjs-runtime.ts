@@ -109,7 +109,7 @@ const __toolsBase = {
     "fabric.$search",
     typeof args === "string" ? { query: args } : args,
   ),
-  describe: (args) => __call("fabric.$describe", args),
+  describe: (args) => __call("fabric.$describe", typeof args === "string" ? { ref: args } : args),
   call: (args) => __call("fabric.$call", args),
   progress: (args) => __call("fabric.$progress", args),
   models: () => __call("fabric.$models", {}),
@@ -541,6 +541,14 @@ globalThis.agents = Object.freeze({
   "import": (args) => __call("agents.import", args),
   "export": (args) => __call("agents.export", args),
   log: (args) => __call("agents.log", args),
+  enqueue: (args) => __call("agents.enqueue", args),
+  jobs: (args = {}) => __call("agents.jobs", args),
+  job: (args) => __call("agents.job", args),
+  retryJob: (args) => __call("agents.retryJob", args),
+  cancelJob: (args) => __call("agents.cancelJob", args),
+  schedule: (args) => __call("agents.schedule", args),
+  schedules: () => __call("agents.schedules", {}),
+  unschedule: (args) => __call("agents.unschedule", args),
 });
 globalThis.mesh = Object.freeze({
   self: () => __call("mesh.self", {}),

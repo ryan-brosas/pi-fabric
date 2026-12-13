@@ -27,8 +27,19 @@ import {
   type DaemonConversationKind,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
+  type DaemonDeleteConversationResult,
   type DaemonDiscoveredResources,
   type DaemonEntriesParams,
+  type DaemonFactoryActor,
+  type DaemonFactoryActorUpsertParams,
+  type DaemonFactoryEnqueueParams,
+  type DaemonFactoryJob,
+  type DaemonFactoryJobsFilter,
+  type DaemonFactorySchedule,
+  type DaemonFactoryScheduleUpsertParams,
+  type DaemonFactoryStatusSnapshot,
+  type DaemonGcParams,
+  type DaemonGcResult,
   type DaemonListConversationsParams,
   type DaemonModelSummary,
   type DaemonOwnerRecord,
@@ -500,6 +511,10 @@ export class FabricDaemonClient {
     return this.call("conversation.configure", params);
   }
 
+  deleteConversation(conversationId: string): Promise<DaemonDeleteConversationResult> {
+    return this.call("conversation.delete", { conversationId });
+  }
+
   compact(conversationId: string, instructions?: string): Promise<{ taskId: number }> {
     return this.call("conversation.compact", { conversationId, ...(instructions ? { instructions } : {}) });
   }
@@ -555,6 +570,96 @@ export class FabricDaemonClient {
 
   execBash(params: DaemonBashExecParams): Promise<{ exitCode: number; output: string }> {
     return this.call("bash.exec", params, (params.timeoutMs ?? 60_000) + 5_000);
+  }
+
+  factoryStatus(): Promise<DaemonFactoryStatusSnapshot> {
+    return this.call("factory.status");
+  }
+
+  factoryEnqueueJob(params: DaemonFactoryEnqueueParams): Promise<DaemonFactoryJob> {
+    return this.call("factory.jobs.enqueue", params);
+  }
+
+  factoryGetJob(id: string): Promise<DaemonFactoryJob | null> {
+    return this.call("factory.jobs.get", { id });
+  }
+
+  factoryListJobs(filter: DaemonFactoryJobsFilter = {}): Promise<{ jobs: DaemonFactoryJob[] }> {
+    return this.call("factory.jobs.list", filter);
+  }
+
+  factoryRetryJob(id: string): Promise<DaemonFactoryJob> {
+    return this.call("factory.jobs.retry", { id });
+  }
+
+  factoryCancelJob(id: string): Promise<DaemonFactoryJob> {
+    return this.call("factory.jobs.cancel", { id });
+  }
+
+  factoryUpsertSchedule(params: DaemonFactoryScheduleUpsertParams): Promise<DaemonFactorySchedule> {
+    return this.call("factory.schedules.upsert", params);
+  }
+
+  factoryListSchedules(): Promise<{ schedules: DaemonFactorySchedule[] }> {
+    return this.call("factory.schedules.list");
+  }
+
+  factoryDeleteSchedule(id: string): Promise<{ deleted: boolean }> {
+    return this.call("factory.schedules.delete", { id });
+  }
+
+  factoryUpsertActor(params: DaemonFactoryActorUpsertParams): Promise<DaemonFactoryActor> {
+    return this.call("factory.actors.upsert", params);
+  }
+
+  factoryListActors(cwd?: string): Promise<{ actors: DaemonFactoryActor[] }> {
+    return this.call("factory.actors.list", cwd ? { cwd } : {});
+  }
+
+  factoryGetActor(idOrName: string, cwd?: string): Promise<DaemonFactoryActor | null> {
+    return this.call("factory.actors.get", { id: idOrName, ...(cwd ? { cwd } : {}) });
+  }
+
+  factoryDeleteActor(idOrName: string, cwd?: string): Promise<{ deleted: boolean }> {
+    return this.call("factory.actors.delete", { id: idOrName, ...(cwd ? { cwd } : {}) });
+  }
+
+  factoryAskActor(
+    idOrName: string,
+    message: string,
+    data?: unknown,
+    timeoutMs?: number,
+    cwd?: string,
+  ): Promise<{ actor: DaemonFactoryActor; job: DaemonFactoryJob; result: unknown }> {
+    return this.call(
+      "factory.actors.ask",
+      {
+        id: idOrName,
+        message,
+        ...(data !== undefined ? { data } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(cwd ? { cwd } : {}),
+      },
+      (timeoutMs ?? 15 * 60_000) + 5_000,
+    );
+  }
+
+  factoryTellActor(
+    idOrName: string,
+    message: string,
+    data?: unknown,
+    cwd?: string,
+  ): Promise<{ actor: DaemonFactoryActor; job: DaemonFactoryJob }> {
+    return this.call("factory.actors.tell", {
+      id: idOrName,
+      message,
+      ...(data !== undefined ? { data } : {}),
+      ...(cwd ? { cwd } : {}),
+    });
+  }
+
+  gc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
+    return this.call("daemon.gc", params);
   }
 
   close(): void {

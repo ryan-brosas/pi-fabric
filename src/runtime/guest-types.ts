@@ -916,6 +916,54 @@ interface FabricAgentsApi {
     before?: number;
     runId?: string;
   }): Promise<FabricActorLog | FabricAgentLog>;
+  enqueue(args: {
+    kind?: "prompt" | "agent" | "actor_turn";
+    task?: string;
+    prompt?: string;
+    actorId?: string;
+    message?: string;
+    data?: unknown;
+    payload?: Record<string, unknown>;
+    pool?: string;
+    cwd?: string;
+    model?: string;
+    thinking?: FabricThinking;
+    tools?: string[];
+    systemPrompt?: string;
+    maxTurns?: number;
+    priority?: number;
+    maxAttempts?: number;
+    runAt?: number;
+    idempotencyKey?: string;
+    name?: string;
+  }): Promise<Record<string, unknown>>;
+  jobs(args?: {
+    status?: "Queued" | "Claimed" | "Running" | "Completed" | "RetryWait" | "DeadLetter" | "Cancelled";
+    pool?: string;
+    kind?: "prompt" | "agent" | "actor_turn";
+    limit?: number;
+    offset?: number;
+  }): Promise<Array<Record<string, unknown>>>;
+  job(args: { id: string }): Promise<Record<string, unknown> | null>;
+  retryJob(args: { id: string }): Promise<Record<string, unknown>>;
+  cancelJob(args: { id: string }): Promise<Record<string, unknown>>;
+  schedule(args: {
+    id?: string;
+    name: string;
+    kind: "cron" | "interval" | "once";
+    cronExpr?: string;
+    intervalMs?: number;
+    runAt?: number;
+    jobKind?: "prompt" | "agent" | "actor_turn";
+    payload: Record<string, unknown>;
+    pool?: string;
+    priority?: number;
+    maxAttempts?: number;
+    enabled?: boolean;
+    cwd?: string;
+  }): Promise<Record<string, unknown>>;
+  schedules(): Promise<Array<Record<string, unknown>>>;
+  unschedule(args: { id: string }): Promise<{ deleted: boolean }>;
 }
 interface FabricMcpResult {
   text: string;

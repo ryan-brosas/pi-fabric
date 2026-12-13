@@ -32,6 +32,10 @@ try {
     const bridgePiExtensionsRaw = parseArg(argv, "--bridge-pi-extensions");
     const bridgePiExtensions =
       bridgePiExtensionsRaw === "true" ? true : bridgePiExtensionsRaw === "false" ? false : undefined;
+    const factoryMaxConcurrentRaw = parseArg(argv, "--factory-max-concurrent");
+    const maxConcurrentAgentsRaw = parseArg(argv, "--max-concurrent-agents");
+    const maxAgentDepthRaw = parseArg(argv, "--max-agent-depth");
+    const budgetUsdRaw = parseArg(argv, "--budget-usd");
 
     const { FabricDaemonServer } = await import("./server.js");
     const server = await FabricDaemonServer.start({
@@ -44,6 +48,10 @@ try {
       ...(contextRetentionRaw ? { contextRetentionMs: Number.parseInt(contextRetentionRaw, 10) } : {}),
       ...(documentRetentionRaw ? { documentRetentionMs: Number.parseInt(documentRetentionRaw, 10) } : {}),
       ...(bridgePiExtensions !== undefined ? { bridgePiExtensions } : {}),
+      ...(factoryMaxConcurrentRaw ? { factoryMaxConcurrent: Number.parseInt(factoryMaxConcurrentRaw, 10) } : {}),
+      ...(maxConcurrentAgentsRaw ? { maxConcurrentAgents: Number.parseInt(maxConcurrentAgentsRaw, 10) } : {}),
+      ...(maxAgentDepthRaw ? { maxAgentDepth: Number.parseInt(maxAgentDepthRaw, 10) } : {}),
+      ...(budgetUsdRaw ? { budgetUsd: Number.parseFloat(budgetUsdRaw) } : {}),
     });
 
     const shutdown = () => {

@@ -5,6 +5,7 @@ import {
   resolveDaemonPaths,
   type DaemonConversationKind,
   type DaemonConversationStatus,
+  type DaemonFactoryJobStatus,
 } from "../daemon/protocol.js";
 import { InteractiveHostClient } from "./host/client.js";
 import { type InteractiveHostStatusSnapshot } from "./host/protocol.js";
@@ -27,7 +28,7 @@ function formatDuration(ms: number): string {
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|schedules|actors> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -36,19 +37,26 @@ function daemonUsage(): string {
     "  ls               List conversations across all shards",
     "  logs             Show recent daemon log output",
     "  abort <id|--all> Abort a running daemon conversation (or all active runs)",
+    "  gc               Prune old terminal conversations, jobs, and legacy state dirs",
+    "  jobs             List daemon factory background jobs",
+    "  schedules        List daemon factory schedules",
+    "  actors           List daemon factory durable actors",
     "",
     "Options:",
     "  --json                        Emit JSON output",
     "  --all                         Abort every active conversation (abort)",
+    "  --dry-run                     Preview GC changes without deleting (gc)",
+    "  --older-than-days <n>         Prune terminal items older than N days (gc, default 30)",
+    "  --prune-legacy-dirs           Remove non-v1 sibling directories in state parent (gc)",
     "  --max-shards <n>              Max shard processes (start)",
     "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
     "  --document-retention-ms <ms>  Inactive document eviction window (start)",
     "  --bridge-pi-extensions <bool> Enable/disable Pi ExtensionAPI bridging (start)",
-    "  --cwd <dir>                   Filter conversations by cwd (ls)",
+    "  --cwd <dir>                   Filter conversations/actors by cwd (ls, actors)",
     "  --kind <session|agent|actor>  Filter conversations by kind (ls)",
-    "  --status <status>             Filter conversations by status (ls)",
-    "  --limit <n>                   Max rows to list (ls, default 50)",
+    "  --status <status>             Filter conversations or jobs by status (ls, jobs)",
+    "  --limit <n>                   Max rows to list (ls, jobs, default 50)",
     "  --lines <n>                   Log lines to print (logs, default 50)",
     "  --agent-dir <dir>             Override Pi agent directory",
     "  --state-dir <dir>             Override daemon state directory",
@@ -59,6 +67,9 @@ function daemonUsage(): string {
 interface DaemonSubOptions {
   json: boolean;
   all: boolean;
+  dryRun: boolean;
+  olderThanDays?: number;
+  pruneLegacyDirs: boolean;
   targetId?: string;
   maxShards?: number;
   idleExitMs?: number;
@@ -67,7 +78,7 @@ interface DaemonSubOptions {
   bridgePiExtensions?: boolean;
   cwd?: string;
   kind?: DaemonConversationKind;
-  status?: DaemonConversationStatus;
+  status?: string;
   limit: number;
   lines: number;
   agentDir?: string;
@@ -76,7 +87,7 @@ interface DaemonSubOptions {
 }
 
 function parseDaemonOptions(argv: string[]): DaemonSubOptions {
-  const opts: DaemonSubOptions = { json: false, all: false, limit: 50, lines: 50 };
+  const opts: DaemonSubOptions = { json: false, all: false, dryRun: false, pruneLegacyDirs: false, limit: 50, lines: 50 };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     const take = (): string => {
@@ -90,6 +101,15 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
         break;
       case "--all":
         opts.all = true;
+        break;
+      case "--dry-run":
+        opts.dryRun = true;
+        break;
+      case "--older-than-days":
+        opts.olderThanDays = Number.parseFloat(take());
+        break;
+      case "--prune-legacy-dirs":
+        opts.pruneLegacyDirs = true;
         break;
       case "--max-shards":
         opts.maxShards = Number.parseInt(take(), 10);
@@ -301,6 +321,12 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
           `    shard-${shard.shardId}: pid=${shard.pid}${shard.inProcess ? " (in-process)" : ""} rss=${formatBytes(shard.rssBytes)} heap=${formatBytes(shard.heapUsedBytes)} convs=${shard.activeConversations}/${shard.totalConversations}`,
         );
       }
+      if (status.factory) {
+        const f = status.factory;
+        lines.push(
+          `  Factory:        jobs=${f.activeJobs}/${f.maxConcurrent} active (${f.totalJobs} total), schedules=${f.enabledSchedules}/${f.schedules}, actors=${f.enabledActors}/${f.actors}, pins=${f.pins}`,
+        );
+      }
       const uiLines = formatUiHostLines();
       if (uiLines.length > 0) {
         lines.push(``, ...uiLines);
@@ -326,7 +352,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       const { conversations: items } = await client.listConversations({
         ...(opts.cwd ? { cwd: opts.cwd } : {}),
         ...(opts.kind ? { kind: opts.kind } : {}),
-        ...(opts.status ? { status: opts.status } : {}),
+        ...(opts.status ? { status: opts.status as DaemonConversationStatus } : {}),
         limit: opts.limit,
       });
       if (opts.json) {
@@ -399,6 +425,124 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         process.stdout.write("No active daemon conversations to abort.\n");
       } else {
         process.stdout.write(`Abort requested for ${aborted.length} conversation(s): ${aborted.map((id) => id.slice(0, 12)).join(", ")}\n`);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "gc") {
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ running: false, dryRun: opts.dryRun, prunedConversations: 0, prunedFactoryJobs: 0, prunedLegacyDirs: [], freedBytes: 0 })}\n`);
+      } else {
+        process.stdout.write("pi-fabric daemon is not running.\n");
+      }
+      return 0;
+    }
+    try {
+      const result = await client.gc({
+        dryRun: opts.dryRun,
+        ...(opts.olderThanDays !== undefined ? { olderThanDays: opts.olderThanDays } : {}),
+        pruneLegacyDirs: opts.pruneLegacyDirs,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        const mode = result.dryRun ? " (dry-run)" : "";
+        process.stdout.write(
+          `Daemon GC${mode}: conversations=${result.prunedConversations}, factoryJobs=${result.prunedFactoryJobs}, legacyDirs=${result.prunedLegacyDirs.length}, freed=${formatBytes(result.freedBytes)}\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "jobs") {
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) process.stdout.write("[]\n");
+      else process.stdout.write("pi-fabric daemon is not running.\n");
+      return 0;
+    }
+    try {
+      const { jobs } = await client.factoryListJobs({
+        ...(opts.status ? { status: opts.status as DaemonFactoryJobStatus } : {}),
+        limit: opts.limit,
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(jobs, null, 2)}\n`);
+        return 0;
+      }
+      if (jobs.length === 0) {
+        process.stdout.write("No factory jobs found.\n");
+        return 0;
+      }
+      for (const job of jobs) {
+        process.stdout.write(
+          `${job.id.padEnd(22)} ${job.kind.padEnd(11)} ${job.status.padEnd(11)} pool=${job.pool} attempts=${job.attempts}/${job.maxAttempts} cwd=${job.cwd}\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "schedules") {
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) process.stdout.write("[]\n");
+      else process.stdout.write("pi-fabric daemon is not running.\n");
+      return 0;
+    }
+    try {
+      const { schedules } = await client.factoryListSchedules();
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(schedules, null, 2)}\n`);
+        return 0;
+      }
+      if (schedules.length === 0) {
+        process.stdout.write("No factory schedules found.\n");
+        return 0;
+      }
+      for (const sched of schedules) {
+        const trigger = sched.cronExpr ?? (sched.intervalMs ? `${sched.intervalMs}ms` : String(sched.runAt ?? "-"));
+        process.stdout.write(
+          `${sched.id.padEnd(20)} ${sched.kind.padEnd(9)} ${sched.enabled ? "enabled " : "disabled"} trigger=${trigger} name=${sched.name}\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "actors") {
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) process.stdout.write("[]\n");
+      else process.stdout.write("pi-fabric daemon is not running.\n");
+      return 0;
+    }
+    try {
+      const { actors } = await client.factoryListActors(opts.cwd);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(actors, null, 2)}\n`);
+        return 0;
+      }
+      if (actors.length === 0) {
+        process.stdout.write("No factory actors found.\n");
+        return 0;
+      }
+      for (const actor of actors) {
+        process.stdout.write(
+          `${actor.id.padEnd(20)} ${actor.status.padEnd(8)} ${actor.enabled ? "enabled " : "disabled"} topics=${(actor.definition.topics ?? []).join(",") || "-"} name=${actor.name} cwd=${actor.cwd}\n`,
+        );
       }
       return 0;
     } finally {

@@ -4,6 +4,7 @@ import {
   daemonAuthGate as authMachine,
   daemonEligibility as eligibilityMachine,
   daemonExtensionBridge as extensionBridgeMachine,
+  daemonFactoryJobStep as factoryJobMachine,
   daemonIdleStep as idleMachine,
   daemonShardRouting as shardRoutingMachine,
   daemonUiPromptStep as uiPromptMachine,
@@ -22,10 +23,13 @@ export const VERIFIED_APPROVAL_PHASES = ["None", "Pending", "Approved", "Denied"
 export const VERIFIED_APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const;
 export const VERIFIED_APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
 export const VERIFIED_IDLE_PHASES = ["Running", "IdleArmed", "Closing"] as const;
-export const VERIFIED_IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "Tick", "Shutdown"] as const;
+export const VERIFIED_IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "SetFactoryPins", "Tick", "Shutdown"] as const;
 export const VERIFIED_UI_PROMPT_PHASES = ["None", "Pending", "Resolved", "Cancelled"] as const;
 export const VERIFIED_UI_PROMPT_EVENTS = ["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"] as const;
 export const VERIFIED_UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as const;
+const VERIFIED_FACTORY_JOB_PHASES = ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"] as const;
+const VERIFIED_FACTORY_JOB_EVENTS = ["Claim", "Start", "Complete", "Fail", "RequeueDue", "Cancel", "Recover"] as const;
+const VERIFIED_FACTORY_JOB_ACTIONS = ["Noop", "Dispatch", "RecordComplete", "ScheduleRetry", "DeadLetter", "Cancel"] as const;
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
@@ -35,6 +39,8 @@ export type VerifiedApprovalAction = (typeof VERIFIED_APPROVAL_ACTIONS)[number];
 export type VerifiedIdlePhase = (typeof VERIFIED_IDLE_PHASES)[number];
 export type VerifiedUiPromptPhase = (typeof VERIFIED_UI_PROMPT_PHASES)[number];
 export type VerifiedUiPromptAction = (typeof VERIFIED_UI_PROMPT_ACTIONS)[number];
+type VerifiedFactoryJobPhase = (typeof VERIFIED_FACTORY_JOB_PHASES)[number];
+type VerifiedFactoryJobAction = (typeof VERIFIED_FACTORY_JOB_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -257,11 +263,13 @@ export interface VerifiedIdleState {
   phase: VerifiedIdlePhase;
   clients: number;
   activeRuns: number;
+  factoryPins: number;
   idleSince: number;
 }
 
 export type VerifiedIdleEvent =
   | { type: "ClientConnect" | "ClientDisconnect" | "RunStart" | "RunEnd" | "Shutdown" }
+  | { type: "SetFactoryPins"; pins: number }
   | { type: "Tick"; now: number };
 
 export interface VerifiedIdleOutcome {
@@ -281,6 +289,7 @@ export function stepDaemonIdle(
       phase: indexOf(VERIFIED_IDLE_PHASES, state.phase, "idle phase"),
       clients: safeNat(state.clients, "clients"),
       activeRuns: safeNat(state.activeRuns, "activeRuns"),
+      factoryPins: safeNat(state.factoryPins, "factoryPins"),
       idleSince: safeNat(state.idleSince, "idleSince"),
       shouldClose: 0,
     },
@@ -289,12 +298,14 @@ export function stepDaemonIdle(
   const out = idleMachine.step(params, encoded, {
     event: indexOf(VERIFIED_IDLE_EVENTS, event.type, "idle event"),
     now: event.type === "Tick" ? safeNat(event.now, "now") : 0,
+    pins: event.type === "SetFactoryPins" ? safeNat(event.pins, "pins") : 0,
   }).scalars;
   return {
     next: {
       phase: nameOf(VERIFIED_IDLE_PHASES, out.phase, "idle phase"),
       clients: out.clients!,
       activeRuns: out.activeRuns!,
+      factoryPins: out.factoryPins!,
       idleSince: out.idleSince!,
     },
     shouldClose: flag(out.shouldClose, "shouldClose"),
@@ -331,5 +342,46 @@ export function stepDaemonUiPrompt(
   return {
     phase: nameOf(VERIFIED_UI_PROMPT_PHASES, next.phase, "ui prompt phase"),
     action: nameOf(VERIFIED_UI_PROMPT_ACTIONS, next.action, "ui prompt action"),
+  };
+}
+
+export interface VerifiedFactoryJobState {
+  phase: "Queued" | "Claimed" | "Running" | "Completed" | "RetryWait" | "DeadLetter" | "Cancelled";
+  attempts: number;
+}
+
+export type VerifiedFactoryJobEvent = {
+  type: "Claim" | "Start" | "Complete" | "Fail" | "RequeueDue" | "Cancel" | "Recover";
+};
+
+export interface VerifiedFactoryJobOutcome {
+  next: VerifiedFactoryJobState;
+  action: "Noop" | "Dispatch" | "RecordComplete" | "ScheduleRetry" | "DeadLetter" | "Cancel";
+}
+
+/** Authoritative compiled durable daemon factory job lifecycle statechart step. */
+export function stepDaemonFactoryJob(
+  maxAttempts: number,
+  state: VerifiedFactoryJobState,
+  event: VerifiedFactoryJobEvent,
+): VerifiedFactoryJobOutcome {
+  const params = { maxAttempts: safeNat(maxAttempts, "maxAttempts") };
+  const encoded = {
+    scalars: {
+      phase: indexOf(VERIFIED_FACTORY_JOB_PHASES, state.phase, "factory job phase"),
+      attempts: safeNat(state.attempts, "attempts"),
+      action: 0,
+    },
+    maps: {},
+  };
+  const out = factoryJobMachine.step(params, encoded, {
+    event: indexOf(VERIFIED_FACTORY_JOB_EVENTS, event.type, "factory job event"),
+  }).scalars;
+  return {
+    next: {
+      phase: nameOf(VERIFIED_FACTORY_JOB_PHASES, out.phase, "factory job phase"),
+      attempts: out.attempts!,
+    },
+    action: nameOf(VERIFIED_FACTORY_JOB_ACTIONS, out.action, "factory job action"),
   };
 }
