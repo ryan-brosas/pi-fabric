@@ -4,11 +4,11 @@ import type { FabricState } from "../fabric-state.js";
 import type { FabricProgramRunReplyV1, FabricProgramRunSnapshotV1 } from "../protocol.js";
 import { callerCodeLabel, callerCodeProgram, hostProgramRunSource, sha256Hex } from "./source.js";
 import {
+  createGlobalProgramStore,
   MAX_PROGRAM_CODE_CHARS,
   MAX_PROGRAM_REF_CHARS,
   normalizeProgramInput,
   ProgramStore,
-  globalProgramsDirectory,
   programRef,
   programsDirectory,
   type FabricProgramSummary,
@@ -101,7 +101,7 @@ export const runHostProgram = async (
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!message.startsWith("Unknown program:")) throw error;
-        const globalStore = new ProgramStore(globalProgramsDirectory());
+        const globalStore = createGlobalProgramStore();
         record = await globalStore.resolve(request.ref, { requirePromoted: request.requirePromoted === true });
       }
       program = programRef(record, true);
@@ -249,7 +249,14 @@ export const runFabricProgramsCommand = async (
     }
     const [action = "list", ref] = argumentsText.trim().split(/\s+/).filter(Boolean);
     if (action === "list") {
-      const programs = await store.list();
+      const projectPrograms = await store.list();
+      const globalPrograms = await createGlobalProgramStore().list();
+      const seen = new Set(projectPrograms.map((item) => item.ref));
+      const programs: FabricProgramSummary[] = [...projectPrograms];
+      for (const item of globalPrograms) {
+        if (!seen.has(item.ref)) programs.push(item);
+      }
+      programs.sort((left, right) => left.name.localeCompare(right.name) || right.createdAt - left.createdAt);
       context.ui.notify(programs.length ? programs.map(summaryLine).join("\n") : "No saved Fabric programs", "info");
       return;
     }

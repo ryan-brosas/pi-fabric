@@ -485,6 +485,7 @@ export class FabricExecutionService {
     fullCodeMode: boolean;
     codemodeProfile: "additive" | "native";
     typeCheckMode: "full" | "fast";
+    strictTypes: boolean;
     unavailable: readonly string[];
     cwd: string;
     coreOverrideNames: readonly string[];
@@ -498,6 +499,7 @@ export class FabricExecutionService {
           params.fullCodeMode,
           params.codemodeProfile,
           params.typeCheckMode,
+          params.strictTypes,
           [...params.unavailable].sort(),
           params.cwd,
           this.#capabilityView ? `${this.#capabilityView.id}:${this.#capabilityView.digest}` : "",
@@ -544,6 +546,7 @@ export class FabricExecutionService {
       fullCodeMode: effectiveFullCodeMode,
       codemodeProfile,
       typeCheckMode,
+      strictTypes: this.config.executor.strictTypes === true,
       unavailable,
       cwd: context.cwd,
       coreOverrideNames: coreOverrides.map((entry) => entry.name),
@@ -597,11 +600,12 @@ export class FabricExecutionService {
           this.#runtimeKind = runtimeKind;
         }
         const tsRuntime = runtime as TypeScriptKernelRuntime;
+        const strictTypes = this.config.executor.strictTypes === true;
         const fastPrepared = tsRuntime.prepareFast(
           sourceCode,
           unavailable,
           prelimGlobals,
-          false,
+          strictTypes,
           codemodeProfile,
           typeCheckMode,
         );
@@ -629,7 +633,7 @@ export class FabricExecutionService {
             unavailable,
             guestTypeSources,
             coreOverrides,
-            false,
+            strictTypes,
             codemodeProfile,
             typeCheckMode,
           ));
@@ -812,12 +816,14 @@ export class FabricExecutionService {
     if (!python && !zeroVmPlan) {
       // Reuse pre-compiled result from `toolcall_end` cache or join an in-flight precompile.
       const unavailableNames = [...unavailable.keys()];
+      const strictTypes = this.config.executor.strictTypes === true;
       const precompileKey = this.#buildPrecompileKey({
         code: options.code,
         runtimeKind,
         fullCodeMode: effectiveFullCodeMode,
         codemodeProfile,
         typeCheckMode: this.config.executor.typeCheck,
+        strictTypes,
         unavailable: unavailableNames,
         cwd: options.context.cwd,
         coreOverrideNames: coreOverrides.map((entry) => entry.name),
@@ -848,7 +854,7 @@ export class FabricExecutionService {
           options.code,
           unavailableNames,
           prelimGlobals,
-          false,
+          strictTypes,
           codemodeProfile,
           this.config.executor.typeCheck,
         );
@@ -875,7 +881,7 @@ export class FabricExecutionService {
             unavailableNames,
             guestTypeSources,
             coreOverrides,
-            false,
+            strictTypes,
             codemodeProfile,
             this.config.executor.typeCheck,
           ));
@@ -1355,7 +1361,7 @@ export class FabricExecutionService {
             [...unavailable.keys()],
             guestTypeSources,
             coreOverrides,
-            false,
+            this.config.executor.strictTypes === true,
             codemodeProfile,
           );
           if (!cached) preparedPrograms.set(source, next);

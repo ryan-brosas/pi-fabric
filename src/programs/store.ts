@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Value } from "typebox/value";
+import { resolveAgentDir } from "../core/agent-dir.js";
 import { writeJsonAtomicAsync } from "../core/atomic-write.js";
 
 // Content-addressed program store under `<project>/.pi/fabric/programs`.
@@ -238,15 +239,141 @@ export const summarizeProgram = (record: FabricProgramRecord): FabricProgramSumm
 export const programsDirectory = (cwd: string): string =>
   path.join(process.env.PI_FABRIC_PROJECT_ROOT ?? cwd, ".pi", "fabric", "programs");
 
+const resolveProgramsAgentDir = (agentDir?: string): string => {
+  const explicit = agentDir?.trim();
+  if (explicit) return explicit;
+  return process.env.PI_CODING_AGENT_DIR?.trim()
+    ? resolveAgentDir()
+    : path.join(os.homedir(), ".pi", "agent");
+};
+
 export const globalProgramsDirectory = (agentDir?: string): string =>
-  path.join(
-    agentDir?.trim() || process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent"),
-    "fabric",
-    "programs",
-  );
+  path.join(resolveProgramsAgentDir(agentDir), "fabric", "programs");
+
+export const userGlobalProgramsDirectory = (agentDir?: string): string =>
+  path.join(resolveProgramsAgentDir(agentDir), "fabric-programs");
+
+export const createGlobalProgramStore = (agentDir?: string): ProgramStore =>
+  new ProgramStore(globalProgramsDirectory(agentDir), [userGlobalProgramsDirectory(agentDir)]);
+
+interface SourceManifestEntry {
+  description?: unknown;
+  inputSchema?: unknown;
+}
+
+const readSourceManifest = (sourceDir: string): Record<string, SourceManifestEntry> => {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(sourceDir, "manifest.json"), "utf8");
+  } catch {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!isRecord(parsed)) return {};
+    const entries: Record<string, SourceManifestEntry> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (isRecord(value)) {
+        entries[key] = {
+          ...(Object.hasOwn(value, "description") ? { description: value.description } : {}),
+          ...(Object.hasOwn(value, "inputSchema") ? { inputSchema: value.inputSchema } : {}),
+        };
+      }
+    }
+    return entries;
+  } catch {
+    return {};
+  }
+};
+
+const sourceFileKernelAndName = (fileName: string): { kernel: FabricProgramKernel; name: string } | undefined => {
+  if (fileName.endsWith(".ts") && !fileName.endsWith(".d.ts") && !fileName.endsWith(".test.ts")) {
+    return { kernel: "typescript", name: fileName.slice(0, -3) };
+  }
+  if (fileName.endsWith(".py")) {
+    return { kernel: "python", name: fileName.slice(0, -3) };
+  }
+  return undefined;
+};
+
+const loadSourceDirectoryPrograms = (sourceDirs: readonly string[]): FabricProgramRecord[] => {
+  const records: FabricProgramRecord[] = [];
+  const seenDigests = new Set<string>();
+  const seenNameKernel = new Set<string>();
+
+  for (const sourceDir of sourceDirs) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(sourceDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const manifest = readSourceManifest(sourceDir);
+    const sorted = [...entries].sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of sorted) {
+      const parsed = sourceFileKernelAndName(entry.name);
+      if (!parsed) continue;
+      const { kernel, name } = parsed;
+      if (!name || name.length > MAX_PROGRAM_NAME_CHARS || !PROGRAM_NAME_PATTERN.test(name)) continue;
+
+      const fullPath = path.join(sourceDir, entry.name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size > MAX_PROGRAM_CODE_CHARS * 4) continue;
+
+      let code: string;
+      try {
+        code = fs.readFileSync(fullPath, "utf8");
+      } catch {
+        continue;
+      }
+      if (!code.trim() || code.length > MAX_PROGRAM_CODE_CHARS) continue;
+
+      const meta = Object.hasOwn(manifest, name) ? manifest[name] : undefined;
+      const description =
+        typeof meta?.description === "string" && meta.description.trim() && meta.description.length <= MAX_PROGRAM_DESCRIPTION_CHARS
+          ? meta.description
+          : undefined;
+      let inputSchema: Record<string, unknown> | undefined;
+      if (meta?.inputSchema !== undefined) {
+        try {
+          inputSchema = normalizeSchema(meta.inputSchema);
+        } catch {
+          inputSchema = undefined;
+        }
+      }
+
+      const content = { kind: "fabric" as const, kernel, code };
+      const digest = programDigest({ ...content, ...(inputSchema ? { inputSchema } : {}) });
+      const nameKernel = `${name}\0${kernel}`;
+      if (seenDigests.has(digest) || seenNameKernel.has(nameKernel)) continue;
+      seenDigests.add(digest);
+      seenNameKernel.add(nameKernel);
+
+      records.push({
+        version: 1,
+        digest,
+        name,
+        ...content,
+        ...(description ? { description } : {}),
+        ...(inputSchema ? { inputSchema } : {}),
+        createdAt: Math.trunc(stat.mtimeMs),
+        status: "promoted",
+      });
+    }
+  }
+  return records;
+};
 
 export class ProgramStore {
-  constructor(readonly directory: string) {}
+  constructor(
+    readonly directory: string,
+    readonly sourceDirectories: readonly string[] = [],
+  ) {}
 
   async save(input: FabricProgramSaveInput, defaultKernel: FabricProgramKernel): Promise<{ record: FabricProgramRecord; created: boolean }> {
     const candidate = buildProgramRecord(input, defaultKernel);
@@ -275,14 +402,26 @@ export class ProgramStore {
 
   async list(filter: { name?: string; status?: FabricProgramStatus } = {}): Promise<FabricProgramSummary[]> {
     const index = this.#readIndex();
-    const names = filter.name !== undefined ? [assertProgramName(filter.name)] : Object.keys(index.names).sort();
+    const structuredNames = new Set(Object.keys(index.names));
+    const targetName = filter.name !== undefined ? assertProgramName(filter.name) : undefined;
+    const names = targetName !== undefined ? [targetName] : Object.keys(index.names).sort();
     const summaries: FabricProgramSummary[] = [];
+    const seenDigests = new Set<string>();
     for (const name of names) {
       for (const entry of index.names[name] ?? []) {
         const record = readRecordFile(this.#file(entry.digest));
-        if (!record || (filter.status && record.status !== filter.status)) continue;
+        if (!record) continue;
+        seenDigests.add(record.digest);
+        if (filter.status && record.status !== filter.status) continue;
         summaries.push(summarizeProgram(record));
       }
+    }
+    for (const record of loadSourceDirectoryPrograms(this.sourceDirectories)) {
+      if (structuredNames.has(record.name) || seenDigests.has(record.digest)) continue;
+      if (targetName !== undefined && record.name !== targetName) continue;
+      if (filter.status && record.status !== filter.status) continue;
+      seenDigests.add(record.digest);
+      summaries.push(summarizeProgram(record));
     }
     return summaries.sort((left, right) => left.name.localeCompare(right.name) || right.createdAt - left.createdAt);
   }
@@ -295,24 +434,35 @@ export class ProgramStore {
     if (typeof ref !== "string" || !ref || ref.length > MAX_PROGRAM_REF_CHARS) throw new Error("Program ref must be a name, name@digest, or a full digest");
     let record: FabricProgramRecord | undefined;
     if (DIGEST_PATTERN.test(ref)) {
-      record = readRecordFile(this.#file(ref));
+      record = readRecordFile(this.#file(ref))
+        ?? loadSourceDirectoryPrograms(this.sourceDirectories).find((entry) => entry.digest === ref);
       if (!record) throw new Error(`Unknown program: ${ref}`);
     } else {
       const at = ref.indexOf("@");
       const name = assertProgramName(at < 0 ? ref : ref.slice(0, at));
       const versions = this.#readIndex().names[name] ?? [];
-      if (versions.length === 0) throw new Error(`Unknown program: ${name}`);
+      const sourceRecords = versions.length === 0
+        ? loadSourceDirectoryPrograms(this.sourceDirectories).filter((entry) => entry.name === name)
+        : [];
+      if (versions.length === 0 && sourceRecords.length === 0) throw new Error(`Unknown program: ${name}`);
       if (at >= 0) {
         const prefix = ref.slice(at + 1);
         if (prefix.length < MIN_DIGEST_PREFIX || prefix.length > 64 || !/^[0-9a-f]+$/.test(prefix)) {
           throw new Error(`Program ref digest must be at least ${MIN_DIGEST_PREFIX} lowercase hex characters`);
         }
-        const matches = versions.filter((entry) => entry.digest.startsWith(prefix));
-        if (matches.length === 0) throw new Error(`Unknown program: ${ref}`);
-        if (matches.length > 1) throw new Error(`Ambiguous program ref ${ref}; use more digest characters`);
-        record = readRecordFile(this.#file(matches[0]!.digest));
-        if (!record) throw new Error(`Unknown program: ${ref}`);
-      } else {
+        if (versions.length > 0) {
+          const matches = versions.filter((entry) => entry.digest.startsWith(prefix));
+          if (matches.length === 0) throw new Error(`Unknown program: ${ref}`);
+          if (matches.length > 1) throw new Error(`Ambiguous program ref ${ref}; use more digest characters`);
+          record = readRecordFile(this.#file(matches[0]!.digest));
+          if (!record) throw new Error(`Unknown program: ${ref}`);
+        } else {
+          const matches = sourceRecords.filter((entry) => entry.digest.startsWith(prefix));
+          if (matches.length === 0) throw new Error(`Unknown program: ${ref}`);
+          if (matches.length > 1) throw new Error(`Ambiguous program ref ${ref}; use more digest characters`);
+          record = matches[0];
+        }
+      } else if (versions.length > 0) {
         const records = [...versions]
           .sort((left, right) => right.createdAt - left.createdAt)
           .map((entry) => readRecordFile(this.#file(entry.digest)))
@@ -324,8 +474,12 @@ export class ProgramStore {
             ? `Program ${name} has no promoted version`
             : `Program ${name} has no runnable version (all retired); name a version explicitly`);
         }
+      } else {
+        const sorted = [...sourceRecords].sort((left, right) => right.createdAt - left.createdAt);
+        record = sorted[0];
       }
     }
+    if (!record) throw new Error(`Unknown program: ${ref}`);
     if (options.requirePromoted && record.status !== "promoted") {
       throw new Error(`Program ${programRef(record)} is ${record.status}, not promoted`);
     }
