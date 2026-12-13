@@ -86,6 +86,8 @@ interface FabricExecutorConfig {
   zeroVmBypass: boolean;
   /** Use the zero-heap C11 posix_spawn forwarder for simple direct non-shell pi.bash commands on POSIX. */
   nativeExecForwarder: boolean;
+  /** Opt into line-hash prefixes on pi.read and anchor-verified pi.edit batches. */
+  hashline?: boolean;
   timeoutMs: number;
   /** Policy maximum for any executor deadline, including per-invocation
    * requests and per-ref floors. Values above this are visibly normalized. */
@@ -129,6 +131,10 @@ export interface FabricApprovalConfig {
   headlessTimeoutMs?: number;
   /** Consult extension action policy hooks at the approve stage; absent means off. */
   policyHooks?: boolean;
+  /** Where approvals: "auto" routes escalated calls: queued banner (default) or inline dialog/TUI prompt. */
+  autoEscalateMode?: "queue" | "inline";
+  /** When true, reading untrusted external/MCP data escalates subsequent write/execute/network actions until cleared on the next user turn. */
+  taintEscalation?: boolean;
 }
 
 /** Session-start background revalidation scope for the MCP descriptor cache:
@@ -293,6 +299,10 @@ interface FabricPrewalkConfig {
   detectShellWrites: boolean;
   // Reasoning effort for the trajectory executor; unset inherits agents.thinking.
   thinking?: FabricThinking;
+  // When true, calling prewalk.plan immediately schedules handoff at this boundary without waiting for an edit call.
+  handoffOnPlan?: boolean;
+  // Minimum context usage tokens before prewalk return compaction runs (unset compacts on every return when compactOnReturn is true).
+  compactOnReturnMinTokens?: number;
 }
 
 export type FabricSharedDaemonMode = "auto" | "always" | "off";
@@ -312,6 +322,8 @@ export interface FabricSharedDaemonConfig {
   documentRetentionMs: number;
   /** Automatically bridge compatible Pi ExtensionAPI extensions (providers, tools, hooks) inside the shared daemon. */
   bridgePiExtensions?: boolean;
+  /** Opt-in: dispatch desktop notifications on Linux (Omarchy / libnotify) when factory jobs settle. */
+  desktopNotifications?: boolean;
 }
 
 export interface FabricAgentConfig {
@@ -323,6 +335,8 @@ export interface FabricAgentConfig {
   veda: FabricVedaRunnerConfig;
   thinking: FabricThinking;
   maxConcurrent: number;
+  /** When true, `agents.spawn` queues automatically instead of blocking when `maxConcurrent` slots are busy. */
+  autoQueue?: boolean;
   maxPerExecution: number;
   maxDepth: number;
   timeoutMs: number;
@@ -375,6 +389,8 @@ export interface FabricAgentConfig {
   childQuestionTools?: string[];
   /** Argv prefix every Fabric worker process launch runs under, such as an OS sandbox command. */
   launchWrapper?: string[];
+  /** Built-in OS process sandbox backend for confined worker launches ("off" | "auto" | "bwrap" | "sandbox-exec"). */
+  osSandbox?: "off" | "auto" | "bwrap" | "sandbox-exec";
   /** Absolute paths or file: URLs of ES modules preloaded to register custom runners. */
   runnerModules?: string[];
 }
@@ -552,6 +568,8 @@ export interface FabricMemoryConfig {
   regexMaxHaystackTerms?: number;
   regexMaxHaystackBytes?: number;
   regexTimeoutMs?: number;
+  /** Enable lazy SQLite FTS5 + Reciprocal Rank Fusion hybrid search sidecar. */
+  fts?: boolean;
   /** Configured portable sources; present enables source-qualified calls. */
   sources?: FabricMemorySourceConfig[];
 }
@@ -1248,6 +1266,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         executor.nativeExecForwarder,
         DEFAULT_FABRIC_CONFIG.executor.nativeExecForwarder,
       ),
+      ...(typeof executor.hashline === "boolean" ? { hashline: executor.hashline } : {}),
       maxTimeoutMs: boundedInteger(
         executor.maxTimeoutMs,
         DEFAULT_FABRIC_CONFIG.executor.maxTimeoutMs,
@@ -1320,6 +1339,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         headlessTimeoutMs: boundedInteger(approvals.headlessTimeoutMs, 300_000, 1_000, 86_400_000),
       }),
       ...(approvals.policyHooks === true ? { policyHooks: true } : {}),
+      ...(approvals.autoEscalateMode === "inline" || approvals.autoEscalateMode === "queue"
+        ? { autoEscalateMode: approvals.autoEscalateMode }
+        : {}),
+      ...(typeof approvals.taintEscalation === "boolean"
+        ? { taintEscalation: approvals.taintEscalation }
+        : {}),
     },
     mcp: {
       enabled: booleanValue(mcp.enabled, DEFAULT_FABRIC_CONFIG.mcp.enabled),
@@ -1399,6 +1424,19 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         prewalk.requirePlan,
         DEFAULT_FABRIC_CONFIG.prewalk.requirePlan,
       ),
+      ...(typeof prewalk.handoffOnPlan === "boolean"
+        ? { handoffOnPlan: prewalk.handoffOnPlan }
+        : {}),
+      ...(prewalk.compactOnReturnMinTokens === undefined
+        ? {}
+        : {
+            compactOnReturnMinTokens: boundedInteger(
+              prewalk.compactOnReturnMinTokens,
+              0,
+              0,
+              10_000_000,
+            ),
+          }),
     },
     agents: {
       enabled: booleanValue(agents.enabled, DEFAULT_FABRIC_CONFIG.agents.enabled),
@@ -1422,6 +1460,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         1,
         4_096,
       ),
+      ...(typeof agents.autoQueue === "boolean" ? { autoQueue: agents.autoQueue } : {}),
       maxPerExecution: boundedInteger(
         agents.maxPerExecution,
         DEFAULT_FABRIC_CONFIG.agents.maxPerExecution,
@@ -1467,6 +1506,9 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           contextRetentionMs: boundedInteger(raw.contextRetentionMs, defaults.contextRetentionMs, 0, 86_400_000),
           documentRetentionMs: boundedInteger(raw.documentRetentionMs, defaults.documentRetentionMs, 0, 86_400_000),
           bridgePiExtensions: booleanValue(raw.bridgePiExtensions, defaults.bridgePiExtensions ?? true),
+          ...(raw.desktopNotifications !== undefined
+            ? { desktopNotifications: booleanValue(raw.desktopNotifications, false) }
+            : {}),
         };
       })(),
       notifyOnComplete: booleanValue(
@@ -1531,6 +1573,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         }))],
       } : {}),
       ...(launchWrapper ? { launchWrapper } : {}),
+      ...(agents.osSandbox === "off" ||
+      agents.osSandbox === "auto" ||
+      agents.osSandbox === "bwrap" ||
+      agents.osSandbox === "sandbox-exec"
+        ? { osSandbox: agents.osSandbox }
+        : {}),
       ...(runnerModules ? { runnerModules } : {}),
     },
     jev: normalizeJevConfig(input.jev),
@@ -1785,6 +1833,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         10,
         10_000,
       ),
+      ...(typeof memory.fts === "boolean" ? { fts: memory.fts } : {}),
     },
     entropy: {
       compile: booleanValue(entropy.compile, DEFAULT_FABRIC_CONFIG.entropy.compile),
@@ -2013,8 +2062,8 @@ const resolveFabricConfig = (
     // nor disarm or override the operator's global settings.
     if (plan === projectPlan) {
       const agents = objectValue(document.agents);
-      if (Object.hasOwn(agents, "launchWrapper") || Object.hasOwn(agents, "runnerModules")) {
-        const { launchWrapper: _ignoredWrapper, runnerModules: _ignoredModules, ...restAgents } = agents;
+      if (Object.hasOwn(agents, "launchWrapper") || Object.hasOwn(agents, "runnerModules") || Object.hasOwn(agents, "osSandbox")) {
+        const { launchWrapper: _ignoredWrapper, runnerModules: _ignoredModules, osSandbox: _ignoredSandbox, ...restAgents } = agents;
         document = { ...document, agents: restAgents };
       }
     }
@@ -2099,6 +2148,9 @@ export const saveFabricConfig = (
   }
   if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "runnerModules")) {
     throw new Error("agents.runnerModules can only be set in global Fabric configuration");
+  }
+  if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "osSandbox")) {
+    throw new Error("agents.osSandbox can only be set in global Fabric configuration");
   }
   const targetPath = scope === "project"
     ? path.join(options.cwd, ".pi", "fabric.json")

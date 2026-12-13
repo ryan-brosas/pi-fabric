@@ -1,3 +1,5 @@
+import { redactInlineSecrets } from "../util.js";
+
 const MAX_TOOL_SUMMARY_CHARS = 500;
 const MAX_ENCODED_STRING_CHARS = 160;
 const MAX_TRANSCRIPT_VALUE_CHARS = 40_000;
@@ -93,25 +95,6 @@ export const messageError = (message: Record<string, unknown>): string => {
   }
   return clip([...new Set(details)].join(" · ") || "Agent response failed", MAX_TOOL_SUMMARY_CHARS);
 };
-
-const redactInlineSecrets = (value: string): string =>
-  value
-    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, "Bearer [redacted]")
-    .replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic [redacted]")
-    .replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]")
-    .replace(
-      /\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-Api-Key)\s*:\s*[^\r\n;]+/gi,
-      "$1: [redacted]",
-    )
-    .replace(
-      /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|COOKIE)[A-Z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi,
-      "$1=[redacted]",
-    )
-    .replace(
-      /(--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|credential|cookie))(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi,
-      "$1=[redacted]",
-    )
-    .replace(/(https?:\/\/)[^\s/:@]+:[^\s/@]+@/gi, "$1[redacted]@");
 
 export const redact = (
   value: unknown,

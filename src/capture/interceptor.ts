@@ -98,8 +98,11 @@ export const bundleExtensionRunnerConstructors = async (
   const constructors = new Set<ExtensionRunnerConstructor>();
   for (const file of files) {
     if (!file.endsWith(".js")) continue;
+    const chunkPath = path.join(chunksDir, file);
     try {
-      const module = (await import(pathToFileURL(path.join(chunksDir, file)).href)) as Record<
+      // Pre-filter chunks before importing so 80+ unrelated chunks (SDKs, shiki, etc.) aren't evaluated.
+      if (!readFileSync(chunkPath, "utf8").includes("getAllRegisteredTools")) continue;
+      const module = (await import(pathToFileURL(chunkPath).href)) as Record<
         string,
         unknown
       >;
@@ -243,13 +246,24 @@ const packageExtensionRunnerConstructors = async (
   const distDirectory = path.join(packageRoot, "dist");
   const bundleDirectory = path.join(distDirectory, "bundle");
   if (entry && isWithin(bundleDirectory, entry)) {
-    const bundled = await exportedExtensionRunner(path.join(bundleDirectory, "index.js"));
-    // Bundles without an SDK entry export the class from a chunk only.
-    return bundled.length > 0 ? bundled : bundleExtensionRunnerConstructors(bundleDirectory);
+    const chunkRunners = await bundleExtensionRunnerConstructors(bundleDirectory);
+    // Prefer the already-evaluated chunk before importing bundle/index.js and its uncached exports.
+    return chunkRunners.length > 0
+      ? chunkRunners
+      : exportedExtensionRunner(path.join(bundleDirectory, "index.js"));
   }
   const unbundled = await exportedExtensionRunner(path.join(distDirectory, "index.js"));
   if (entry && isWithin(distDirectory, entry)) return unbundled;
   return [...unbundled, ...(await bundleExtensionRunnerConstructors(bundleDirectory))];
+};
+
+const hostSdkLoaderInfo = (): { mapped: boolean; jitiMapped: boolean } => {
+  const hostSdkLoader = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader")];
+  const mapped = typeof hostSdkLoader === "function";
+  const jitiMapped =
+    mapped &&
+    (hostSdkLoader as unknown as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader.jiti")] === true;
+  return { mapped, jitiMapped };
 };
 
 const extensionRunnerConstructors = async (): Promise<ExtensionRunnerConstructor[]> => {
@@ -269,8 +283,14 @@ const extensionRunnerConstructors = async (): Promise<ExtensionRunnerConstructor
   // class there, and patching it would skip that import and leave nested
   // mutating pi.* calls failing closed for good.
   if (isCompiledPiBinary()) return inRealmExtensionRunner();
+  const { jitiMapped } = hostSdkLoaderInfo();
+  const detectedHostRoot = hostPackageRoot();
+  if (!process.env.PI_PACKAGE_DIR && !detectedHostRoot && jitiMapped) {
+    const inRealm = await inRealmExtensionRunner();
+    if (inRealm.length > 0) return inRealm;
+  }
   const packageRoots = new Set(
-    [process.env.PI_PACKAGE_DIR, hostPackageRoot(), entryRealmPackageRoot()]
+    [process.env.PI_PACKAGE_DIR, detectedHostRoot, entryRealmPackageRoot()]
       .filter((root): root is string => typeof root === "string" && Boolean(root))
       .map(realPath),
   );
@@ -333,13 +353,11 @@ export const installRegisteredToolCapture = async (
     } catch { /* Diagnostics must not interrupt capture. */ }
   };
   const hubs = (await extensionRunnerConstructors()).map(captureHub);
-  const hostSdkLoader = (globalThis as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader")];
-  const jitiMapped = typeof hostSdkLoader === "function" &&
-    (hostSdkLoader as unknown as Record<symbol, unknown>)[Symbol.for("pi-fabric.hostSdkLoader.jiti")] === true;
+  const { mapped: mappedLoader, jitiMapped } = hostSdkLoaderInfo();
   trace("install", {
     hubs: hubs.length,
     compiled: isCompiledPiBinary(),
-    mappedLoader: typeof hostSdkLoader === "function",
+    mappedLoader,
     jitiMapped,
   });
   // No class to observe means no refresh will ever supply the runner.

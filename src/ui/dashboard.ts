@@ -20,6 +20,7 @@ import {
   entitiesForOverview,
   filters,
   groupEntities,
+  matchesEntitySearch,
   matchesFilter,
   phasePanels,
   tokensFor,
@@ -112,6 +113,12 @@ export class FabricDashboard implements Component, Focusable {
   private mode: "overview" | "detail" | "help" = "overview";
   private readonly modal: DashboardModalController;
   private pendingStop: { id: string; expiresAt: number } | undefined;
+  private searchActive = false;
+  private searchQuery = "";
+  private pendingBatchTriage: { decision: "allowed" | "denied"; at: number } | undefined;
+  private readonly onPermissionBatchDecide:
+    | ((decision: "allowed" | "denied") => void)
+    | undefined;
   private readonly modelSource: ModelSource | undefined;
   private readonly claudeModelSource: ModelSource | undefined;
   private readonly onAgentSteer: ((agentId: string, message: string) => void) | undefined;
@@ -235,6 +242,7 @@ export class FabricDashboard implements Component, Focusable {
       onImportActor?: (globalActorId: string) => void;
       onExportActor?: (actorId: string) => void;
       onRemoveGlobalActor?: (globalActorId: string) => void;
+      onPermissionBatchDecide?: (decision: "allowed" | "denied") => void;
     } = {},
   ) {
     this.focused = true;
@@ -267,6 +275,7 @@ export class FabricDashboard implements Component, Focusable {
     this.onImportActor = options.onImportActor;
     this.onExportActor = options.onExportActor;
     this.onRemoveGlobalActor = options.onRemoveGlobalActor;
+    this.onPermissionBatchDecide = options.onPermissionBatchDecide;
     this.detailRenderer = new DashboardDetailRenderer(tui, theme, snapshot, {
       agentTranscript: this.agentTranscript,
       actorTranscript: this.actorTranscript,
@@ -289,6 +298,29 @@ export class FabricDashboard implements Component, Focusable {
     }
     if (this.modal.handleInput(data)) return;
 
+    if (this.searchActive) {
+      if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+        this.searchActive = false;
+        this.searchQuery = "";
+        this.entityIndex = 0;
+        this.selectedEntityId = undefined;
+      } else if (matchesKey(data, Key.enter) || data === "\r" || data === "\n") {
+        this.searchActive = false;
+      } else if (matchesKey(data, Key.backspace) || data === "\x7f" || data === "\b") {
+        const chars = Array.from(this.searchQuery);
+        chars.pop();
+        this.searchQuery = chars.join("");
+        this.entityIndex = 0;
+        this.selectedEntityId = undefined;
+      } else if (data.length > 0 && !/[\x00-\x1f\x7f]/.test(data)) {
+        this.searchQuery += data;
+        this.entityIndex = 0;
+        this.selectedEntityId = undefined;
+      }
+      this.tui.requestRender();
+      return;
+    }
+
     const snapshot = this.snapshot();
     const run = this.selectRun(snapshot);
     const panels = phasePanels(snapshot, run);
@@ -302,10 +334,12 @@ export class FabricDashboard implements Component, Focusable {
       this.overviewView,
       projectMesh,
     );
-    const entities = allEntities.filter(
-      (entity) => entity.kind === "main" || matchesFilter(entity.status, this.filter),
-    );
+    const entities = this.filterEntities(allEntities);
     this.syncEntitySelection(entities, this.overviewView !== "activity");
+
+    if (this.pendingBatchTriage && data !== "A" && data !== "D") {
+      this.pendingBatchTriage = undefined;
+    }
 
     if (data === "C" && this.onConversation) {
       const entity = this.detailId
@@ -502,12 +536,42 @@ export class FabricDashboard implements Component, Focusable {
     }
 
     if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) {
+      if (this.searchQuery.length > 0) {
+        this.searchQuery = "";
+        this.entityIndex = 0;
+        this.selectedEntityId = undefined;
+        this.tui.requestRender();
+        return;
+      }
       if (this.overviewView === "activity" && this.pane === "entities") {
         this.pane = "phases";
       } else {
         this.done();
         return;
       }
+    } else if (data === "/") {
+      this.searchActive = true;
+      this.pane = "entities";
+      this.tui.requestRender();
+      return;
+    } else if (
+      (data === "A" || data === "D") &&
+      this.onPermissionBatchDecide &&
+      (snapshot.pendingPermissions?.length ?? 0) > 0
+    ) {
+      const decision: "allowed" | "denied" = data === "A" ? "allowed" : "denied";
+      if (
+        this.pendingBatchTriage &&
+        this.pendingBatchTriage.decision === decision &&
+        Date.now() - this.pendingBatchTriage.at < 3_000
+      ) {
+        this.pendingBatchTriage = undefined;
+        this.onPermissionBatchDecide(decision);
+      } else {
+        this.pendingBatchTriage = { decision, at: Date.now() };
+      }
+      this.tui.requestRender();
+      return;
     } else if (this.overviewView === "topology" && data === "r") {
       this.graph.toggleReplay(snapshot.events, (projectMesh ?? this.projectMesh(snapshot))?.routes ?? []);
       this.graph.startEffectsAnimation();
@@ -787,9 +851,7 @@ export class FabricDashboard implements Component, Focusable {
       this.overviewView,
       projectMesh,
     );
-    const entities = allEntities.filter(
-      (entity) => entity.kind === "main" || matchesFilter(entity.status, this.filter),
-    );
+    const entities = this.filterEntities(allEntities);
     this.syncEntitySelection(entities, this.overviewView !== "activity");
     if (this.detailId) {
       const detail = allEntities.find((entity) => entity.id === this.detailId);
@@ -818,6 +880,15 @@ export class FabricDashboard implements Component, Focusable {
     this.graph.stopEffectsAnimation();
     this.detailRenderer.invalidate();
     this.mode = "overview";
+  }
+
+  private filterEntities(allEntities: Entity[]): Entity[] {
+    return allEntities.filter(
+      (entity) =>
+        ((this.searchQuery === "" && entity.kind === "main") ||
+          matchesFilter(entity.status, this.filter)) &&
+        matchesEntitySearch(entity, this.searchQuery),
+    );
   }
 
   private transcriptTarget(entity: Entity): FabricTranscriptTarget | undefined {
@@ -1253,6 +1324,12 @@ export class FabricDashboard implements Component, Focusable {
             `${snapshot.actors.length} actors`,
             runTokens > 0 ? `${formatTokens(runTokens)} tok` : undefined,
             elapsed,
+            snapshot.pendingPermissions?.length
+              ? `${snapshot.pendingPermissions.length} blocked (A/D triage)`
+              : undefined,
+            this.searchActive || this.searchQuery
+              ? `/${safeText(this.searchQuery)}${this.searchActive ? "_" : ""}`
+              : undefined,
             snapshot.runs.length > 1
               ? `run ${this.runIndex + 1}/${snapshot.runs.length}`
               : undefined,
@@ -1415,12 +1492,19 @@ export class FabricDashboard implements Component, Focusable {
     }
 
     lines.push(this.middleBorder(width));
-    const navigationHint =
-      this.overviewView === "topology"
-        ? this.graph.replayIndex !== undefined
-          ? `replay ${this.graph.replayIndex + 1}/${Math.max(1, this.graph.replayLength)}${this.graph.replayLabel ? ` · ${safeText(this.graph.replayLabel)}` : ""} · r live · space ${this.graph.replayPlaying ? "pause" : "play"} · ←/→ step · +/- speed:${this.graph.replaySpeed}× · H history · M motion:${this.graph.reducedMotion ? "reduced" : "full"} · ? help`
-          : `arrows/h/l move · j/k order · r replay · H history · M motion:${this.graph.reducedMotion ? "reduced" : "full"} · f filter:${this.filter} · 1 activity · ? help`
-        : `↑↓/jk select · ←→/tab pane · enter inspect · f filter:${this.filter} · 2 topology · [ older · ] newer · ? help`;
+    const armedTriage =
+      this.pendingBatchTriage && Date.now() - this.pendingBatchTriage.at < 3_000
+        ? this.pendingBatchTriage.decision
+        : undefined;
+    const navigationHint = armedTriage
+      ? `Press ${armedTriage === "allowed" ? "A" : "D"} again to ${armedTriage === "allowed" ? "allow" : "deny"} all ${snapshot.pendingPermissions?.length ?? 0} pending calls · any key cancels`
+      : this.searchActive
+        ? `Search: /${safeText(this.searchQuery)}_ · enter lock · esc clear`
+        : this.overviewView === "topology"
+          ? this.graph.replayIndex !== undefined
+            ? `replay ${this.graph.replayIndex + 1}/${Math.max(1, this.graph.replayLength)}${this.graph.replayLabel ? ` · ${safeText(this.graph.replayLabel)}` : ""} · r live · space ${this.graph.replayPlaying ? "pause" : "play"} · ←/→ step · +/- speed:${this.graph.replaySpeed}× · H history · M motion:${this.graph.reducedMotion ? "reduced" : "full"} · ? help`
+            : `arrows/h/l move · j/k order · r replay · H history · M motion:${this.graph.reducedMotion ? "reduced" : "full"} · / search · f filter:${this.filter} · 1 activity · ? help`
+          : `↑↓/jk select · ←→/tab pane · enter inspect · / search · f filter:${this.filter} · 2 topology · [ older · ] newer · ? help`;
     lines.push(this.row(width, this.theme.fg("dim", navigationHint)));
     const selectedEntity = entities[this.entityIndex];
     const actionHint =
@@ -1624,8 +1708,12 @@ export class FabricDashboard implements Component, Focusable {
       lines.push(truncateToWidth(line, width, ""));
     }
     if (entities.length === 0 && available > 0) {
-      const label = this.filter === "all" ? "activity" : `${this.filter} activity`;
-      lines.push(this.theme.fg("dim", `  (no ${label}; press f to change filter)`));
+      if (this.searchQuery) {
+        lines.push(this.theme.fg("dim", `  (no matches for /${safeText(this.searchQuery)}; press Esc to clear)`));
+      } else {
+        const label = this.filter === "all" ? "activity" : `${this.filter} activity`;
+        lines.push(this.theme.fg("dim", `  (no ${label}; press f to change filter)`));
+      }
     }
     while (lines.length < height) lines.push("");
     return lines.slice(0, height);

@@ -68,9 +68,26 @@ const resolveGitDir = (startDir: string): string | undefined => {
   return undefined;
 };
 
+const readHeadTarget = (headPath: string, gitDir: string): string | undefined => {
+  try {
+    const headText = fs.readFileSync(headPath, "utf8").trim();
+    if (!headText.startsWith("ref:")) return undefined;
+    const rel = headText.slice(4).trim();
+    if (!rel) return undefined;
+    const resolved = path.resolve(gitDir, rel);
+    const base = gitDir.endsWith(path.sep) ? gitDir : `${gitDir}${path.sep}`;
+    return resolved.startsWith(base) ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const MAX_GIT_PATHSPEC_STATS = 16;
+
 const gitReadFreshness = (
   args: Record<string, unknown>,
   cwd: string,
+  gitArgs: readonly string[] = [],
 ): FabricFreshnessChecker => {
   const effectiveCwd = typeof args.cwd === "string" && args.cwd.trim()
     ? path.resolve(cwd, args.cwd)
@@ -82,15 +99,54 @@ const gitReadFreshness = (
   const headSnap = statSignature(headPath);
   const indexSnap = statSignature(indexPath);
   if (headSnap === "error" || indexSnap === "error") return () => false;
+
+  const watchedPaths: Array<{ filePath: string; snap: FileSignature | "missing" }> = [
+    { filePath: headPath, snap: headSnap },
+    { filePath: indexPath, snap: indexSnap },
+  ];
+  const watchPath = (filePath: string): boolean => {
+    if (watchedPaths.some((entry) => entry.filePath === filePath)) return true;
+    const snap = statSignature(filePath);
+    if (snap === "error") return false;
+    watchedPaths.push({ filePath, snap });
+    return true;
+  };
+
+  const refPath = readHeadTarget(headPath, gitDir);
+  if (refPath && !watchPath(refPath)) return () => false;
+  if (!watchPath(path.join(gitDir, "packed-refs"))) return () => false;
+
+  const sub = gitArgs[0];
+  const watchesWorktree =
+    sub === "status" ||
+    (sub === "diff" && !gitArgs.includes("--cached") && !gitArgs.includes("--staged"));
+  if (watchesWorktree) {
+    if (!watchPath(effectiveCwd)) return () => false;
+    if (path.basename(gitDir) === ".git") {
+      if (!watchPath(path.dirname(gitDir))) return () => false;
+    }
+    let pathStats = 0;
+    for (let i = 1; i < gitArgs.length && pathStats < MAX_GIT_PATHSPEC_STATS; i++) {
+      const token = gitArgs[i]!;
+      if (!token || token === "--" || token.startsWith("-")) continue;
+      const candidate = path.resolve(effectiveCwd, token);
+      const snap = statSignature(candidate);
+      if (snap === "error") return () => false;
+      if (snap !== "missing") {
+        if (!watchedPaths.some((entry) => entry.filePath === candidate)) {
+          watchedPaths.push({ filePath: candidate, snap });
+        }
+        pathStats += 1;
+      }
+    }
+  }
+
   return () => {
-    const headNow = statSignature(headPath);
-    const indexNow = statSignature(indexPath);
-    return (
-      headNow !== "error" &&
-      indexNow !== "error" &&
-      signatureEquals(headSnap, headNow) &&
-      signatureEquals(indexSnap, indexNow)
-    );
+    for (const entry of watchedPaths) {
+      const now = statSignature(entry.filePath);
+      if (now === "error" || !signatureEquals(entry.snap, now)) return false;
+    }
+    return true;
   };
 };
 
@@ -109,7 +165,7 @@ export const createFreshnessChecker = (
   if (ref === "pi.read") return readFreshness(preparedArgs, cwd);
   if (ref === "pi.bash") {
     const parsed = parseSafeReadOnlyBashCommand(preparedArgs.command);
-    if (parsed?.kind === "git-read") return gitReadFreshness(preparedArgs, cwd);
+    if (parsed?.kind === "git-read") return gitReadFreshness(preparedArgs, cwd, parsed.args);
     if (parsed?.kind === "fs-read") {
       // Check freshness of any explicit file argument on `wc` / `ls`, falling back to epoch.
       const fileArg = parsed.args.find((token) => !token.startsWith("-"));

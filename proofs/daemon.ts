@@ -25,10 +25,13 @@ export const APPROVAL_PHASES = ["None", "Pending", "Approved", "Denied", "Expire
 export const APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const;
 export const APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
 export const IDLE_PHASES = ["Running", "IdleArmed", "Closing"] as const;
-export const IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "Tick", "Shutdown"] as const;
+export const IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "SetFactoryPins", "Tick", "Shutdown"] as const;
 export const UI_PROMPT_PHASES = ["None", "Pending", "Resolved", "Cancelled"] as const;
 export const UI_PROMPT_EVENTS = ["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"] as const;
 export const UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as const;
+export const FACTORY_JOB_PHASES = ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"] as const;
+export const FACTORY_JOB_EVENTS = ["Claim", "Start", "Complete", "Fail", "RequeueDue", "Cancel", "Recover"] as const;
+export const FACTORY_JOB_ACTIONS = ["Noop", "Dispatch", "RecordComplete", "ScheduleRetry", "DeadLetter", "Cancel"] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -38,6 +41,8 @@ const [ACT_NOOP, ACT_PARK, ACT_ALLOW, ACT_BLOCK] = [0, 1, 2, 3];
 const [IDLE_RUNNING, IDLE_ARMED, IDLE_CLOSING] = [0, 1, 2];
 const [UIP_NONE, UIP_PENDING, UIP_RESOLVED, UIP_CANCELLED] = [0, 1, 2, 3];
 const [UIA_NOOP, UIA_DISPATCH, UIA_COMPLETE, UIA_ABORT] = [0, 1, 2, 3];
+const [JOB_QUEUED, JOB_CLAIMED, JOB_RUNNING, JOB_COMPLETED, JOB_RETRY_WAIT, JOB_DEAD_LETTER, JOB_CANCELLED] = [0, 1, 2, 3, 4, 5, 6];
+const [JA_NOOP, JA_DISPATCH, JA_RECORD_COMPLETE, JA_SCHEDULE_RETRY, JA_DEAD_LETTER, JA_CANCEL] = [0, 1, 2, 3, 4, 5];
 
 export type DaemonBug =
   // Eligibility
@@ -51,6 +56,7 @@ export type DaemonBug =
   | "legacy recovery flag ignored"
   | "autoStart false without live owner admitted"
   | "auto refuses eligible"
+  | "auto refuses childSkills"
   // Extension bridge classification
   | "bridge ignores loadFailed"
   | "bridge double-loads fabric"
@@ -81,12 +87,20 @@ export type DaemonBug =
   | "tick ignores idleExitMs zero"
   | "tick closes before deadline"
   | "connect reopens closing"
+  | "tick ignores factoryPins"
   // UI prompt lifecycle statechart
   | "ui prompt parks headless"
   | "ui prompt wrong client answers"
+  | "ui prompt wrong client cancels"
   | "ui prompt disconnect hangs"
   | "ui prompt answer reopens cancelled"
-  | "ui prompt timeout ignored";
+  | "ui prompt timeout ignored"
+  // Factory job lifecycle statechart
+  | "job retry exceeds maxAttempts"
+  | "job cancel reopens completed"
+  | "job fail ignores deadletter"
+  | "job recover skips attempt increment"
+  | "job claim runs deadletter";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -175,13 +189,16 @@ export const approvalChart = (bug?: DaemonBug) => {
 export const idleChart = (bug?: DaemonBug) => {
   const OPEN = ["Running", "IdleArmed"] as const;
   const connectFrom = bug === "connect reopens closing" ? ([...IDLE_PHASES] as const) : OPEN;
-  const empty = ({ clients, activeRuns }: any) => clients.eq(0).and(activeRuns.eq(0));
+  const empty = ({ clients, activeRuns, factoryPins }: any) =>
+    bug === "tick ignores factoryPins"
+      ? clients.eq(0).and(activeRuns.eq(0))
+      : clients.eq(0).and(activeRuns.eq(0)).and(factoryPins.eq(0));
 
   return chart("daemon idle lifecycle")
     .params({ idleExitMs: nat })
     .events(...IDLE_EVENTS)
-    .inputs({ now: nat })
-    .context({ clients: 0, activeRuns: 0, idleSince: 0 })
+    .inputs({ now: nat, pins: nat })
+    .context({ clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 })
     .outputs({ shouldClose: bool.from(false) })
     .states(
       {
@@ -212,6 +229,11 @@ export const idleChart = (bug?: DaemonBug) => {
       to: "Running",
       when: ({ activeRuns }) => activeRuns.atLeast(1),
       set: ({ activeRuns }) => ({ activeRuns: activeRuns.minus(1), idleSince: 0, shouldClose: no }),
+    })
+    .on("SetFactoryPins", {
+      from: [...OPEN],
+      to: "Running",
+      set: ({ pins }) => ({ factoryPins: pins, idleSince: 0, shouldClose: no }),
     })
     .on("Tick", {
       from: "Running",
@@ -248,6 +270,102 @@ export const idleChart = (bug?: DaemonBug) => {
       from: [...OPEN],
       to: "Closing",
       set: () => ({ shouldClose: yes }),
+    });
+};
+
+export const factoryJobChart = (bug?: DaemonBug) => {
+  const INFLIGHT = ["Claimed", "Running"] as const;
+  const ACTIVE = ["Queued", "Claimed", "Running", "RetryWait"] as const;
+  const claimFrom = bug === "job claim runs deadletter" ? ["Queued", "DeadLetter"] : "Queued";
+  const cancelFrom = bug === "job cancel reopens completed" ? ([...ACTIVE, "Completed"] as const) : ([...ACTIVE] as const);
+
+  return chart("daemon factory job lifecycle")
+    .params({ maxAttempts: nat })
+    .events(...FACTORY_JOB_EVENTS)
+    .context({ attempts: 0 })
+    .outputs({ action: oneOf(...FACTORY_JOB_ACTIONS).from("Noop") })
+    .states(
+      {
+        Queued: {},
+        Claimed: {},
+        Running: {},
+        Completed: bug === "job cancel reopens completed" ? {} : { final: true },
+        RetryWait: {},
+        DeadLetter: bug === "job claim runs deadletter" ? {} : { final: true },
+        Cancelled: { final: true },
+      },
+      { field: "phase" },
+    )
+    .on("Claim", {
+      from: claimFrom,
+      to: "Claimed",
+      when: ({ attempts, maxAttempts }) =>
+        bug === "job claim runs deadletter"
+          ? attempts.atLeast(0)
+          : bug === "job retry exceeds maxAttempts"
+            ? attempts.atMost(maxAttempts)
+            : attempts.lt(maxAttempts),
+      set: () => ({ action: "Noop" as const }),
+    })
+    .on("Start", {
+      from: "Claimed",
+      to: "Running",
+      set: () => ({ action: "Dispatch" as const }),
+    })
+    .on("Complete", {
+      from: "Running",
+      to: "Completed",
+      set: () => ({ action: "RecordComplete" as const }),
+    })
+    .on("Fail", {
+      from: [...INFLIGHT],
+      to: "RetryWait",
+      when: ({ attempts, maxAttempts }) =>
+        bug === "job fail ignores deadletter"
+          ? attempts.atLeast(0)
+          : bug === "job retry exceeds maxAttempts"
+            ? attempts.lt(maxAttempts)
+            : attempts.plus(1).lt(maxAttempts),
+      set: ({ attempts }) => ({ attempts: attempts.plus(1), action: "ScheduleRetry" as const }),
+    })
+    .on("Fail", {
+      from: [...INFLIGHT],
+      to: "DeadLetter",
+      when: ({ attempts, maxAttempts }) =>
+        bug === "job fail ignores deadletter"
+          ? attempts.lt(0)
+          : bug === "job retry exceeds maxAttempts"
+            ? attempts.atLeast(maxAttempts)
+            : attempts.plus(1).atLeast(maxAttempts),
+      set: ({ attempts }) => ({ attempts: attempts.plus(1), action: "DeadLetter" as const }),
+    })
+    .on("RequeueDue", {
+      from: "RetryWait",
+      to: "Queued",
+      set: () => ({ action: "Noop" as const }),
+    })
+    .on("Cancel", {
+      from: [...cancelFrom],
+      to: "Cancelled",
+      set: () => ({ action: "Cancel" as const }),
+    })
+    .on("Recover", {
+      from: [...INFLIGHT],
+      to: "RetryWait",
+      when: ({ attempts, maxAttempts }) => attempts.plus(1).lt(maxAttempts),
+      set: ({ attempts }) => ({
+        attempts: bug === "job recover skips attempt increment" ? attempts : attempts.plus(1),
+        action: "ScheduleRetry" as const,
+      }),
+    })
+    .on("Recover", {
+      from: [...INFLIGHT],
+      to: "DeadLetter",
+      when: ({ attempts, maxAttempts }) => attempts.plus(1).atLeast(maxAttempts),
+      set: ({ attempts }) => ({
+        attempts: bug === "job recover skips attempt increment" ? attempts : attempts.plus(1),
+        action: "DeadLetter" as const,
+      }),
     });
 };
 
@@ -300,6 +418,10 @@ export const uiPromptChart = (bug?: DaemonBug) => {
     .on("Cancel", {
       from: "Pending",
       to: "Cancelled",
+      when: ({ clientMatches }) =>
+        bug === "ui prompt wrong client cancels"
+          ? clientMatches.or(clientMatches.not())
+          : clientMatches,
       set: () => ({ action: "Abort" as const }),
     })
     .on("ClientDisconnect", {
@@ -369,7 +491,7 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
       const autoGuards = all(
         bug === "legacy recovery flag ignored" ? e.transportEligible : e.durableWorkerRecovery.not(),
         e.durableWorkerSession.not(),
-        e.hasChildSkills.not(),
+        bug === "auto refuses childSkills" ? e.hasChildSkills.not() : e.transportEligible,
         e.hasSessionPins.not(),
         bug === "third-party extension ignored"
           ? e.transportEligible
@@ -484,6 +606,11 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   const uiPromptRule = uiPromptC.rule;
   const onUiPrompt = (name: (typeof UI_PROMPT_EVENTS)[number]) => ({ event }: any) => event.is(name);
 
+  // 8. Durable daemon factory job lifecycle statechart.
+  const factoryJobC = factoryJobChart(bug);
+  const factoryJobRule = factoryJobC.rule;
+  const onJob = (name: (typeof FACTORY_JOB_EVENTS)[number]) => ({ event }: any) => event.is(name);
+
   // 6. Per-extension bridge classification (native durable, provider-only shared, scoped bridge, skip UI-only, or isolated fallback).
   const extensionBridge = fun("daemon extension bridge")
     .inputs({
@@ -552,7 +679,6 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
     all(
       e.durableWorkerRecovery.not(),
       e.durableWorkerSession.not(),
-      e.hasChildSkills.not(),
       e.hasSessionPins.not(),
       e.extensionsEnabled.and(e.hasThirdPartyExtensions).not(),
       e.autoStart.or(e.liveOwnerPresent),
@@ -601,12 +727,17 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           (o) => o.useSharedDaemon.not(),
         ),
         eligibility.law(
-          "eligibility_auto_legacy_flags_safe: auto mode falls back when legacy worker-only flags or skills/pins are set",
+          "eligibility_auto_legacy_flags_safe: auto mode falls back when legacy worker-only flags or pins are set",
           (e) =>
             expectedEffectiveMode(e.configuredMode, e.envOverride)
               .eq(MODE_AUTO)
-              .and(e.durableWorkerRecovery.or(e.durableWorkerSession, e.hasChildSkills, e.hasSessionPins)),
+              .and(e.durableWorkerRecovery.or(e.durableWorkerSession, e.hasSessionPins)),
           (o) => o.useSharedDaemon.not(),
+        ),
+        eligibility.law(
+          "eligibility_auto_child_skills_admitted: auto mode admits child skills when all other guards hold",
+          (e) => all(expectedEffectiveMode(e.configuredMode, e.envOverride).eq(MODE_AUTO), hardGuardsSpec(e), autoGuardsSpec(e), e.hasChildSkills),
+          (o) => o.useSharedDaemon,
         ),
         eligibility.law(
           "eligibility_auto_liveness_required: auto mode without autoStart refuses when no live daemon owner exists",
@@ -775,17 +906,20 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
       chart: idleC,
       laws: [
         idleRule.law(
-          "idle_armed_requires_empty: IdleArmed holds only with zero clients, zero active runs, and positive idleExitMs",
-          (s) => s.phase.eq(IDLE_ARMED).implies(all(s.clients.eq(0), s.activeRuns.eq(0), s.idleExitMs.gt(0))),
+          "idle_armed_requires_empty: IdleArmed holds only with zero clients, zero active runs, zero factory pins, and positive idleExitMs",
+          (s) =>
+            s.phase
+              .eq(IDLE_ARMED)
+              .implies(all(s.clients.eq(0), s.activeRuns.eq(0), s.factoryPins.eq(0), s.idleExitMs.gt(0))),
         ),
       ],
       stepLaws: [
         idleRule.stepLaw(
-          "idle_never_closes_while_busy: Tick never closes or arms idle when clients or activeRuns remain",
+          "idle_never_closes_while_busy: Tick never closes or arms idle when clients, activeRuns, or factoryPins remain",
           (b, a) =>
             b.phase
               .ne(IDLE_CLOSING)
-              .and(b.clients.gt(0).or(b.activeRuns.gt(0)))
+              .and(b.clients.gt(0).or(b.activeRuns.gt(0), b.factoryPins.gt(0)))
               .implies(all(a.shouldClose.not(), a.phase.eq(IDLE_RUNNING))),
           onIdle("Tick"),
         ),
@@ -801,7 +935,7 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         idleRule.stepLaw(
           "idle_arms_when_empty: Tick from empty Running with positive idleExitMs arms idle without closing",
           (b, a) =>
-            all(b.phase.eq(IDLE_RUNNING), b.clients.eq(0), b.activeRuns.eq(0), b.idleExitMs.gt(0)).implies(
+            all(b.phase.eq(IDLE_RUNNING), b.clients.eq(0), b.activeRuns.eq(0), b.factoryPins.eq(0), b.idleExitMs.gt(0)).implies(
               all(a.phase.eq(IDLE_ARMED), a.idleSince.eq(b.now), a.shouldClose.not()),
             ),
           onIdle("Tick"),
@@ -809,7 +943,7 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         idleRule.stepLaw(
           "idle_closes_only_after_deadline: Tick from empty IdleArmed closes iff now reaches idleSince + idleExitMs",
           (b, a) =>
-            all(b.phase.eq(IDLE_ARMED), b.clients.eq(0), b.activeRuns.eq(0), b.idleExitMs.gt(0)).implies(
+            all(b.phase.eq(IDLE_ARMED), b.clients.eq(0), b.activeRuns.eq(0), b.factoryPins.eq(0), b.idleExitMs.gt(0)).implies(
               b.now
                 .atLeast(b.idleSince.plus(b.idleExitMs))
                 .implies(a.phase.eq(IDLE_CLOSING).and(a.shouldClose))
@@ -826,7 +960,15 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           (b, a) =>
             b.phase
               .ne(IDLE_CLOSING)
-              .implies(all(a.phase.eq(IDLE_RUNNING), a.clients.eq(b.clients.plus(1)), a.activeRuns.eq(b.activeRuns), a.shouldClose.not())),
+              .implies(
+                all(
+                  a.phase.eq(IDLE_RUNNING),
+                  a.clients.eq(b.clients.plus(1)),
+                  a.activeRuns.eq(b.activeRuns),
+                  a.factoryPins.eq(b.factoryPins),
+                  a.shouldClose.not(),
+                ),
+              ),
           onIdle("ClientConnect"),
         ),
         idleRule.stepLaw(
@@ -837,8 +979,15 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
               .implies(
                 b.clients
                   .atLeast(1)
-                  .implies(all(a.phase.eq(IDLE_RUNNING), a.clients.eq(b.clients.minus(1)), a.shouldClose.not()))
-                  .and(b.clients.eq(0).implies(all(a.clients.eq(0), a.shouldClose.not()))),
+                  .implies(
+                    all(
+                      a.phase.eq(IDLE_RUNNING),
+                      a.clients.eq(b.clients.minus(1)),
+                      a.factoryPins.eq(b.factoryPins),
+                      a.shouldClose.not(),
+                    ),
+                  )
+                  .and(b.clients.eq(0).implies(all(a.clients.eq(0), a.factoryPins.eq(b.factoryPins), a.shouldClose.not()))),
               ),
           onIdle("ClientDisconnect"),
         ),
@@ -847,7 +996,15 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           (b, a) =>
             b.phase
               .ne(IDLE_CLOSING)
-              .implies(all(a.phase.eq(IDLE_RUNNING), a.activeRuns.eq(b.activeRuns.plus(1)), a.clients.eq(b.clients), a.shouldClose.not())),
+              .implies(
+                all(
+                  a.phase.eq(IDLE_RUNNING),
+                  a.activeRuns.eq(b.activeRuns.plus(1)),
+                  a.clients.eq(b.clients),
+                  a.factoryPins.eq(b.factoryPins),
+                  a.shouldClose.not(),
+                ),
+              ),
           onIdle("RunStart"),
         ),
         idleRule.stepLaw(
@@ -858,10 +1015,33 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
               .implies(
                 b.activeRuns
                   .atLeast(1)
-                  .implies(all(a.phase.eq(IDLE_RUNNING), a.activeRuns.eq(b.activeRuns.minus(1)), a.shouldClose.not()))
-                  .and(b.activeRuns.eq(0).implies(all(a.activeRuns.eq(0), a.shouldClose.not()))),
+                  .implies(
+                    all(
+                      a.phase.eq(IDLE_RUNNING),
+                      a.activeRuns.eq(b.activeRuns.minus(1)),
+                      a.factoryPins.eq(b.factoryPins),
+                      a.shouldClose.not(),
+                    ),
+                  )
+                  .and(b.activeRuns.eq(0).implies(all(a.activeRuns.eq(0), a.factoryPins.eq(b.factoryPins), a.shouldClose.not()))),
               ),
           onIdle("RunEnd"),
+        ),
+        idleRule.stepLaw(
+          "idle_set_factory_pins_exact: SetFactoryPins on an open daemon sets factoryPins, returns to Running, and prevents closing",
+          (b, a) =>
+            b.phase
+              .ne(IDLE_CLOSING)
+              .implies(
+                all(
+                  a.phase.eq(IDLE_RUNNING),
+                  a.factoryPins.eq(b.pins),
+                  a.clients.eq(b.clients),
+                  a.activeRuns.eq(b.activeRuns),
+                  a.shouldClose.not(),
+                ),
+              ),
+          onIdle("SetFactoryPins"),
         ),
         idleRule.stepLaw(
           "idle_shutdown_closes: Shutdown on an open daemon always transitions to Closing with shouldClose",
@@ -873,7 +1053,15 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           (b, a) =>
             b.phase
               .eq(IDLE_CLOSING)
-              .implies(all(a.phase.eq(IDLE_CLOSING), a.clients.eq(b.clients), a.activeRuns.eq(b.activeRuns), a.shouldClose.not())),
+              .implies(
+                all(
+                  a.phase.eq(IDLE_CLOSING),
+                  a.clients.eq(b.clients),
+                  a.activeRuns.eq(b.activeRuns),
+                  a.factoryPins.eq(b.factoryPins),
+                  a.shouldClose.not(),
+                ),
+              ),
         ),
       ],
     },
@@ -1016,12 +1204,18 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           onUiPrompt("ClientDisconnect"),
         ),
         uiPromptRule.stepLaw(
-          "ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort and is a Noop otherwise",
+          "ui_prompt_cancel_aborts_pending: Cancel moves Pending to Cancelled with Abort iff clientMatches, and is a Noop otherwise",
           (b, a) =>
             b.phase
               .eq(UIP_PENDING)
+              .and(b.clientMatches)
               .implies(a.phase.eq(UIP_CANCELLED).and(a.action.eq(UIA_ABORT)))
-              .and(b.phase.ne(UIP_PENDING).implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP)))),
+              .and(
+                b.phase
+                  .ne(UIP_PENDING)
+                  .or(b.clientMatches.not())
+                  .implies(a.phase.eq(b.phase).and(a.action.eq(UIA_NOOP))),
+              ),
           onUiPrompt("Cancel"),
         ),
         uiPromptRule.stepLaw(
@@ -1043,6 +1237,109 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonFactoryJobStep",
+      rule: factoryJobRule,
+      chart: factoryJobC,
+      laws: [
+        factoryJobRule.law(
+          "job_attempts_bounded: attempts never exceed maxAttempts when positive and Claimed, Running, and RetryWait keep attempts < maxAttempts",
+          (s) =>
+            s.maxAttempts.gt(0).implies(
+              all(
+                s.attempts.atMost(s.maxAttempts),
+                s.phase
+                  .eq(JOB_CLAIMED)
+                  .or(s.phase.eq(JOB_RUNNING), s.phase.eq(JOB_RETRY_WAIT))
+                  .implies(s.attempts.lt(s.maxAttempts)),
+              ),
+            ),
+        ),
+      ],
+      stepLaws: [
+        factoryJobRule.stepLaw(
+          "job_claim_requires_queued_and_budget: Claim moves Queued to Claimed only when attempts < maxAttempts and is Noop from DeadLetter",
+          (b, a) =>
+            b.phase
+              .eq(JOB_QUEUED)
+              .and(b.attempts.lt(b.maxAttempts))
+              .implies(all(a.phase.eq(JOB_CLAIMED), a.attempts.eq(b.attempts), a.action.eq(JA_NOOP)))
+              .and(
+                b.phase
+                  .ne(JOB_QUEUED)
+                  .or(b.attempts.atLeast(b.maxAttempts))
+                  .implies(all(a.phase.eq(b.phase), a.attempts.eq(b.attempts), a.action.eq(JA_NOOP))),
+              ),
+          onJob("Claim"),
+        ),
+        factoryJobRule.stepLaw(
+          "job_start_requires_claimed: Start moves Claimed to Running with Dispatch and is Noop otherwise",
+          (b, a) =>
+            b.phase
+              .eq(JOB_CLAIMED)
+              .implies(all(a.phase.eq(JOB_RUNNING), a.attempts.eq(b.attempts), a.action.eq(JA_DISPATCH)))
+              .and(b.phase.ne(JOB_CLAIMED).implies(all(a.phase.eq(b.phase), a.attempts.eq(b.attempts), a.action.eq(JA_NOOP)))),
+          onJob("Start"),
+        ),
+        factoryJobRule.stepLaw(
+          "job_complete_requires_running: Complete moves Running to Completed with RecordComplete and is Noop otherwise",
+          (b, a) =>
+            b.phase
+              .eq(JOB_RUNNING)
+              .implies(all(a.phase.eq(JOB_COMPLETED), a.attempts.eq(b.attempts), a.action.eq(JA_RECORD_COMPLETE)))
+              .and(b.phase.ne(JOB_RUNNING).implies(all(a.phase.eq(b.phase), a.attempts.eq(b.attempts), a.action.eq(JA_NOOP)))),
+          onJob("Complete"),
+        ),
+        factoryJobRule.stepLaw(
+          "job_fail_routes_by_max_attempts: Fail increments attempts and moves inflight jobs to RetryWait iff attempts + 1 < maxAttempts else DeadLetter",
+          (b, a) =>
+            b.phase
+              .eq(JOB_CLAIMED)
+              .or(b.phase.eq(JOB_RUNNING))
+              .implies(
+                b.attempts
+                  .plus(1)
+                  .lt(b.maxAttempts)
+                  .implies(all(a.phase.eq(JOB_RETRY_WAIT), a.attempts.eq(b.attempts.plus(1)), a.action.eq(JA_SCHEDULE_RETRY)))
+                  .and(
+                    b.attempts
+                      .plus(1)
+                      .atLeast(b.maxAttempts)
+                      .implies(all(a.phase.eq(JOB_DEAD_LETTER), a.attempts.eq(b.attempts.plus(1)), a.action.eq(JA_DEAD_LETTER))),
+                  ),
+              ),
+          onJob("Fail"),
+        ),
+        factoryJobRule.stepLaw(
+          "job_recover_advances_attempts_and_routes: Recover increments attempts and moves inflight jobs to RetryWait or DeadLetter by maxAttempts",
+          (b, a) =>
+            b.phase
+              .eq(JOB_CLAIMED)
+              .or(b.phase.eq(JOB_RUNNING))
+              .implies(
+                b.attempts
+                  .plus(1)
+                  .lt(b.maxAttempts)
+                  .implies(all(a.phase.eq(JOB_RETRY_WAIT), a.attempts.eq(b.attempts.plus(1)), a.action.eq(JA_SCHEDULE_RETRY)))
+                  .and(
+                    b.attempts
+                      .plus(1)
+                      .atLeast(b.maxAttempts)
+                      .implies(all(a.phase.eq(JOB_DEAD_LETTER), a.attempts.eq(b.attempts.plus(1)), a.action.eq(JA_DEAD_LETTER))),
+                  ),
+              ),
+          onJob("Recover"),
+        ),
+        factoryJobRule.stepLaw(
+          "job_terminal_final: once Completed, DeadLetter, or Cancelled, no event changes state or attempts",
+          (b, a) =>
+            b.phase
+              .eq(JOB_COMPLETED)
+              .or(b.phase.eq(JOB_DEAD_LETTER), b.phase.eq(JOB_CANCELLED))
+              .implies(all(a.phase.eq(b.phase), a.attempts.eq(b.attempts), a.action.eq(JA_NOOP))),
+        ),
+      ],
+    },
   ];
 };
 
@@ -1057,6 +1354,7 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "legacy recovery flag ignored",
   "autoStart false without live owner admitted",
   "auto refuses eligible",
+  "auto refuses childSkills",
   "bridge ignores loadFailed",
   "bridge double-loads fabric",
   "bridge ignores durableExport",
@@ -1082,9 +1380,16 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "tick ignores idleExitMs zero",
   "tick closes before deadline",
   "connect reopens closing",
+  "tick ignores factoryPins",
   "ui prompt parks headless",
   "ui prompt wrong client answers",
+  "ui prompt wrong client cancels",
   "ui prompt disconnect hangs",
   "ui prompt answer reopens cancelled",
   "ui prompt timeout ignored",
+  "job retry exceeds maxAttempts",
+  "job cancel reopens completed",
+  "job fail ignores deadletter",
+  "job recover skips attempt increment",
+  "job claim runs deadletter",
 ];

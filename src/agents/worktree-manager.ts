@@ -50,11 +50,65 @@ export interface AgentWorktreeResult {
   diffError?: string;
 }
 
+/** Detailed diff output for an active worktree lease. */
+export interface AgentWorktreeDiffResult {
+  path: string;
+  branch?: string;
+  baseRef?: string;
+  stat: string;
+  patch: string;
+  changedFiles: string[];
+  untrackedFiles: string[];
+  truncated: boolean;
+}
+
+/** Strategy and outcome for merging a child worktree branch into target HEAD. */
+export type AgentWorktreeMergeStrategy = "ff-only" | "merge" | "squash";
+
+export interface AgentWorktreeMergeResult {
+  merged: boolean;
+  strategy: AgentWorktreeMergeStrategy;
+  branch: string;
+  targetBranch: string;
+  targetHead?: string;
+  conflicts?: string[];
+  cleanedUp?: boolean;
+  dryRun?: boolean;
+}
+
 const MAX_CHANGED_FILES = 500;
 const GIT_SUMMARY_TIMEOUT_MS = 15_000;
 const MAX_COUNTED_BYTES = 1024 * 1024;
 const SETUP_TIMEOUT_MS = 10 * 60_000;
 const SETUP_OUTPUT_TAIL_CHARS = 2_000;
+const DEFAULT_DIFF_MAX_CHARS = 60_000;
+const MIN_DIFF_MAX_CHARS = 1_000;
+const MAX_DIFF_MAX_CHARS = 500_000;
+
+const parseMergeTreeConflicts = (output: string): string[] => {
+  const conflicts = new Set<string>();
+  for (const line of output.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const conflictMatch = /^CONFLICT\s*\([^)]+\):\s*(?:Merge conflict in\s+(.+)|.*?\bin\s+(.+))$/.exec(trimmed);
+    if (conflictMatch) {
+      const target = (conflictMatch[1] ?? conflictMatch[2] ?? "").trim();
+      conflicts.add(target || trimmed);
+      continue;
+    }
+    const indexMatch = /^[0-9]{6}\s+[0-9a-f]+\s+[1-3]\t(.+)$/.exec(trimmed);
+    if (indexMatch?.[1]) {
+      conflicts.add(indexMatch[1].trim());
+    }
+  }
+  return [...conflicts];
+};
+
+const isUnknownOptionError = (error: unknown): boolean => {
+  const err = error as { code?: unknown; stderr?: unknown; message?: unknown };
+  const text = `${String(err.stderr ?? "")} ${String(err.message ?? "")}`.toLowerCase();
+  return err.code === 129 || text.includes("unknown option") || text.includes("unrecognized argument");
+};
 
 // Untracked text files count as insertions; binary or large files count as 0.
 const countLines = (file: string): number => {
@@ -266,6 +320,220 @@ export class WorktreeManager {
       result.diffError = (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!.slice(0, 500);
     }
     return result;
+  }
+
+  /** Inspect diff stat, full unified patch, and untracked files for an active worktree lease. */
+  async diff(
+    id: string,
+    options: { maxChars?: number; files?: readonly string[] } = {},
+  ): Promise<AgentWorktreeDiffResult> {
+    const lease = this.#leases.get(id);
+    if (!lease || !fs.existsSync(lease.path)) {
+      throw new Error(`No active worktree found for agent ${id}`);
+    }
+    const requestedMax = options.maxChars ?? DEFAULT_DIFF_MAX_CHARS;
+    if (!Number.isFinite(requestedMax)) {
+      throw new Error("Invalid maxChars for worktree diff");
+    }
+    const maxChars = Math.max(MIN_DIFF_MAX_CHARS, Math.min(MAX_DIFF_MAX_CHARS, Math.trunc(requestedMax)));
+    const fileFilters = options.files ? [...options.files] : [];
+    for (const file of fileFilters) {
+      if (typeof file !== "string" || file.length === 0 || file.includes("\0")) {
+        throw new Error("Worktree diff files entries must be non-empty strings");
+      }
+    }
+    const baseRef = lease.baseRef ?? "HEAD";
+    const pathArgs = fileFilters.length > 0 ? ["--", ...fileFilters] : ["--"];
+    const execOpts = { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS };
+    const [statRes, patchRes, namesRes, untrackedRes] = await Promise.all([
+      executeFile("git", ["-c", "core.quotepath=off", "diff", "--stat", "--no-renames", baseRef, ...pathArgs], execOpts),
+      executeFile("git", ["-c", "core.quotepath=off", "diff", "--no-renames", baseRef, ...pathArgs], execOpts),
+      executeFile("git", ["-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", baseRef, ...pathArgs], execOpts),
+      executeFile("git", ["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard", ...pathArgs], execOpts),
+    ]);
+    const trackedFiles = namesRes.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
+    const untrackedFiles = untrackedRes.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
+    const combined = new Set([...trackedFiles, ...untrackedFiles]);
+    const truncated = patchRes.stdout.length > maxChars;
+    const patch = truncated ? patchRes.stdout.slice(0, maxChars) : patchRes.stdout;
+    return {
+      path: lease.path,
+      branch: lease.branch,
+      ...(lease.baseRef ? { baseRef: lease.baseRef } : {}),
+      stat: statRes.stdout.trimEnd(),
+      patch,
+      changedFiles: [...combined].sort().slice(0, MAX_CHANGED_FILES),
+      untrackedFiles: [...new Set(untrackedFiles)].sort().slice(0, MAX_CHANGED_FILES),
+      truncated,
+    };
+  }
+
+  /**
+   * Merge a leased worktree branch back into the repository's current HEAD with
+   * fail-closed clean-tree checks and preflight conflict detection via `git merge-tree`.
+   */
+  async merge(
+    id: string,
+    options: {
+      strategy?: AgentWorktreeMergeStrategy;
+      commitMessage?: string;
+      dryRun?: boolean;
+      cleanup?: boolean;
+      deleteBranch?: boolean;
+      dockerMountProbe?: DockerBindMountProbe;
+    } = {},
+  ): Promise<AgentWorktreeMergeResult> {
+    const strategy: AgentWorktreeMergeStrategy = options.strategy ?? "merge";
+    if (strategy !== "ff-only" && strategy !== "merge" && strategy !== "squash") {
+      throw new Error(`Invalid worktree merge strategy: ${String(strategy)}`);
+    }
+    const lease = this.#leases.get(id);
+    if (!lease || !fs.existsSync(lease.path)) {
+      throw new Error(`No active worktree found for agent ${id}`);
+    }
+    if (lease.backend !== "ovnfs") {
+      assertWorktreePathSafe(lease.gitRoot, lease.path);
+    }
+    const wtStatus = await executeFile(
+      "git",
+      ["status", "--porcelain", "--untracked-files=normal"],
+      { cwd: lease.path, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+    );
+    if (wtStatus.stdout.trim() !== "") {
+      throw new Error("Worktree has uncommitted changes; commit them in the worktree before merging");
+    }
+    const dryRun = options.dryRun === true;
+    if (!dryRun) {
+      const rootStatus = await executeFile(
+        "git",
+        ["status", "--porcelain", "--untracked-files=no"],
+        { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+      );
+      if (rootStatus.stdout.trim() !== "") {
+        throw new Error("Target repository has uncommitted changes; commit or stash them before merging");
+      }
+    }
+    if (lease.backend === "ovnfs") {
+      await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef);
+    }
+    await executeFile(
+      "git",
+      ["rev-parse", "--verify", `refs/heads/${lease.branch}`],
+      { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+    );
+    const targetBranch = await executeFile(
+      "git",
+      ["symbolic-ref", "--quiet", "--short", "HEAD"],
+      { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+    ).then((r) => r.stdout.trim() || "HEAD", () => "HEAD");
+
+    if (strategy === "ff-only") {
+      let isAncestor = false;
+      try {
+        await executeFile(
+          "git",
+          ["merge-base", "--is-ancestor", "HEAD", lease.branch],
+          { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+        );
+        isAncestor = true;
+      } catch (error) {
+        const err = error as { code?: unknown };
+        if (err.code !== 1) throw error;
+      }
+      if (!isAncestor) {
+        return {
+          merged: false,
+          strategy,
+          branch: lease.branch,
+          targetBranch,
+          conflicts: ["Target branch has diverged; fast-forward is not possible"],
+          ...(dryRun ? { dryRun: true } : {}),
+        };
+      }
+    }
+
+    let conflictList: string[] | undefined;
+    try {
+      await executeFile(
+        "git",
+        ["merge-tree", "--write-tree", "HEAD", lease.branch],
+        { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+      );
+    } catch (error) {
+      const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+      if (err.code === 1) {
+        const parsed = parseMergeTreeConflicts(`${String(err.stdout ?? "")}\n${String(err.stderr ?? "")}`);
+        conflictList = parsed.length > 0 ? parsed : ["Merge conflict detected"];
+      } else if (isUnknownOptionError(error) && !dryRun) {
+        // Older Git without `--write-tree`: live merge below still reports conflicts.
+      } else {
+        throw error;
+      }
+    }
+    if (conflictList) {
+      return {
+        merged: false,
+        strategy,
+        branch: lease.branch,
+        targetBranch,
+        conflicts: conflictList,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
+    if (dryRun) {
+      return {
+        merged: true,
+        strategy,
+        branch: lease.branch,
+        targetBranch,
+        dryRun: true,
+      };
+    }
+
+    const commitMessage = typeof options.commitMessage === "string" && options.commitMessage.trim()
+      ? options.commitMessage.trim()
+      : undefined;
+    if (strategy === "ff-only") {
+      await executeFile("git", ["merge", "--ff-only", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+    } else if (strategy === "merge") {
+      const args = commitMessage
+        ? ["merge", "-m", commitMessage, lease.branch]
+        : ["merge", "--no-edit", lease.branch];
+      await executeFile("git", args, { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+    } else {
+      await executeFile("git", ["merge", "--squash", lease.branch], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+      let hasStagedChanges = false;
+      try {
+        await executeFile("git", ["diff", "--cached", "--quiet"], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+      } catch (error) {
+        const err = error as { code?: unknown };
+        if (err.code === 1) hasStagedChanges = true;
+        else throw error;
+      }
+      if (hasStagedChanges) {
+        await executeFile(
+          "git",
+          ["commit", "-m", commitMessage ?? `Squash merge ${lease.branch}`],
+          { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+        );
+      }
+    }
+
+    const targetHead = (await executeFile("git", ["rev-parse", "HEAD"], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })).stdout.trim();
+    let cleanedUp = false;
+    if (options.cleanup === true) {
+      cleanedUp = await this.cleanup(id, options.deleteBranch ?? true, {
+        ...(options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : {}),
+      });
+    }
+    return {
+      merged: true,
+      strategy,
+      branch: lease.branch,
+      targetBranch,
+      targetHead,
+      ...(cleanedUp ? { cleanedUp: true } : {}),
+    };
   }
 
   /**

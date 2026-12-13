@@ -106,6 +106,17 @@ describe("agents.run skills option", () => {
     expect(result.skills).toEqual([writing, review]);
   });
 
+  it("expands <skill-dir> markers inside preloaded child skills", async () => {
+    const { provider, context, writing } = setup();
+    fs.writeFileSync(
+      writing,
+      `---\nname: writing\ndescription: writing skill\n---\n\nSee <skill-dir>/references/guide.md.\n`,
+    );
+    const result = await provider.invoke("run", { task: "t", skills: ["writing"] }, context) as Echo;
+    expect(result.systemPrompt).toContain(`See ${path.dirname(writing)}/references/guide.md.`);
+    expect(result.systemPrompt).not.toContain("<skill-dir>");
+  });
+
   it("gives a child no skills at all for skills: false", async () => {
     const { provider, context } = setup();
     const result = await provider.invoke("run", { task: "t", skills: false }, context) as Echo;

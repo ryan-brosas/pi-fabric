@@ -516,4 +516,19 @@ describe("tools discovery proxy", () => {
     expect(hostCall.mock.calls[0]?.[1]).toEqual({ envelope: true });
     expect(result.value).toEqual({ kind: "pi-fabric.action-list", truncated: true, total: 421, first: "demo.echo" });
   });
+
+  it("coerces string shorthand in tools.describe", async () => {
+    const hostCall = vi.fn(async (ref: string, args: Record<string, unknown>) => {
+      if (ref === "fabric.$describe") return { ref: args.ref, actions: ["spawn", "enqueue"] };
+      throw new Error("Unexpected call: " + ref);
+    });
+    const result = await new QuickJsRuntime().execute(
+      'return await tools.describe("agents");',
+      hostCall,
+      options,
+    );
+    expect(result.error).toBeUndefined();
+    expect(hostCall.mock.calls[0]?.slice(0, 2)).toEqual(["fabric.$describe", { ref: "agents" }]);
+    expect(result.value).toEqual({ ref: "agents", actions: ["spawn", "enqueue"] });
+  });
 });

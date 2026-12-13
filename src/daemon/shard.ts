@@ -45,6 +45,14 @@ import {
   type DaemonCreateConversationParams,
   type DaemonDiscoveredResources,
   type DaemonEntriesParams,
+  type DaemonFactoryActor,
+  type DaemonFactoryActorUpsertParams,
+  type DaemonFactoryEnqueueParams,
+  type DaemonFactoryJob,
+  type DaemonFactoryJobsFilter,
+  type DaemonFactorySchedule,
+  type DaemonFactoryScheduleUpsertParams,
+  type DaemonFactoryStatusSnapshot,
   type DaemonModelSummary,
   type DaemonPendingApproval,
   type DaemonShardStatus,
@@ -98,6 +106,20 @@ export interface DaemonShardCoordinatorBridge {
     error?: string;
     usage?: AgentUsage;
   }): void;
+  factoryStatus?(): Promise<DaemonFactoryStatusSnapshot>;
+  factoryEnqueueJob?(params: DaemonFactoryEnqueueParams): Promise<DaemonFactoryJob>;
+  factoryGetJob?(id: string): Promise<DaemonFactoryJob | null>;
+  factoryListJobs?(filter?: DaemonFactoryJobsFilter): Promise<DaemonFactoryJob[]>;
+  factoryRetryJob?(id: string): Promise<DaemonFactoryJob>;
+  factoryCancelJob?(id: string): Promise<DaemonFactoryJob>;
+  factoryUpsertSchedule?(params: DaemonFactoryScheduleUpsertParams): Promise<DaemonFactorySchedule>;
+  factoryListSchedules?(): Promise<DaemonFactorySchedule[]>;
+  factoryDeleteSchedule?(id: string): Promise<{ deleted: boolean }>;
+  factoryUpsertActor?(params: DaemonFactoryActorUpsertParams): Promise<DaemonFactoryActor>;
+  factoryListActors?(cwd?: string): Promise<DaemonFactoryActor[]>;
+  factoryDeleteActor?(idOrName: string, cwd?: string): Promise<{ deleted: boolean }>;
+  factoryAskActor?(idOrName: string, message: string, data?: unknown, timeoutMs?: number, cwd?: string): Promise<unknown>;
+  factoryTellActor?(idOrName: string, message: string, data?: unknown, cwd?: string): Promise<unknown>;
 }
 
 export interface DaemonShardOptions {
@@ -539,6 +561,18 @@ export class DaemonShard {
       },
     };
 
+    const SPAWN_REFUSAL_RE = /^(Nested agent depth limit exceeded|Nested agent concurrency limit reached|Root conversation budget exhausted|agents\.spawn requires)/;
+    const spawnAgentViaBridge = async (meta: DaemonConversationMeta, args: Record<string, unknown>) => {
+      try {
+        return await options.bridge.spawnAgent(meta, args);
+      } catch (error) {
+        if (error instanceof Error && SPAWN_REFUSAL_RE.test(error.message)) {
+          throw new FabricDurableRefusal(error.message);
+        }
+        throw error;
+      }
+    };
+
     const agentsProvider: FabricDurableProvider = {
       description: "Spawn, inspect, steer, and wait on durable participant agents in the shared daemon",
       actions: {
@@ -557,7 +591,7 @@ export class DaemonShard {
           if (meta.kind !== "session" && !meta.recursive) {
             throw new FabricDurableRefusal("This participant does not have recursive agent spawning permission");
           }
-          return options.bridge.spawnAgent(meta, args as Record<string, unknown>);
+          return spawnAgentViaBridge(meta, args as Record<string, unknown>);
         },
         run: async (args, { api, context }) => {
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
@@ -565,7 +599,7 @@ export class DaemonShard {
           if (meta.kind !== "session" && !meta.recursive) {
             throw new FabricDurableRefusal("This participant does not have recursive agent spawning permission");
           }
-          const created = await options.bridge.spawnAgent(meta, args as Record<string, unknown>);
+          const created = await spawnAgentViaBridge(meta, args as Record<string, unknown>);
           const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : undefined;
           const settled = await options.bridge.waitAgent(created.id, timeoutMs);
           return { id: created.id, name: created.name, ...settled };
@@ -605,6 +639,239 @@ export class DaemonShard {
           if (!id) throw new FabricDurableRefusal("agents.stop requires id");
           await options.bridge.stopAgent(id);
           return { ok: true };
+        },
+        status: {
+          repeatable: true,
+          run: async (args) => {
+            const id = typeof args.id === "string" ? args.id : "";
+            if (!id) throw new FabricDurableRefusal("agents.status requires id");
+            if (id.startsWith("job-") && options.bridge.factoryGetJob) {
+              return (await options.bridge.factoryGetJob(id)) ?? null;
+            }
+            const all = await options.bridge.listAgents();
+            const found = all.find((item) => item.id === id || item.id.startsWith(id));
+            if (found) return found;
+            if (options.bridge.factoryListActors) {
+              const actors = await options.bridge.factoryListActors();
+              const actor = actors.find((a) => a.id === id || a.name === id);
+              if (actor) return actor;
+            }
+            throw new FabricDurableRefusal(`Unknown daemon participant: ${id}`);
+          },
+        },
+        enqueue: async (args, { api, context }) => {
+          if (!options.bridge.factoryEnqueueJob) {
+            throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
+          }
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
+          const rootId = meta?.rootId ?? meta?.externalId;
+          return options.bridge.factoryEnqueueJob({
+            ...(args as DaemonFactoryEnqueueParams),
+            ...(cwd ? { cwd } : {}),
+            ...(rootId ? { rootId } : {}),
+          });
+        },
+        jobs: {
+          repeatable: true,
+          run: async (args) => {
+            if (!options.bridge.factoryListJobs) return [];
+            return options.bridge.factoryListJobs(args as DaemonFactoryJobsFilter);
+          },
+        },
+        job: {
+          repeatable: true,
+          run: async (args) => {
+            if (!options.bridge.factoryGetJob) {
+              throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
+            }
+            const id = typeof args.id === "string" ? args.id : "";
+            if (!id) throw new FabricDurableRefusal("agents.job requires id");
+            return (await options.bridge.factoryGetJob(id)) ?? null;
+          },
+        },
+        retryJob: async (args) => {
+          if (!options.bridge.factoryRetryJob) {
+            throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("agents.retryJob requires id");
+          return options.bridge.factoryRetryJob(id);
+        },
+        cancelJob: async (args) => {
+          if (!options.bridge.factoryCancelJob) {
+            throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("agents.cancelJob requires id");
+          return options.bridge.factoryCancelJob(id);
+        },
+        schedule: async (args, { api, context }) => {
+          if (!options.bridge.factoryUpsertSchedule) {
+            throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
+          }
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
+          return options.bridge.factoryUpsertSchedule({
+            ...(args as unknown as DaemonFactoryScheduleUpsertParams),
+            ...(cwd ? { cwd } : {}),
+          });
+        },
+        schedules: {
+          repeatable: true,
+          run: async () => {
+            if (!options.bridge.factoryListSchedules) return [];
+            return options.bridge.factoryListSchedules();
+          },
+        },
+        unschedule: async (args) => {
+          if (!options.bridge.factoryDeleteSchedule) {
+            throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("agents.unschedule requires id");
+          return options.bridge.factoryDeleteSchedule(id);
+        },
+        actors: {
+          repeatable: true,
+          run: async (args, { api, context }) => {
+            if (!options.bridge.factoryListActors) return [];
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            return options.bridge.factoryListActors(typeof args.cwd === "string" ? args.cwd : meta?.cwd);
+          },
+        },
+        ask: async (args, { api, context }) => {
+          if (!options.bridge.factoryAskActor) {
+            throw new FabricDurableRefusal("Daemon factory actors are unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          const message = typeof args.message === "string" ? args.message : "";
+          if (!id || !message) throw new FabricDurableRefusal("agents.ask requires id and message");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          return options.bridge.factoryAskActor(
+            id,
+            message,
+            args.data,
+            typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+            meta?.cwd,
+          );
+        },
+        tell: async (args, { api, context }) => {
+          if (!options.bridge.factoryTellActor) {
+            throw new FabricDurableRefusal("Daemon factory actors are unavailable on this shard");
+          }
+          const id = typeof args.id === "string" ? args.id : "";
+          const message = typeof args.message === "string" ? args.message : "";
+          if (!id || !message) throw new FabricDurableRefusal("agents.tell requires id and message");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          return options.bridge.factoryTellActor(id, message, args.data, meta?.cwd);
+        },
+      },
+    };
+
+    const requireFactoryBridge = <K extends keyof DaemonShardCoordinatorBridge>(
+      key: K,
+    ): NonNullable<DaemonShardCoordinatorBridge[K]> => {
+      const fn = options.bridge[key];
+      if (!fn) throw new FabricDurableRefusal(`Daemon factory bridge method ${String(key)} is unavailable`);
+      return fn as NonNullable<DaemonShardCoordinatorBridge[K]>;
+    };
+
+    const factoryProvider: FabricDurableProvider = {
+      description: "Daemon background job queue, cron/interval schedules, and persistent actors",
+      actions: {
+        status: {
+          repeatable: true,
+          run: async () => requireFactoryBridge("factoryStatus")(),
+        },
+        enqueue: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
+          const rootId = meta?.rootId ?? meta?.externalId;
+          return requireFactoryBridge("factoryEnqueueJob")({
+            ...(args as DaemonFactoryEnqueueParams),
+            ...(cwd ? { cwd } : {}),
+            ...(rootId ? { rootId } : {}),
+          });
+        },
+        jobs: {
+          repeatable: true,
+          run: async (args) => requireFactoryBridge("factoryListJobs")(args as DaemonFactoryJobsFilter),
+        },
+        job: {
+          repeatable: true,
+          run: async (args) => {
+            const id = typeof args.id === "string" ? args.id : "";
+            if (!id) throw new FabricDurableRefusal("factory.job requires id");
+            return requireFactoryBridge("factoryGetJob")(id);
+          },
+        },
+        retryJob: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("factory.retryJob requires id");
+          return requireFactoryBridge("factoryRetryJob")(id);
+        },
+        cancelJob: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("factory.cancelJob requires id");
+          return requireFactoryBridge("factoryCancelJob")(id);
+        },
+        schedule: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
+          return requireFactoryBridge("factoryUpsertSchedule")({
+            ...(args as unknown as DaemonFactoryScheduleUpsertParams),
+            ...(cwd ? { cwd } : {}),
+          });
+        },
+        schedules: {
+          repeatable: true,
+          run: async () => requireFactoryBridge("factoryListSchedules")(),
+        },
+        unschedule: async (args) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          if (!id) throw new FabricDurableRefusal("factory.unschedule requires id");
+          return requireFactoryBridge("factoryDeleteSchedule")(id);
+        },
+        actors: {
+          repeatable: true,
+          run: async (args, { api, context }) => {
+            const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+            return requireFactoryBridge("factoryListActors")(typeof args.cwd === "string" ? args.cwd : meta?.cwd);
+          },
+        },
+        upsertActor: async (args, { api, context }) => {
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          return requireFactoryBridge("factoryUpsertActor")({
+            ...(args as unknown as DaemonFactoryActorUpsertParams),
+            cwd: typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : (meta?.cwd ?? process.cwd()),
+          });
+        },
+        deleteActor: async (args, { api, context }) => {
+          const id = typeof args.id === "string" ? args.id : typeof args.name === "string" ? args.name : "";
+          if (!id) throw new FabricDurableRefusal("factory.deleteActor requires id or name");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          return requireFactoryBridge("factoryDeleteActor")(id, meta?.cwd);
+        },
+        askActor: async (args, { api, context }) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          const message = typeof args.message === "string" ? args.message : "";
+          if (!id || !message) throw new FabricDurableRefusal("factory.askActor requires id and message");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          return requireFactoryBridge("factoryAskActor")(
+            id,
+            message,
+            args.data,
+            typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+            meta?.cwd,
+          );
+        },
+        tellActor: async (args, { api, context }) => {
+          const id = typeof args.id === "string" ? args.id : "";
+          const message = typeof args.message === "string" ? args.message : "";
+          if (!id || !message) throw new FabricDurableRefusal("factory.tellActor requires id and message");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          return requireFactoryBridge("factoryTellActor")(id, message, args.data, meta?.cwd);
         },
       },
     };
@@ -648,6 +915,7 @@ export class DaemonShard {
         mesh: meshProvider,
         state: stateProvider,
         agents: agentsProvider,
+        factory: factoryProvider,
         ...(options.providers ?? {}),
       },
       onError: (error, info) => {
@@ -849,7 +1117,7 @@ export class DaemonShard {
       const page = await this.#storage.scanConversations({}, 256, cursor, BACKGROUND_CONTEXT);
       for (const record of page.items) {
         const meta = readFabricMeta(await this.#harness.snapshot(FabricMetaDoc, record.id, BACKGROUND_CONTEXT));
-        if (meta?.externalId) {
+        if (meta?.externalId && meta.deletedAt === undefined) {
           this.#externalToDurable.set(meta.externalId, record.id);
           this.#durableToExternal.set(record.id, meta.externalId);
         }
@@ -934,6 +1202,40 @@ export class DaemonShard {
     const externalId = params.id?.trim() || randomUUID().replaceAll("-", "");
     const existingDurable = this.#externalToDurable.get(externalId);
     if (existingDurable !== undefined) {
+      if (params.updateIfExists === true) {
+        const { meta } = await this.#resolveConversation(externalId);
+        const nextModel =
+          params.model !== undefined
+            ? params.model
+            : meta.pinnedModel
+              ? formatModelRef(this.#defaultModel()) ?? null
+              : undefined;
+        return this.configure({
+          conversationId: externalId,
+          ...(nextModel !== undefined ? { model: nextModel } : {}),
+          thinking: params.thinking ?? null,
+          tools: params.tools ?? null,
+          noTools: params.noTools === true,
+          excludeTools: params.excludeTools ?? null,
+          fullCodeMode: params.fullCodeMode ?? true,
+          recursive: params.recursive === true,
+          piExtensionsEnabled: params.piExtensionsEnabled ?? true,
+          cwd: params.cwd,
+          ...(params.name !== undefined ? { name: params.name } : {}),
+          systemPrompt: params.systemPrompt ?? null,
+          appendSystemPrompt: params.appendSystemPrompt ?? null,
+          writePolicy: params.writePolicy ?? null,
+          scope: params.scope ?? null,
+          lineage: params.lineage ?? null,
+          childSkills: params.childSkills
+            ? { catalog: [...params.childSkills.catalog], ...(params.childSkills.noSkills ? { noSkills: true } : {}) }
+            : null,
+          schema: params.schema ?? null,
+          modelMatch: params.modelMatch ?? null,
+          maxTurns: params.maxTurns && params.maxTurns > 0 ? params.maxTurns : null,
+          ...(params.compaction !== undefined ? { compaction: params.compaction } : {}),
+        });
+      }
       return this.getConversationSummary(externalId);
     }
 
@@ -971,6 +1273,14 @@ export class DaemonShard {
       piExtensionsEnabled,
       ...(params.scope ? { scope: params.scope } : {}),
       ...(params.lineage ? { lineage: params.lineage } : {}),
+      ...(params.childSkills
+        ? {
+            childSkills: {
+              catalog: [...params.childSkills.catalog],
+              ...(params.childSkills.noSkills ? { noSkills: true } : {}),
+            },
+          }
+        : {}),
       ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
       ...(params.appendSystemPrompt ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
       ...(params.schema ? { schema: params.schema } : {}),
@@ -1269,6 +1579,7 @@ export class DaemonShard {
       : undefined;
     const prevThinking = prevAgent.thinkingLevel;
     const nextFullCode = params.fullCodeMode ?? meta.fullCodeMode;
+    const nextPiExtensions = params.piExtensionsEnabled ?? (meta.piExtensionsEnabled !== false);
     const modelRef =
       params.model === null
         ? null
@@ -1277,41 +1588,92 @@ export class DaemonShard {
           : undefined;
 
     let toolChange: { tools?: ToolRegistration[]; modelTools?: ToolRegistration[] | null } = {};
-    if (params.tools !== undefined || params.fullCodeMode !== undefined) {
+    if (
+      params.tools !== undefined ||
+      params.noTools !== undefined ||
+      params.excludeTools !== undefined ||
+      params.fullCodeMode !== undefined ||
+      params.piExtensionsEnabled !== undefined
+    ) {
       const resolved = this.#resolveTools(
         params.tools === null ? undefined : params.tools,
-        undefined,
-        false,
+        params.excludeTools === null ? undefined : params.excludeTools,
+        params.noTools,
         nextFullCode,
-        meta.piExtensionsEnabled !== false,
+        nextPiExtensions,
       );
       toolChange = { tools: resolved.tools, modelTools: resolved.modelTools };
     }
 
+    const extensionChange =
+      params.piExtensionsEnabled !== undefined && this.#piBridge
+        ? {
+            extensions: nextPiExtensions
+              ? { add: [this.#piBridge.bridgeExtension] }
+              : { remove: [this.#piBridge.bridgeExtension] },
+          }
+        : {};
+
     await conversation.configure(
       {
         ...(modelRef !== undefined ? { model: modelRef } : {}),
-        ...(params.thinking !== undefined ? { thinkingLevel: params.thinking } : {}),
+        ...(params.thinking !== undefined ? { thinkingLevel: params.thinking ?? "off" } : {}),
         ...(params.cwd !== undefined ? { cwd: path.resolve(params.cwd) } : {}),
         ...(params.maxTurns !== undefined ? { maxTurns: params.maxTurns } : {}),
         ...(params.compaction !== undefined ? { compaction: params.compaction } : {}),
+        ...extensionChange,
         ...toolChange,
       },
       BACKGROUND_CONTEXT,
     );
 
-    if (params.name !== undefined || params.cwd !== undefined || params.fullCodeMode !== undefined || modelRef !== undefined) {
+    const hasMetaUpdates =
+      params.name !== undefined ||
+      params.cwd !== undefined ||
+      params.fullCodeMode !== undefined ||
+      params.recursive !== undefined ||
+      params.piExtensionsEnabled !== undefined ||
+      modelRef !== undefined ||
+      params.systemPrompt !== undefined ||
+      params.appendSystemPrompt !== undefined ||
+      params.writePolicy !== undefined ||
+      params.scope !== undefined ||
+      params.lineage !== undefined ||
+      params.childSkills !== undefined ||
+      params.schema !== undefined ||
+      params.modelMatch !== undefined;
+
+    if (hasMetaUpdates) {
       const formattedRef = formatModelRef(modelRef ?? undefined);
       await conversation.commit(async (tx) => {
         const doc = await tx.doc(FabricMetaDoc, conversation.id);
+        const mutable = doc as Record<string, unknown>;
         if (params.name !== undefined) doc.name = params.name;
         if (params.cwd !== undefined) doc.cwd = path.resolve(params.cwd);
         if (params.fullCodeMode !== undefined) doc.fullCodeMode = params.fullCodeMode;
-        if (formattedRef) doc.pinnedModel = formattedRef;
+        if (params.recursive !== undefined) doc.recursive = params.recursive;
+        if (params.piExtensionsEnabled !== undefined) doc.piExtensionsEnabled = params.piExtensionsEnabled;
+        if (modelRef !== undefined) {
+          if (formattedRef) doc.pinnedModel = formattedRef;
+          else delete mutable.pinnedModel;
+        }
+        const assignOrClear = (key: string, value: unknown): void => {
+          if (value === undefined) return;
+          if (value === null) delete mutable[key];
+          else mutable[key] = JSON.parse(JSON.stringify(value)) as JsonValue;
+        };
+        assignOrClear("systemPrompt", params.systemPrompt);
+        assignOrClear("appendSystemPrompt", params.appendSystemPrompt);
+        assignOrClear("writePolicy", params.writePolicy);
+        assignOrClear("scope", params.scope);
+        assignOrClear("lineage", params.lineage);
+        assignOrClear("childSkills", params.childSkills);
+        assignOrClear("schema", params.schema);
+        assignOrClear("modelMatch", params.modelMatch);
       }, BACKGROUND_CONTEXT);
     }
 
-    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+    if (this.#piBridge && nextPiExtensions) {
       if (modelRef !== undefined) {
         const nextModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
         await this.#piBridge.emitModelSelect(
@@ -1345,6 +1707,34 @@ export class DaemonShard {
     const summary = await this.getConversationSummary(params.conversationId);
     this.#bridge.onConversationUpdated(summary);
     return summary;
+  }
+
+  async deleteConversation(externalId: string): Promise<{ deleted: boolean }> {
+    const durableId = this.#externalToDurable.get(externalId);
+    if (durableId === undefined) return { deleted: false };
+    const conversation = await this.#harness.conversation(durableId, BACKGROUND_CONTEXT).catch(() => undefined);
+    if (conversation) {
+      await conversation.abort(BACKGROUND_CONTEXT).catch(() => undefined);
+      await this.#piBridge?.evictConversation(conversation.id).catch(() => undefined);
+      await conversation
+        .commit(async (tx) => {
+          const doc = await tx.doc(FabricMetaDoc, conversation.id);
+          doc.deletedAt = Date.now();
+          doc.externalId = "";
+        }, BACKGROUND_CONTEXT)
+        .catch(() => undefined);
+    }
+    for (const [subId, entry] of [...this.#watches]) {
+      if (entry.conversationId === externalId) {
+        this.#watches.delete(subId);
+        await entry.watch.stop().catch(() => undefined);
+      }
+    }
+    this.#externalToDurable.delete(externalId);
+    this.#durableToExternal.delete(durableId);
+    this.#activeRuns.delete(externalId);
+    this.#interactiveUiConversations.delete(externalId);
+    return { deleted: true };
   }
 
   async compact(externalId: string, instructions?: string): Promise<{ taskId: number }> {

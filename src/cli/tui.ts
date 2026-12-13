@@ -36,6 +36,8 @@ import type {
   DaemonUiPromptRequest,
   DaemonUiStateSnapshot,
 } from "../daemon/protocol.js";
+import { DecisionStore } from "../decisions/store.js";
+import { MeshStore } from "../mesh/store.js";
 import type { FabricThinking } from "../thinking.js";
 import { buildPromptContent, type ParsedFabricCliArgs } from "./args.js";
 import { clientOptionsFromArgs, openCliConversation } from "./headless.js";
@@ -59,6 +61,8 @@ const SLASH_COMMANDS: SlashCommand[] = [
   { name: "name", description: "Rename this conversation", argumentHint: "<name>" },
   { name: "more", description: "Load older history entries before the current window" },
   { name: "daemon", description: "Show shared daemon shards, RSS, and conversation stats" },
+  { name: "status", description: "Open runtime status overlay for daemon and session" },
+  { name: "decisions", description: "Review and answer open mesh decisions", argumentHint: "[meshRoot]" },
   { name: "clear", description: "Force a clean terminal redraw" },
   { name: "help", description: "Show keyboard shortcuts and slash commands" },
   { name: "quit", description: "Detach cleanly (active turns keep running in the daemon)" },
@@ -982,7 +986,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       case "help":
         setNotice(
           "Shortcuts: Enter send/steer • Alt+Enter follow-up • Esc abort • Ctrl+C clear/detach • Ctrl+L model • Ctrl+O expand tools • Ctrl+T thinking • Shift+Tab cycle thinking • !cmd inline bash\n" +
-            "Commands: /new /resume /agents /fork /tree /compact /model /thinking /name /more /daemon /clear /quit",
+            "Commands: /new /resume /agents /fork /tree /compact /model /thinking /name /more /daemon /status /decisions /clear /quit",
         );
         return;
 
@@ -1246,6 +1250,131 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
           `Daemon pid=${status.pid} • ${status.activeConversations}/${status.totalConversations} conversations • total RSS ${formatBytes(status.totalRssBytes)}\n${shardLines.join("\n")}`,
         );
         renderHeader();
+        return;
+      }
+
+      case "status": {
+        const [status, listResult] = await Promise.all([
+          client.status(),
+          client.listConversations({ limit: 50 }),
+        ]);
+        const convs = listResult.conversations;
+        cachedStatus = status;
+        renderHeader();
+        const activeCount = convs.filter((c) => c.status === "running" || c.status === "waiting").length;
+        const usage = sumUsageTotals(currentView);
+        const lines = [
+          `Conversation: ${currentSummary.name ?? currentSummary.id}`,
+          `ID: ${currentSummary.id} (${currentSummary.status})`,
+          `CWD: ${currentSummary.cwd}`,
+          `Model: ${currentSummary.model ?? "default"} · Thinking: ${currentSummary.thinking ?? "default"}`,
+          `Usage: in=${formatTokens(usage.input)} out=${formatTokens(usage.output)} cost=$${usage.cost.toFixed(4)}`,
+          "",
+          `Daemon: pid=${status.pid} · shards=${status.shards.length} · RSS=${formatBytes(status.totalRssBytes)}`,
+          `Conversations: ${activeCount} active / ${convs.length} recent (${status.activeConversations}/${status.totalConversations} total)`,
+          ...status.shards.map(
+            (s) => `  shard-${s.shardId}: pid=${s.pid} convs=${s.activeConversations}/${s.totalConversations} rss=${formatBytes(s.rssBytes)}`,
+          ),
+        ];
+        closeOverlay(true);
+        const infoBody: Component = {
+          invalidate() {},
+          handleInput(data) {
+            if (
+              matchesKey(data, Key.escape) ||
+              matchesKey(data, Key.enter) ||
+              matchesKey(data, Key.ctrl("c")) ||
+              data === "q"
+            ) {
+              closeOverlay(false);
+            }
+          },
+          render(width) {
+            return lines.map((line) => truncateToWidth(line, width, "…"));
+          },
+        };
+        const panel = new OverlayPanel(theme, "Fabric Status", infoBody, "Enter / Esc / q to close");
+        activeOverlay = tui.showOverlay(panel, { anchor: "center", width: "80%", minWidth: 48 });
+        tui.setFocus(panel);
+        tui.requestRender();
+        return;
+      }
+
+      case "decisions": {
+        const rootCandidate = arg || process.env.PI_FABRIC_MESH_ROOT || path.join(currentSummary.cwd, ".pi", "fabric", "mesh");
+        const meshRoot = path.resolve(rootCandidate);
+        if (!fs.statSync(meshRoot, { throwIfNoEntry: false })?.isDirectory()) {
+          setNotice(`No Fabric mesh directory found at ${meshRoot}`, "warning");
+          return;
+        }
+        let user = "user";
+        try {
+          user = os.userInfo().username || "user";
+        } catch {
+          // Fallback to default label.
+        }
+        const store = new DecisionStore(
+          new MeshStore(meshRoot, 256 * 1024, 500),
+          { id: `user:${user}`, name: user, kind: "main" },
+        );
+        const open = await store.list({ status: "open", limit: 50 });
+        if (open.length === 0) {
+          setNotice(`No open decisions in ${meshRoot}.`);
+          return;
+        }
+        const items: SelectItem[] = open.map((record) => ({
+          value: record.id,
+          label: `${record.kind}: ${record.title}`,
+          description: `id=${record.id} holder=${record.holder}`,
+        }));
+        showPicker(
+          "Open Decisions",
+          items,
+          (picked) => {
+            const record = open.find((candidate) => candidate.id === picked.value);
+            if (!record) return;
+            const choiceItems: SelectItem[] = [
+              ...(record.options ?? []).map((opt) => ({
+                value: `opt:${opt.id}`,
+                label: opt.label,
+                description: opt.id,
+              })),
+              { value: "__text__", label: "Custom text answer…", description: "Type freeform response" },
+              { value: "__cancel__", label: "Cancel decision", description: "Mark decision cancelled" },
+            ];
+            showPicker(
+              record.title,
+              choiceItems,
+              async (choice) => {
+                const by = { answeredBy: user, via: "tui", answererKind: "person" as const };
+                if (choice.value === "__cancel__") {
+                  await store.cancel(record.id, by);
+                  setNotice(`Cancelled decision ${record.id}`);
+                  return;
+                }
+                if (choice.value === "__text__") {
+                  showTextPromptOverlay(
+                    `Answer: ${record.title}`,
+                    "",
+                    "Enter text answer · Esc cancel",
+                    async (text) => {
+                      const trimmedText = text.trim();
+                      if (!trimmedText) return;
+                      await store.answer(record.id, { text: trimmedText }, by);
+                      setNotice(`Answered decision ${record.id}`);
+                    },
+                  );
+                  return;
+                }
+                const optionId = choice.value.slice(4);
+                await store.answer(record.id, { optionId }, by);
+                setNotice(`Answered decision ${record.id} (${optionId})`);
+              },
+              `${record.kind} · holder=${record.holder} · Esc cancel`,
+            );
+          },
+          "↑↓ select • Enter review • Esc cancel",
+        );
         return;
       }
 

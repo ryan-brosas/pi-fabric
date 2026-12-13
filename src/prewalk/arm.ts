@@ -26,6 +26,7 @@ export const armFabricPrewalkSession = async (
     ...(prewalk.thinking ? { thinking: prewalk.thinking } : {}),
     alwaysRearm: prewalk.alwaysRearm,
     requirePlan: prewalk.requirePlan,
+    ...(prewalk.handoffOnPlan === true ? { handoffOnPlan: true } : {}),
   });
   // Anchor the shell-write drift window at arm time so the first
   // bash-running boundary diffs against the pre-task tree state; only

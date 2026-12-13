@@ -102,6 +102,8 @@ export interface FabricRunnerLaunchContext {
   actorName?: string;
   /** Host-issued scope narrowed for this run (`pi-fabric/scope`); absent for unscoped sessions. */
   scope?: Readonly<FabricScope>;
+  /** Parent-curated skill catalog narrowed for this child launch (`--no-skills` + explicit SKILL.md paths). */
+  childSkills?: { catalog: readonly string[]; noSkills?: boolean };
 }
 
 export interface FabricWorkerLaunchContext extends FabricRunnerLaunchContext {

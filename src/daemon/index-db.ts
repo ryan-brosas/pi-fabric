@@ -340,6 +340,88 @@ export class DaemonIndexDb {
     });
   }
 
+  countPrunableTerminal(options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number } = {}): number {
+    const maxTerminalRows = Math.max(0, Math.floor(options.maxTerminalRows ?? DEFAULT_MAX_TERMINAL_ROWS));
+    const maxAgeMs = options.maxAgeMs;
+    const now = options.now ?? Date.now();
+    const ids = new Set<string>();
+    if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
+      const aged = this.#db
+        .prepare(`SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
+        .all(now - maxAgeMs) as unknown as Array<{ id: string }>;
+      for (const row of aged) ids.add(row.id);
+    }
+    const overflow = this.#db
+      .prepare(
+        `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
+         ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?`,
+      )
+      .all(maxTerminalRows) as unknown as Array<{ id: string }>;
+    for (const row of overflow) ids.add(row.id);
+    return ids.size;
+  }
+
+  /**
+   * Reconcile conversations left non-idle by an unclean daemon exit so sessions
+   * and actors resume cleanly and interrupted one-shot agents fail loudly.
+   */
+  reconcileStaleActive(
+    reason = "Recovered after daemon restart",
+    updatedAt = Date.now(),
+  ): { recoveredSessions: number; recoveredActors: number; failedAgents: number } {
+    return this.#transaction(() => {
+      const recoveredSessions = Number(
+        this.#db
+          .prepare(
+            "UPDATE conversations SET status = 'idle', last_error = ?, updated_at = ? WHERE kind = 'session' AND status IN ('running', 'waiting', 'sleeping')",
+          )
+          .run(reason, updatedAt).changes ?? 0,
+      );
+      const recoveredActors = Number(
+        this.#db
+          .prepare(
+            "UPDATE conversations SET status = 'idle', last_error = ?, updated_at = ? WHERE kind = 'actor' AND status IN ('running', 'waiting', 'sleeping')",
+          )
+          .run(reason, updatedAt).changes ?? 0,
+      );
+      const failedAgents = Number(
+        this.#db
+          .prepare(
+            "UPDATE conversations SET status = 'failed', last_error = ?, updated_at = ? WHERE kind = 'agent' AND status IN ('running', 'waiting', 'sleeping')",
+          )
+          .run(reason, updatedAt).changes ?? 0,
+      );
+      return { recoveredSessions, recoveredActors, failedAgents };
+    });
+  }
+
+  countActiveByRoot(rootId: string, kind: DaemonConversationKind = "agent"): number {
+    const row = this.#db
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM conversations WHERE root_id = ? AND kind = ? AND status IN ('running', 'waiting', 'sleeping', 'idle')",
+      )
+      .get(rootId, kind) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  sumCostByRoot(rootId: string): number {
+    const rows = this.#db
+      .prepare("SELECT usage_json FROM conversations WHERE root_id = ?")
+      .all(rootId) as unknown as Array<{ usage_json: string }>;
+    let total = 0;
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.usage_json) as { cost?: unknown };
+        if (typeof parsed.cost === "number" && Number.isFinite(parsed.cost)) {
+          total += parsed.cost;
+        }
+      } catch {
+        // Ignore malformed usage JSON.
+      }
+    }
+    return total;
+  }
+
   totalCount(): number {
     const row = this.#db.prepare("SELECT COUNT(*) as cnt FROM conversations").get() as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);

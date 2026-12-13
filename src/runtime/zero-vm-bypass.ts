@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { normalizePiArguments } from "../core/pi-arguments.js";
+import { parseCachedGuestSource } from "./parsed-source.js";
 import { wrapFabricGuestCode } from "./transpile.js";
 
 // Built-in Fabric provider namespaces that dispatch directly to ActionRegistry.invoke()
@@ -49,7 +50,8 @@ export interface ZeroVmCall {
 export type ZeroVmPlan =
   | { kind: "single"; call: ZeroVmCall }
   | { kind: "all"; calls: ZeroVmCall[] }
-  | { kind: "all_object"; calls: ZeroVmCall[]; keys: string[]; bindingNames: string[]; propertyMap: Array<{ key: string; index: number }> };
+  | { kind: "all_object"; calls: ZeroVmCall[]; keys: string[]; bindingNames: string[]; propertyMap: Array<{ key: string; index: number }> }
+  | { kind: "seq_object"; calls: ZeroVmCall[]; propertyMap: Array<{ key: string; index: number }> };
 
 export interface ZeroVmDetectOptions {
   /** Provided `fabric_exec` payloads (`π.<key>`). */
@@ -64,12 +66,31 @@ export interface ZeroVmDetectOptions {
 
 type EvalResult = { ok: true; value: unknown } | { ok: false };
 
+const unwrapStaticNode = (node: ts.Expression): ts.Expression => {
+  let cur = node;
+  for (;;) {
+    if (ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression;
+    } else if (
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur)
+    ) {
+      cur = cur.expression;
+    } else {
+      break;
+    }
+  }
+  return cur;
+};
+
 const evalStatic = (
-  node: ts.Expression,
+  rawNode: ts.Expression,
   constEnv: ReadonlyMap<string, unknown>,
   strings: Readonly<Record<string, string>>,
 ): EvalResult => {
-  if (ts.isParenthesizedExpression(node)) return evalStatic(node.expression, constEnv, strings);
+  const node = unwrapStaticNode(rawNode);
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return { ok: true, value: node.text };
   if (ts.isTemplateExpression(node)) {
     let out = node.head.text;
@@ -122,6 +143,7 @@ const evalStatic = (
   if (node.kind === ts.SyntaxKind.TrueKeyword) return { ok: true, value: true };
   if (node.kind === ts.SyntaxKind.FalseKeyword) return { ok: true, value: false };
   if (node.kind === ts.SyntaxKind.NullKeyword) return { ok: true, value: null };
+  if (node.kind === ts.SyntaxKind.UndefinedKeyword) return { ok: true, value: undefined };
   if (ts.isArrayLiteralExpression(node)) {
     const items: unknown[] = [];
     for (const el of node.elements) {
@@ -187,7 +209,8 @@ const parseDirectCall = (
   unavailable: ReadonlySet<string>,
   canonicalFields?: Readonly<Record<string, readonly string[]>>,
 ): ZeroVmCall | undefined => {
-  const inner = ts.isAwaitExpression(expr) ? expr.expression : expr;
+  const outer = unwrapStaticNode(expr);
+  const inner = unwrapStaticNode(ts.isAwaitExpression(outer) ? outer.expression : outer);
   if (!ts.isCallExpression(inner)) return undefined;
   const ref = extractDottedRef(inner.expression, allowedRoots, unavailable);
   if (!ref) return undefined;
@@ -229,14 +252,20 @@ const parseDirectCall = (
       }
     }
     // `settle: true` has guest-side error-to-envelope conversion in QuickJS; let QuickJS handle it.
+    // `settle: false` matches default forwarding semantics, but must be stripped before schema checks.
     if (
       (toolName === "bash" || toolName === "powershell") &&
       typeof rawArgs === "object" &&
       rawArgs !== null &&
-      !Array.isArray(rawArgs) &&
-      (rawArgs as Record<string, unknown>).settle === true
+      !Array.isArray(rawArgs)
     ) {
-      return undefined;
+      const rec = rawArgs as Record<string, unknown>;
+      if (rec.settle === true) return undefined;
+      if (rec.settle === false) {
+        const stripped = { ...rec };
+        delete stripped.settle;
+        rawArgs = stripped;
+      }
     }
     const normalized = normalizePiArguments(
       toolName,
@@ -304,20 +333,12 @@ export const detectZeroVmPlan = (
   code: string,
   options: ZeroVmDetectOptions = {},
 ): ZeroVmPlan | undefined => {
-  // Fast reject for obviously non-forwarding programs (loops, functions, conditionals, console/print).
+  // Fast reject only on oversized programs; the AST parser enforces exact allowlists
+  // without false-rejecting keywords inside string literals (e.g. `pi.grep("class Foo")`).
   if (code.length > 16_384) return undefined;
-  if (/\b(?:for|while|switch|try|catch|class|function|throw|new|print|console)\b/.test(code)) {
-    return undefined;
-  }
   let sf: ts.SourceFile;
   try {
-    sf = ts.createSourceFile(
-      "zero-vm.ts",
-      wrapFabricGuestCode(code),
-      ts.ScriptTarget.ES2022,
-      true,
-      ts.ScriptKind.TS,
-    );
+    sf = parseCachedGuestSource(wrapFabricGuestCode(code), "zero-vm.ts");
   } catch {
     return undefined;
   }
@@ -361,11 +382,13 @@ export const detectZeroVmPlan = (
   }
 
   // Pattern A: `return await ns.fn(...)` or `return await Promise.all([...])`
+  // or Pattern C: `return { a: await ns.fn(...), b: await ns.fn2(...) }`
   if (idx === stmts.length - 1) {
     const last = stmts[idx]!;
     if (!ts.isReturnStatement(last) || !last.expression) return undefined;
+    const retExpr = unwrapStaticNode(last.expression);
     const single = parseDirectCall(
-      last.expression,
+      retExpr,
       constEnv,
       strings,
       allowedRoots,
@@ -374,7 +397,7 @@ export const detectZeroVmPlan = (
     );
     if (single) return { kind: "single", call: single };
     const all = parsePromiseAll(
-      last.expression,
+      retExpr,
       constEnv,
       strings,
       allowedRoots,
@@ -382,6 +405,29 @@ export const detectZeroVmPlan = (
       options.piToolCanonicalFields,
     );
     if (all) return { kind: "all", calls: all };
+    if (ts.isObjectLiteralExpression(retExpr) && retExpr.properties.length > 0) {
+      const calls: ZeroVmCall[] = [];
+      const propertyMap: Array<{ key: string; index: number }> = [];
+      const seenKeys = new Set<string>();
+      for (const prop of retExpr.properties) {
+        if (!ts.isPropertyAssignment(prop)) return undefined;
+        const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : undefined;
+        if (!key || seenKeys.has(key)) return undefined;
+        seenKeys.add(key);
+        const call = parseDirectCall(
+          prop.initializer,
+          constEnv,
+          strings,
+          allowedRoots,
+          unavailable,
+          options.piToolCanonicalFields,
+        );
+        if (!call) return undefined;
+        propertyMap.push({ key, index: calls.length });
+        calls.push(call);
+      }
+      if (calls.length > 0) return { kind: "seq_object", calls, propertyMap };
+    }
     return undefined;
   }
 
@@ -389,60 +435,138 @@ export const detectZeroVmPlan = (
   if (idx === stmts.length - 2) {
     const declStmt = stmts[idx]!;
     const retStmt = stmts[idx + 1]!;
+    const retObj = retStmt && ts.isReturnStatement(retStmt) && retStmt.expression
+      ? unwrapStaticNode(retStmt.expression)
+      : undefined;
     if (
-      !ts.isVariableStatement(declStmt) ||
-      (declStmt.declarationList.flags & ts.NodeFlags.Const) === 0 ||
-      declStmt.declarationList.declarations.length !== 1 ||
-      !ts.isReturnStatement(retStmt) ||
-      !retStmt.expression ||
-      !ts.isObjectLiteralExpression(retStmt.expression)
+      ts.isVariableStatement(declStmt) &&
+      (declStmt.declarationList.flags & ts.NodeFlags.Const) !== 0 &&
+      declStmt.declarationList.declarations.length === 1 &&
+      retObj &&
+      ts.isObjectLiteralExpression(retObj)
     ) {
-      return undefined;
-    }
-    const decl = declStmt.declarationList.declarations[0]!;
-    if (!ts.isArrayBindingPattern(decl.name) || !decl.initializer) return undefined;
-    const bindingNames: string[] = [];
-    for (const el of decl.name.elements) {
-      if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name) || el.dotDotDotToken || el.initializer) {
-        return undefined;
+      const decl = declStmt.declarationList.declarations[0]!;
+      if (ts.isArrayBindingPattern(decl.name) && decl.initializer) {
+        const bindingNames: string[] = [];
+        let validBindings = true;
+        for (const el of decl.name.elements) {
+          if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name) || el.dotDotDotToken || el.initializer) {
+            validBindings = false;
+            break;
+          }
+          bindingNames.push(el.name.text);
+        }
+        const calls = validBindings
+          ? parsePromiseAll(
+              decl.initializer,
+              constEnv,
+              strings,
+              allowedRoots,
+              unavailable,
+              options.piToolCanonicalFields,
+            )
+          : undefined;
+        if (calls && calls.length === bindingNames.length) {
+          const indexByName = new Map(bindingNames.map((name, i) => [name, i]));
+          const propertyMap: Array<{ key: string; index: number }> = [];
+          let validProps = true;
+          for (const prop of retObj.properties) {
+            if (ts.isShorthandPropertyAssignment(prop)) {
+              const index = indexByName.get(prop.name.text);
+              if (index === undefined) {
+                validProps = false;
+                break;
+              }
+              propertyMap.push({ key: prop.name.text, index });
+            } else if (
+              ts.isPropertyAssignment(prop) &&
+              (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
+              ts.isIdentifier(prop.initializer)
+            ) {
+              const index = indexByName.get(prop.initializer.text);
+              if (index === undefined) {
+                validProps = false;
+                break;
+              }
+              propertyMap.push({ key: prop.name.text, index });
+            } else {
+              validProps = false;
+              break;
+            }
+          }
+          if (validProps) {
+            return {
+              kind: "all_object",
+              calls,
+              keys: propertyMap.map((entry) => entry.key),
+              bindingNames,
+              propertyMap,
+            };
+          }
+        }
       }
-      bindingNames.push(el.name.text);
     }
-    const calls = parsePromiseAll(
-      decl.initializer,
+  }
+
+  // Pattern D: `const a = await ns.f(...); const b = await ns.g(...); return a | { a, b };`
+  const awaitedCalls: ZeroVmCall[] = [];
+  const awaitedIndexByName = new Map<string, number>();
+  let seqIdx = idx;
+  while (seqIdx < stmts.length - 1) {
+    const s = stmts[seqIdx]!;
+    if (!ts.isVariableStatement(s) || (s.declarationList.flags & ts.NodeFlags.Const) === 0) break;
+    if (s.declarationList.declarations.length !== 1) break;
+    const d = s.declarationList.declarations[0]!;
+    if (!ts.isIdentifier(d.name) || !d.initializer) break;
+    const name = d.name.text;
+    if (allowedRoots.has(name) || constEnv.has(name) || awaitedIndexByName.has(name)) return undefined;
+    const init = unwrapStaticNode(d.initializer);
+    if (!ts.isAwaitExpression(init)) break;
+    const call = parseDirectCall(
+      init,
       constEnv,
       strings,
       allowedRoots,
       unavailable,
       options.piToolCanonicalFields,
     );
-    if (!calls || calls.length !== bindingNames.length) return undefined;
-    const indexByName = new Map(bindingNames.map((name, i) => [name, i]));
-    const propertyMap: Array<{ key: string; index: number }> = [];
-    for (const prop of retStmt.expression.properties) {
-      if (ts.isShorthandPropertyAssignment(prop)) {
-        const index = indexByName.get(prop.name.text);
-        if (index === undefined) return undefined;
-        propertyMap.push({ key: prop.name.text, index });
-      } else if (
-        ts.isPropertyAssignment(prop) &&
-        (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
-        ts.isIdentifier(prop.initializer)
-      ) {
-        const index = indexByName.get(prop.initializer.text);
-        if (index === undefined) return undefined;
-        propertyMap.push({ key: prop.name.text, index });
-      } else {
-        return undefined;
-      }
+    if (!call) break;
+    awaitedIndexByName.set(name, awaitedCalls.length);
+    awaitedCalls.push(call);
+    seqIdx++;
+  }
+  if (awaitedCalls.length > 0 && seqIdx === stmts.length - 1) {
+    const retStmt = stmts[seqIdx]!;
+    if (!ts.isReturnStatement(retStmt) || !retStmt.expression) return undefined;
+    const retExpr = unwrapStaticNode(retStmt.expression);
+    if (awaitedCalls.length === 1 && ts.isIdentifier(retExpr) && awaitedIndexByName.get(retExpr.text) === 0) {
+      return { kind: "single", call: awaitedCalls[0]! };
     }
-    return {
-      kind: "all_object",
-      calls,
-      keys: propertyMap.map((entry) => entry.key),
-      bindingNames,
-      propertyMap,
-    };
+    if (ts.isObjectLiteralExpression(retExpr)) {
+      const propertyMap: Array<{ key: string; index: number }> = [];
+      const seenKeys = new Set<string>();
+      for (const prop of retExpr.properties) {
+        if (ts.isShorthandPropertyAssignment(prop)) {
+          const index = awaitedIndexByName.get(prop.name.text);
+          if (index === undefined || seenKeys.has(prop.name.text)) return undefined;
+          seenKeys.add(prop.name.text);
+          propertyMap.push({ key: prop.name.text, index });
+        } else if (
+          ts.isPropertyAssignment(prop) &&
+          (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
+          ts.isIdentifier(prop.initializer)
+        ) {
+          const key = prop.name.text;
+          const index = awaitedIndexByName.get(prop.initializer.text);
+          if (index === undefined || seenKeys.has(key)) return undefined;
+          seenKeys.add(key);
+          propertyMap.push({ key, index });
+        } else {
+          return undefined;
+        }
+      }
+      return { kind: "seq_object", calls: awaitedCalls, propertyMap };
+    }
   }
 
   return undefined;

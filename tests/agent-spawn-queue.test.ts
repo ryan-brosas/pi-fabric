@@ -254,5 +254,42 @@ describe("queue request surface", () => {
     expect(normalizeAgentRunRequest({ task: "t", queue: true }, defaults).queue).toBe(true);
     expect(normalizeAgentRunRequest({ task: "t", queue: false }, defaults)).not.toHaveProperty("queue");
     expect(normalizeAgentRunRequest({ task: "t" }, defaults)).not.toHaveProperty("queue");
+    expect(normalizeAgentRunRequest({ task: "t", autoQueue: true }, defaults).autoQueue).toBe(true);
+    expect(normalizeAgentRunRequest({ task: "t", autoQueue: false }, defaults).autoQueue).toBe(false);
+  });
+
+  it("auto-queues only when concurrency slots are full and honors autoQueue: false", async () => {
+    const { manager } = setup();
+    const first = await manager.spawn({ task: "HANG blocker", extensions: false, autoQueue: true });
+    expect(first.status).toBe("running");
+
+    const queued = await manager.spawn({ task: "after blocker", extensions: false, autoQueue: true });
+    expect(queued.status).toBe("queued");
+
+    const waitQueued = manager.wait(queued.id);
+    await manager.stop(first.id);
+    expect(await waitQueued).toMatchObject({ id: queued.id, status: "completed" });
+  });
+
+  it("auto-queues by default when agents.autoQueue is true unless autoQueue: false is set", async () => {
+    const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), "spawn-auto-queue-test-"));
+    roots.push(runRoot);
+    const manager = new AgentManager(
+      process.cwd(),
+      { ...DEFAULT_FABRIC_CONFIG.agents, budgetUsd: 0, maxConcurrent: 1, autoQueue: true, transport: "process", sessionExport: false },
+      { workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot },
+    );
+    managers.push(manager);
+
+    const first = await manager.spawn({ task: "HANG holder", extensions: false });
+    expect(first.status).toBe("running");
+
+    const queued = await manager.spawn({ task: "auto queued", extensions: false });
+    expect(queued.status).toBe("queued");
+
+    const stopped = manager.stop(first.id);
+    const completed = await manager.wait(queued.id);
+    await stopped;
+    expect(completed.status).toBe("completed");
   });
 });

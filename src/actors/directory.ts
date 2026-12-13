@@ -53,6 +53,10 @@ export class ActorDirectory extends ActorManager {
   }
 
   #isPrimary(id: string): boolean {
+    const primary = super.hasLocalActor(id);
+    const secondary = this.#secondary.hasLocalActor(id);
+    if (primary && !secondary) return true;
+    if (!primary && secondary) return false;
     const actors = this.list();
     const exact = actors.find((actor) => actor.id === id);
     if (exact) return exact.scope === this.#defaultScope;

@@ -20,8 +20,8 @@ import {
 
 const USAGE = `Usage:
   pi-fabric decisions list --root <meshRoot> [--status open|answered|expired|cancelled|all] [--holder <h>] [--limit <n>] [--json]
-  pi-fabric decisions answer --root <meshRoot> <id> (--option <optionId> | --text <text>) [--answered-by <name>] [--answerer person|agent] [--json]
-  pi-fabric decisions cancel --root <meshRoot> <id> [--answered-by <name>] [--answerer person|agent] [--json]
+  pi-fabric decisions answer --root <meshRoot> (<id> | --all [--holder <h>]) (--option <optionId> | --text <text>) [--answered-by <name>] [--answerer person|agent] [--json]
+  pi-fabric decisions cancel --root <meshRoot> (<id> | --all [--holder <h>]) [--answered-by <name>] [--answerer person|agent] [--json]
 
 --root defaults to $PI_FABRIC_MESH_ROOT.
 --answered-by defaults to the OS user name. --answered-by and --answerer are
@@ -55,7 +55,7 @@ const parseArgs = (argv: readonly string[]): { positionals: string[]; flags: Map
       continue;
     }
     const name = arg.slice(2);
-    if (name === "json" || name === "help") {
+    if (name === "json" || name === "help" || name === "all") {
       flags.set(name, true);
       continue;
     }
@@ -135,6 +135,7 @@ export const runDecisionsCli = async (
     const json = flags.get("json") === true;
     if (command === "list") {
       if (positionals.length > 0) throw new UsageError(`Unexpected argument: ${positionals[0]}`);
+      if (flags.has("all")) throw new UsageError("list takes no --all");
       if (flags.has("answered-by") || flags.has("answerer")) throw new UsageError("list takes no --answered-by or --answerer");
       const status = flags.get("status") ?? "open";
       if (typeof status !== "string" || !STATUSES.has(status)) throw new UsageError(`Invalid --status: ${String(status)}`);
@@ -152,27 +153,63 @@ export const runDecisionsCli = async (
         : records.length > 0 ? `${records.map(line).join("\n")}\n` : "No decisions\n");
       return 0;
     }
-    if (command === "answer") {
-      const [id, extra] = positionals;
-      if (!id || extra !== undefined) throw new UsageError("answer takes exactly one decision id");
+    if (command === "answer" || command === "cancel") {
+      const action = command;
+      const all = flags.get("all") === true;
+      const holder = flags.get("holder");
+      if (all) {
+        if (positionals.length > 0) throw new UsageError(`${action} --all takes no decision id`);
+      } else {
+        const [id, extra] = positionals;
+        if (!id || extra !== undefined) throw new UsageError(`${action} takes exactly one decision id`);
+        if (flags.has("holder")) throw new UsageError(`--holder requires --all for ${action}`);
+      }
       const option = flags.get("option");
       const text = flags.get("text");
-      if (option === undefined && text === undefined) throw new UsageError("answer needs --option or --text");
+      if (action === "answer") {
+        if (option === undefined && text === undefined) throw new UsageError("answer needs --option or --text");
+      } else if (flags.has("option") || flags.has("text")) {
+        throw new UsageError("cancel takes no --option or --text");
+      }
       const by = answeredBy(flags, user);
-      const record = await store.answer(id, {
-        ...(typeof option === "string" ? { optionId: option } : {}),
-        ...(typeof text === "string" ? { text } : {}),
-      }, by, authorizeAnswerer(by, "answer"));
-      io.stdout.write(json ? `${JSON.stringify(record, null, 2)}\n` : `${line(record)}\n`);
-      return 0;
-    }
-    if (command === "cancel") {
-      const [id, extra] = positionals;
-      if (!id || extra !== undefined) throw new UsageError("cancel takes exactly one decision id");
-      if (flags.has("option") || flags.has("text")) throw new UsageError("cancel takes no --option or --text");
-      const by = answeredBy(flags, user);
-      const record = await store.cancel(id, by, authorizeAnswerer(by, "cancel"));
-      io.stdout.write(json ? `${JSON.stringify(record, null, 2)}\n` : `${line(record)}\n`);
+      const guard = authorizeAnswerer(by, action);
+      const settleOne = (id: string): Promise<DecisionRecord> =>
+        action === "answer"
+          ? store.answer(
+              id,
+              {
+                ...(typeof option === "string" ? { optionId: option } : {}),
+                ...(typeof text === "string" ? { text } : {}),
+              },
+              by,
+              guard,
+            )
+          : store.cancel(id, by, guard);
+      if (!all) {
+        const record = await settleOne(positionals[0]!);
+        io.stdout.write(json ? `${JSON.stringify(record, null, 2)}\n` : `${line(record)}\n`);
+        return 0;
+      }
+      const matches = await store.list({
+        status: "open",
+        ...(typeof holder === "string" ? { holder } : {}),
+        limit: 200,
+      });
+      // Validate agent-vs-user holder authorization across every match before mutating any record.
+      for (const match of matches) guard(match);
+      if (matches.length === 0) {
+        io.stdout.write(json ? `${JSON.stringify({ count: 0, records: [] }, null, 2)}\n` : "No open decisions\n");
+        return 0;
+      }
+      const settled: DecisionRecord[] = [];
+      for (const match of matches) {
+        settled.push(await settleOne(match.id));
+      }
+      io.stdout.write(
+        json
+          ? `${JSON.stringify({ count: settled.length, records: settled }, null, 2)}\n`
+          : `${settled.map(line).join("\n")}\n`,
+      );
       return 0;
     }
     throw new UsageError(`Unknown decisions command: ${command}`);

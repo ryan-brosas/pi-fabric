@@ -710,14 +710,19 @@ export async function runFabricCommand(
       return;
     }
     try {
+      const asIndex = argumentsList.indexOf("as");
+      const as =
+        asIndex >= 0 && argumentsList[asIndex + 1] ? argumentsList[asIndex + 1] : undefined;
+      if (typeof state.importGlobalActor === "function") {
+        const { def, actor } = await state.importGlobalActor(key, as);
+        context.ui.notify(`Imported global actor "${def.name}" as ${actor.name}`, "info");
+        return;
+      }
       const def = state.globalActors.resolve(key);
       if (!def) {
         context.ui.notify(`Unknown global actor: ${key}`, "error");
         return;
       }
-      const asIndex = argumentsList.indexOf("as");
-      const as =
-        asIndex >= 0 && argumentsList[asIndex + 1] ? argumentsList[asIndex + 1] : undefined;
       const actor = await state.actors.create(state.globalActors.toRequest(def, as));
       context.ui.notify(`Imported global actor "${def.name}" as ${actor.name}`, "info");
     } catch (error) {

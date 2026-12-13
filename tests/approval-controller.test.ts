@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -237,5 +238,136 @@ describe("ApprovalController", () => {
       "denied by the Fabric execute policy",
     );
     expect(custom).not.toHaveBeenCalled();
+  });
+
+  it("offers a scoped directory grant when args contain a path and enforces subtree boundaries", async () => {
+    const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+    const notify = vi.fn();
+    const session = new FabricSessionApprovals();
+    const projectRoot = path.resolve("/project");
+    const expectedScopeRoot = path.join(projectRoot, "src", "foo");
+    const controller = new ApprovalController(policies, {
+      hasUI: true,
+      mode: "rpc",
+      cwd: projectRoot,
+      ui: { select, notify },
+    } as unknown as ExtensionContext, session);
+
+    await controller.approve(action, { path: "src/foo/a.ts" });
+
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select.mock.calls[0]?.[1]).toEqual([
+      "Allow once",
+      `Allow write under ${expectedScopeRoot} for this session`,
+      "Allow write access for this session",
+      "Deny",
+    ]);
+
+    // Sibling file under the granted subtree skips prompting.
+    await controller.approve(action, { path: "src/foo/nested/b.ts" });
+    expect(select).toHaveBeenCalledTimes(1);
+
+    // Outside the granted subtree still prompts.
+    await controller.approve(action, { path: "src/bar/c.ts" });
+    expect(select).toHaveBeenCalledTimes(2);
+  });
+
+  it("enforces taint escalation until cleared on the next user turn while preserving allow overrides and brokered network", async () => {
+    const session = new FabricSessionApprovals();
+    session.approvedRisks.add("write");
+    const custom = vi.fn(async () => "allow-once");
+    const readAction: ResolvedFabricAction = { ...action, ref: "demo.read", name: "read", risk: "read" };
+    const execAllowAction: ResolvedFabricAction = { ...action, ref: "demo.safeExec", name: "safeExec", risk: "execute" };
+    const netAction: ResolvedFabricAction = { ...action, ref: "web.fetch", provider: "web", name: "fetch", risk: "network" };
+    const brokeredNet = new ApprovalController(
+      {
+        ...policies,
+        write: "allow",
+        execute: "allow",
+        network: "allow",
+        taintEscalation: true,
+        actions: { "demo.safeExec": "allow" },
+      },
+      tuiContext(custom),
+      session,
+      undefined,
+      undefined,
+      (provider) => provider === "web",
+    );
+
+    session.markTainted("mcp.fetch");
+    expect(brokeredNet.decidesWithoutInteraction(readAction)).toBe(true);
+    expect(brokeredNet.decidesWithoutInteraction(execAllowAction)).toBe(true);
+    expect(brokeredNet.decidesWithoutInteraction(netAction)).toBe(true);
+    expect(brokeredNet.decidesWithoutInteraction(action)).toBe(false);
+
+    await brokeredNet.approve(readAction);
+    await brokeredNet.approve(execAllowAction);
+    await brokeredNet.approve(netAction);
+    expect(custom).not.toHaveBeenCalled();
+
+    // Tainted write prompts despite session grant and policy "allow".
+    await brokeredNet.approve(action, { path: "a.ts" });
+    expect(custom).toHaveBeenCalledTimes(1);
+
+    session.clearTaint();
+    expect(brokeredNet.decidesWithoutInteraction(action)).toBe(true);
+    await brokeredNet.approve(action, { path: "a.ts" });
+    expect(custom).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses deterministic shell fast paths in auto mode before calling the LLM classifier", async () => {
+    const classify = vi.fn();
+    const classifier = { classify } as unknown as FabricAutoApprovalClassifier;
+    const decisions: Array<{ model: string | undefined; decision: string }> = [];
+    const custom = vi.fn(async () => "allow-once");
+    const controller = new ApprovalController(
+      { ...policies, execute: "auto" },
+      tuiContext(custom),
+      new FabricSessionApprovals(),
+      classifier,
+      (event) => decisions.push({ model: event.model, decision: event.decision }),
+    );
+    const bashAction: ResolvedFabricAction = { ...action, ref: "pi.bash", provider: "pi", name: "bash", risk: "execute" };
+
+    await controller.approve(bashAction, { command: "git status" });
+    await expect(controller.approve(bashAction, { command: "rm -rf /" })).rejects.toThrow("pending");
+
+    expect(classify).not.toHaveBeenCalled();
+    expect(decisions).toEqual([
+      { model: "deterministic-shell", decision: "allow" },
+      { model: "deterministic-shell", decision: "escalate" },
+    ]);
+  });
+
+  it("prompts inline when autoEscalateMode is inline instead of enqueueing", async () => {
+    const classifier = {
+      classify: vi.fn(async () => ({
+        decision: "escalate" as const,
+        reason: "Needs human review",
+        model: "anthropic/classifier",
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+      })),
+    } as unknown as FabricAutoApprovalClassifier;
+    const custom = vi.fn(async () => "allow-once");
+    const session = new FabricSessionApprovals();
+    const controller = new ApprovalController(
+      { ...policies, write: "auto", autoEscalateMode: "inline" },
+      tuiContext(custom),
+      session,
+      classifier,
+    );
+
+    await controller.approve(action, { path: "production.ts" });
+
+    expect(custom).toHaveBeenCalledOnce();
+    expect((await session.permissions()).pendingCount).toBe(0);
   });
 });

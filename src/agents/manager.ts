@@ -105,7 +105,14 @@ import type {
   AgentWaitOptions,
   AgentWaitResult,
 } from "./types.js";
-import { WorktreeManager, type AgentWorktreeResult, type WorktreeCleanupPolicy } from "./worktree-manager.js";
+import {
+  WorktreeManager,
+  type AgentWorktreeDiffResult,
+  type AgentWorktreeMergeResult,
+  type AgentWorktreeMergeStrategy,
+  type AgentWorktreeResult,
+  type WorktreeCleanupPolicy,
+} from "./worktree-manager.js";
 import type { DockerBindMountProbe } from "./worktree-mount-guard.js";
 import { worktreeRollbackError } from "./clone-first-worktree.js";
 import { writeForkSession, writeHandoffSession } from "./handoff.js";
@@ -118,6 +125,7 @@ import {
   type FabricAgentLineage,
   type FabricWritePolicy,
 } from "./child-env.js";
+import { buildOsSandboxPrefix, detectOsSandbox } from "./os-sandbox.js";
 import { launchScope, normalizeScope } from "../scope.js";
 import type { FabricCompactionBudget } from "../compaction/hook.js";
 import {
@@ -126,6 +134,7 @@ import {
   clearOwnedBudgetEnv,
   initBudgetLedger,
   readBudgetLedger,
+  readBudgetLedgerStrict,
   readBudgetLedgerDetailed,
 } from "./budget-ledger.js";
 import type { BudgetLedgerDetail } from "./budget-ledger.js";
@@ -310,6 +319,10 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   model?: string;
   /** Kept so a startup retry or resume re-prepares the model with the mode it was launched under. */
   modelMatch?: FabricModelMatch;
+  /** Ordered failover `provider/id` targets from alias resolution for startup retries. */
+  fallbackModels?: string[];
+  /** Lowercased model keys already attempted during startup. */
+  triedModels: Set<string>;
   /** holdQuestions: routed questions without their own deadline are held for a person. */
   holdQuestions?: true;
   thinking?: AgentRunRequest["thinking"];
@@ -466,7 +479,7 @@ const resumeTask = (
 
 const retryablePiStartupError = (error: string | undefined): boolean =>
   typeof error === "string" &&
-  /\b(?:no|missing)\s+(?:api key|credentials?)\b|\b(?:api key|credentials?)\s+(?:was\s+)?not found\b/i.test(
+  /\b(?:no|missing)\s+(?:api key|credentials?)\b|\b(?:api key|credentials?)\s+(?:was\s+)?not found\b|\b(?:429|500|502|503|504|529)\b|\brate[\s_-]?limit(?:ed|ing)?\b|\btoo many requests\b|\boverloaded\b|\b(?:service|temporarily)\s+unavailable\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i.test(
     error,
   );
 
@@ -910,6 +923,10 @@ export class AgentManager {
     }
   }
 
+  getSharedDaemonClientOptions(): import("../daemon/client.js").DaemonClientOptions {
+    return { ...(this.#sharedDaemonOptions ?? {}) };
+  }
+
   async #prepareModel(model: string | undefined, modelMatch?: FabricModelMatch): Promise<string | undefined> {
     if (!this.#preparePiModel) return model;
     // Exact and default resolution of one selector can differ, so they never share an in-flight preparation.
@@ -1026,7 +1043,13 @@ export class AgentManager {
 
   spawn(request: AgentRunRequest, signal?: AbortSignal): Promise<AgentHandleInfo> {
     if (this.#closing) return Promise.reject(new Error("Fabric agent manager is closing"));
-    if (request.queue === true) return this.#spawnQueued(request);
+    const shouldAutoQueue =
+      request.residency !== "durable" &&
+      (request.autoQueue === true ||
+        (request.autoQueue === undefined && this.config.autoQueue === true));
+    if (request.queue === true || (shouldAutoQueue && this.#semaphore.isAtCapacity("native"))) {
+      return this.#spawnQueued(request);
+    }
     const pending = this.#spawn(request, signal);
     this.#spawns.add(pending);
     void pending.then(() => this.#spawns.delete(pending), () => this.#spawns.delete(pending));
@@ -1299,7 +1322,7 @@ export class AgentManager {
     }
     const checkBudget = () => {
       if (!this.#budget) return;
-      const spent = readBudgetLedger(this.#budget.file).cost;
+      const spent = readBudgetLedgerStrict(this.#budget.file).cost;
       if (!budgetAdmits(spent, this.#budget.budget)) {
         throw new Error(
           `Fabric recursion budget exceeded: spent $${spent.toFixed(6)} of $${this.#budget.budget.toFixed(6)}. Increase agents.budgetUsd or simplify the task.`,
@@ -1497,7 +1520,17 @@ export class AgentManager {
         ...(request.actorId ? { actorId: request.actorId } : {}),
         ...(request.actorName ? { actorName: request.actorName } : {}),
         ...(scope ? { scope } : {}),
+        ...(request.childSkills
+          ? { childSkills: { catalog: request.childSkills.catalog, noSkills: true } }
+          : {}),
       };
+      const detectedSandbox =
+        !this.config.launchWrapper &&
+        writePolicy &&
+        this.config.osSandbox &&
+        this.config.osSandbox !== "off"
+          ? detectOsSandbox(this.config.osSandbox)
+          : undefined;
       let activeHostedAdapter = hostedAdapter;
       if (!activeHostedAdapter && runner === "pi-durable") {
         const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
@@ -1509,7 +1542,7 @@ export class AgentManager {
           transport: request.transport ?? this.config.transport,
           extensions,
           cwd: agentCwd,
-          hasLaunchWrapper: Boolean(this.config.launchWrapper),
+          hasLaunchWrapper: Boolean(this.config.launchWrapper || detectedSandbox),
           hasCustomWorkerPath: this.#hasCustomWorkerPath,
           hasExternalRunner: Boolean(hostedAdapter),
           durableWorkerRecovery: this.config.durableWorkerRecovery === true,
@@ -1671,16 +1704,26 @@ export class AgentManager {
       ) {
         throw new Error(`The ${runnerAdapter.label} runner returned an invalid worker launch`);
       }
+      const sandboxWrapper = this.config.launchWrapper
+        ? [...this.config.launchWrapper]
+        : detectedSandbox && writePolicy
+          ? buildOsSandboxPrefix({
+              ...detectedSandbox,
+              cwd: agentCwd,
+              runDirectory,
+              writePolicy,
+            })
+          : undefined;
       const launch: AgentTransportLaunch = {
         id,
         name,
         cwd: agentCwd,
         workerPath: runnerLaunch.workerPath,
         workerArguments: [...runnerLaunch.workerArguments],
-        ...(this.config.launchWrapper
+        ...(sandboxWrapper
           ? {
               launchWrapper: {
-                argv: [...this.config.launchWrapper],
+                argv: sandboxWrapper,
                 runDirectory,
                 ...(writePolicy ? { writePolicy } : {}),
                 depth: this.#currentDepth + 1,
@@ -1726,6 +1769,8 @@ export class AgentManager {
         abortHandler: undefined,
         ...(model ? { model } : {}),
         ...(request.modelMatch ? { modelMatch: request.modelMatch } : {}),
+        ...(request.fallbackModels?.length ? { fallbackModels: [...request.fallbackModels] } : {}),
+        triedModels: new Set(model ? [model.toLowerCase()] : []),
         ...(request.holdQuestions === true ? { holdQuestions: true as const } : {}),
         ...(thinking ? { thinking } : {}),
         ...(clampedFrom ? { requestedThinking: clampedFrom } : {}),
@@ -1875,6 +1920,8 @@ export class AgentManager {
       signal: launch.signal,
       recovered: false,
       origin: runEventOrigin(launch.request),
+      ...(launch.request.modelMatch ? { modelMatch: launch.request.modelMatch } : {}),
+      ...(launch.request.fallbackModels?.length ? { fallbackModels: [...launch.request.fallbackModels] } : {}),
       ...(launch.requestedThinking ? { requestedThinking: launch.requestedThinking } : {}),
     });
     await hosted.start();
@@ -1906,6 +1953,8 @@ export class AgentManager {
       recovered: boolean;
       /** Ids and label for run events; recovered runs carry only an actor name. */
       origin?: RunEventOrigin;
+      modelMatch?: FabricModelMatch;
+      fallbackModels?: string[];
       requestedThinking?: AgentRunRequest["thinking"];
     },
   ): ManagedAgent {
@@ -1935,6 +1984,9 @@ export class AgentManager {
       abortSignal: options.signal,
       abortHandler: undefined,
       ...(record.model ? { model: record.model } : {}),
+      ...(options.modelMatch ? { modelMatch: options.modelMatch } : {}),
+      ...(options.fallbackModels?.length ? { fallbackModels: [...options.fallbackModels] } : {}),
+      triedModels: new Set(record.model ? [record.model.toLowerCase()] : []),
       ...(record.thinking ? { thinking: record.thinking } : {}),
       ...(options.requestedThinking ? { requestedThinking: options.requestedThinking } : {}),
       ...(hosted.context.actorId ? { actorId: hosted.context.actorId } : {}),
@@ -2244,6 +2296,7 @@ export class AgentManager {
         abortSignal: undefined,
         abortHandler: undefined,
         ...(model ? { model } : {}),
+        triedModels: new Set(model ? [model.toLowerCase()] : []),
         ...(thinking ? { thinking } : {}),
         ...(actorId ? { actorId } : {}),
         ...(actorName ? { actorName } : {}),
@@ -2297,7 +2350,7 @@ export class AgentManager {
   }
 
   async run(request: AgentRunRequest, signal?: AbortSignal): Promise<AgentRunResult> {
-    const handle = await this.spawn(request, signal);
+    const handle = await this.spawn({ ...request, autoQueue: false }, signal);
     return this.wait(handle.id);
   }
 
@@ -2710,6 +2763,40 @@ export class AgentManager {
     return { cleaned: cleaned || !fs.existsSync(managed.runDirectory) };
   }
 
+  async diffWorktree(
+    id: string,
+    options: { maxChars?: number; files?: readonly string[] } = {},
+  ): Promise<AgentWorktreeDiffResult> {
+    return this.#worktrees.diff(id, options);
+  }
+
+  async mergeWorktree(
+    id: string,
+    options: {
+      strategy?: AgentWorktreeMergeStrategy;
+      commitMessage?: string;
+      dryRun?: boolean;
+      cleanup?: boolean;
+      deleteBranch?: boolean;
+    } = {},
+  ): Promise<AgentWorktreeMergeResult> {
+    const managed = this.#runs.get(id);
+    if (managed && !managed.settled) {
+      throw new Error("Cannot merge worktree while agent is still running");
+    }
+    const { cleanup: cleanupAfter = false, deleteBranch = true, ...mergeOptions } = options;
+    const result = await this.#worktrees.merge(id, {
+      ...mergeOptions,
+      cleanup: cleanupAfter && !managed,
+      deleteBranch,
+    });
+    if (result.merged && cleanupAfter && managed) {
+      const cleaned = await this.cleanup(id, deleteBranch);
+      if (cleaned.cleaned) return { ...result, cleanedUp: true };
+    }
+    return result;
+  }
+
   readLog(id: string, opts: { lines?: number; before?: number } = {}): FabricAgentLog {
     const managed = this.#requireRun(id);
     const runDirectory = managed.runDirectory;
@@ -2974,8 +3061,15 @@ export class AgentManager {
     record: AgentRunRecord,
     deadline: number,
   ): Promise<boolean> {
+    const hostedFailoverEligible = Boolean(
+      managed.hosted &&
+      managed.runner === "pi-durable" &&
+      record.outcome !== "indeterminate" &&
+      managed.modelMatch !== "exact" &&
+      managed.fallbackModels?.some((candidate) => !managed.triedModels.has(candidate.toLowerCase())),
+    );
     if (
-      managed.hosted ||
+      (managed.hosted && !hostedFailoverEligible) ||
       // Decided first, from the exit status and the fixed prefix: no text
       // classifier below may see a pin error, because a model id can spell
       // "missing credentials".
@@ -3006,8 +3100,106 @@ export class AgentManager {
     await this.#waitForTransportExit(managed);
     await delay(retryDelayMs);
     if (managed.settled || this.#closing || managed.abortSignal?.aborted) return false;
+    let switchedModel = false;
+    if (managed.modelMatch !== "exact" && managed.fallbackModels?.length) {
+      const nextIndex = managed.fallbackModels.findIndex(
+        (candidate) => !managed.triedModels.has(candidate.toLowerCase()),
+      );
+      if (nextIndex >= 0) {
+        const nextModel = managed.fallbackModels.splice(nextIndex, 1)[0]!;
+        managed.triedModels.add(nextModel.toLowerCase());
+        managed.model = nextModel;
+        switchedModel = true;
+      }
+    }
+    if (managed.hosted && !switchedModel) return false;
     managed.startupAttempts++;
-    return this.#relaunch(managed, record);
+    return managed.hosted
+      ? this.#relaunchHosted(managed, record)
+      : this.#relaunch(managed, record);
+  }
+
+  async #relaunchHosted(
+    managed: ManagedAgent,
+    record: AgentRunRecord,
+  ): Promise<boolean> {
+    const previousHosted = managed.hosted;
+    if (!previousHosted) return false;
+    try {
+      const model = await this.#prepareModel(managed.model, managed.modelMatch);
+      if (model) managed.model = model;
+      else delete managed.model;
+      this.#drainLifecycle(managed);
+      previousHosted.close();
+      if (managed.settled || this.#closing || managed.stopRequested) return false;
+      if (managed.questions) {
+        managed.questions.abort(new Error("Worker relaunched"));
+        delete managed.questions;
+      }
+      fs.rmSync(managed.statusFile, { force: true });
+      managed.lifecycleOffset = 0;
+      managed.lifecycleRemainder = Buffer.alloc(0);
+      fs.rmSync(managed.lifecycleFile, { force: true });
+      const now = Date.now();
+      const nextContext = {
+        ...previousHosted.context,
+        idempotencyKey: `${previousHosted.context.id}:attempt-${managed.startupAttempts}`,
+      };
+      if (model) nextContext.model = model;
+      else delete nextContext.model;
+      const freshRecord: AgentRunRecord = {
+        id: record.id,
+        name: record.name,
+        task: record.task,
+        status: "running",
+        runner: record.runner,
+        transport: "hosted",
+        cwd: record.cwd,
+        ...(model ? { model, requestedModel: model } : {}),
+        ...(record.thinking ? { thinking: record.thinking } : {}),
+        ...(record.requestedThinking ? { requestedThinking: record.requestedThinking } : {}),
+        ...(record.residency ? { residency: record.residency } : {}),
+        startedAt: record.startedAt,
+        updatedAt: now,
+        turns: 0,
+        toolCalls: 0,
+        text: "",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        ...(record.logFile ? { logFile: record.logFile } : {}),
+        ...(record.branch ? { branch: record.branch } : {}),
+        ...(record.worktree ? { worktree: record.worktree } : {}),
+      };
+      const nextHosted = await HostedRun.prepare(
+        previousHosted.adapter,
+        nextContext,
+        previousHosted.files,
+        freshRecord,
+        previousHosted.hooks,
+      );
+      if (managed.settled || this.#closing || managed.stopRequested) {
+        nextHosted.abandon("Agent relaunch aborted");
+        return false;
+      }
+      managed.hosted = nextHosted;
+      managed.transport = nextHosted.handle;
+      delete managed.latestRecord;
+      delete managed.latestUiRecord;
+      managed.lastLivenessCheckAt = 0;
+      await nextHosted.start();
+      this.#invalidateUiList();
+      return true;
+    } catch (error) {
+      const retryError = error instanceof Error ? error.message : String(error);
+      const failed = {
+        ...record,
+        turns: Math.max(record.turns, managed.observedProgress.turns),
+        toolCalls: Math.max(record.toolCalls, managed.observedProgress.toolCalls),
+        error: `${record.error ?? "Agent run failed"} · hosted relaunch failed: ${retryError}`,
+      };
+      writeRecord(managed.statusFile, failed);
+      managed.latestRecord = failed;
+      return false;
+    }
   }
 
   /**

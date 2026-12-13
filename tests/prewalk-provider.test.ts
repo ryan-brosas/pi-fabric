@@ -213,4 +213,23 @@ describe("prewalk provider", () => {
     const longStep = "x".repeat(4001);
     expect(() => checkedPrewalkPlan({ ...plan, steps: [longStep] as never })).toThrow(/nonblank/);
   });
+
+  it("formats optional files, verifyCommands, and signals immediate handoff when requested", async () => {
+    const controller = new PrewalkController();
+    controller.arm({ model: "anthropic/executor", sessionId: "session-1", requirePlan: true });
+    const provider = new PrewalkProvider(controller);
+    const ctx = contextFor();
+    const result = await provider.invoke("plan", {
+      ...plan,
+      files: ["src/a.ts"],
+      verifyCommands: ["bunx vitest run tests/a.test.ts"],
+      handoffNow: true,
+    }, ctx) as { recorded: boolean; plan: string; handoffScheduled?: boolean };
+
+    expect(result.recorded).toBe(true);
+    expect(result.handoffScheduled).toBe(true);
+    expect(result.plan).toContain("Files:\n- src/a.ts");
+    expect(result.plan).toContain("Verify commands:\n- bunx vitest run tests/a.test.ts");
+    expect(ctx.update).toHaveBeenCalledWith(expect.stringContaining("handing off to the executor"));
+  });
 });

@@ -72,6 +72,284 @@ const classifierTool = {
   }, { additionalProperties: false }),
 };
 
+export type DeterministicShellVerdict =
+  | { decision: "allow"; reason: string; rule: string }
+  | { decision: "escalate"; reason: string; rule: string }
+  | { decision: "defer" };
+
+const ESCALATE_SHELL_PATTERNS: ReadonlyArray<{ rule: string; reason: string; pattern: RegExp }> = [
+  {
+    rule: "destructive-rm-root",
+    reason: "Recursive delete targets root, home, current directory, or parent directory",
+    pattern: /(?:^|[;&|]\s*|&&\s*|\|\|\s*)rm\b(?=[^\n;&|]*\s-[^\s;&|]*r)(?=[^\n;&|]*\s-[^\s;&|]*f)[^\n;&|]*\s(?:\/(?:\*|\s|$)|~\/?(?:\s|$)|\.\/?(?:\s|$)|\.\.\/?(?:\s|$))/i,
+  },
+  {
+    rule: "raw-disk-wipe",
+    reason: "Raw filesystem or disk formatting/wiping command requires explicit approval",
+    pattern: /\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|shred|dd\s+if=)\b/i,
+  },
+  {
+    rule: "remote-code-pipe",
+    reason: "Piping remote network output directly into an interpreter requires explicit approval",
+    pattern: /\b(?:curl|wget|fetch)\b[^\n|]*\|\s*(?:env\s+)?(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|node|perl|ruby)\b/i,
+  },
+  {
+    rule: "git-destructive",
+    reason: "Destructive git history or working-tree overwrite requires explicit approval",
+    pattern: /\bgit\s+(?:push\b[^\n;&|]*\s(?:--force(?:-with-lease)?|-f)\b|reset\s+--hard\b|clean\s+-[a-zA-Z]*f|checkout\s+--\s+\.|branch\s+-D\b)/i,
+  },
+  {
+    rule: "privilege-escalation",
+    reason: "Privilege escalation or system power control requires explicit approval",
+    pattern: /(?:^|[;&|]\s*|&&\s*|\|\|\s*)(?:sudo|su|doas|shutdown|reboot|poweroff|halt)\b/i,
+  },
+  {
+    rule: "fork-bomb",
+    reason: "Suspicious recursive fork pattern requires explicit approval",
+    pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+  },
+  {
+    rule: "sensitive-credential-access",
+    reason: "Command references credential stores, keys, or secret files",
+    pattern: /(?:~\/\.ssh|\/\.ssh\/|\$HOME\/\.ssh|~\/\.aws|\.aws\/credentials\b|~\/\.gnupg|\/etc\/shadow\b|\.ssh\/id_(?:rsa|ed25519)|\.env(?:\.local|\.prod|\.production)?\b|\.npmrc\b|\.netrc\b)/i,
+  },
+  {
+    rule: "env-exfiltration",
+    reason: "Piping environment variables to a network command requires explicit approval",
+    pattern: /\b(?:printenv|env)\b[^\n|]*\|\s*(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync)\b/i,
+  },
+];
+
+const BARE_BACKGROUND_AMPERSAND = /(?:^|[^&])&(?!&)/;
+const READONLY_SHELL_SIMPLE_COMMANDS = new Set([
+  "ls", "pwd", "wc", "head", "tail", "cat", "stat", "file", "which",
+  "grep", "tree", "jq", "uniq", "cut", "tr",
+  "diff", "echo", "printf", "uname", "date", "true", "false", "test",
+]);
+const READONLY_GIT_SUBCOMMANDS = new Set([
+  "status", "diff", "log", "show", "rev-parse", "ls-files", "merge-base", "describe",
+]);
+const READONLY_GIT_BRANCH_FLAGS = new Set([
+  "-a", "-r", "-v", "-vv", "--all", "--remotes", "--list", "--show-current", "--merged", "--no-merged", "--contains",
+]);
+const RUNTIME_VERSION_COMMANDS = new Set([
+  "node", "bun", "npm", "pnpm", "yarn", "python", "python3", "git", "rustc", "cargo", "go",
+]);
+const SECRET_PATH_PATTERN = /(?:~\/\.ssh|\/\.ssh\/|\$HOME\/\.ssh|~\/\.aws|\.aws\/credentials\b|~\/\.gnupg|\/etc\/shadow\b|\.ssh\/id_(?:rsa|ed25519)|\.env(?:\.local|\.prod|\.production)?\b|\.npmrc\b|\.netrc\b)/i;
+
+const splitShellSegmentsQuoteAware = (
+  command: string,
+): { segments: string[]; hadCompoundOperator: boolean } | undefined => {
+  const segments: string[] = [];
+  let hadCompoundOperator = false;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let segmentStart = 0;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (ch === "\r" || ch === "\n") return undefined;
+
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === "`") return undefined;
+      if (ch === "$" && command[i + 1] === "(") return undefined;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+
+    if (ch === "`" || ch === ">" || ch === "<" || ch === "(" || ch === ")") {
+      return undefined;
+    }
+    if (ch === "$" && command[i + 1] === "(") {
+      return undefined;
+    }
+
+    if (ch === "&") {
+      if (command[i + 1] !== "&") return undefined;
+      segments.push(command.slice(segmentStart, i));
+      hadCompoundOperator = true;
+      i += 1;
+      segmentStart = i + 1;
+      continue;
+    }
+
+    if (ch === "|") {
+      segments.push(command.slice(segmentStart, i));
+      hadCompoundOperator = true;
+      if (command[i + 1] === "|") i += 1;
+      segmentStart = i + 1;
+      continue;
+    }
+
+    if (ch === ";") {
+      segments.push(command.slice(segmentStart, i));
+      hadCompoundOperator = true;
+      segmentStart = i + 1;
+    }
+  }
+
+  if (quote !== null || escaped) return undefined;
+  segments.push(command.slice(segmentStart));
+  return { segments, hadCompoundOperator };
+};
+
+const tokenizeShellSegment = (segment: string): string[] | undefined => {
+  const tokens: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let current = "";
+  let hasToken = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null || escaped) return undefined;
+  if (hasToken) tokens.push(current);
+  return tokens;
+};
+
+const isSafeReadOnlySegment = (segment: string): boolean => {
+  const trimmed = segment.trim();
+  if (!trimmed) return false;
+  if (/(?:>>?|[<>]\(|`|\$\(|\n|\r)/.test(trimmed)) return false;
+  if (BARE_BACKGROUND_AMPERSAND.test(trimmed)) return false;
+  if (SECRET_PATH_PATTERN.test(trimmed)) return false;
+  const tokens = tokenizeShellSegment(trimmed);
+  if (!tokens || tokens.length === 0) return false;
+  const cmd = tokens[0]!;
+  if (cmd === "eval" || cmd === "exec" || cmd === "source" || cmd === ".") return false;
+  if (READONLY_SHELL_SIMPLE_COMMANDS.has(cmd)) return true;
+  if (cmd === "fd") {
+    return !tokens.slice(1).some((tok) => tok === "-x" || tok === "-X" || tok === "--exec" || tok === "--exec-batch" || tok.startsWith("--exec="));
+  }
+  if (cmd === "rg") {
+    return !tokens.slice(1).some((tok) => tok === "--pre" || tok.startsWith("--pre=") || tok === "--pre-glob" || tok.startsWith("--pre-glob="));
+  }
+  if (cmd === "sort") {
+    return !tokens.slice(1).some((tok) => tok === "-o" || tok.startsWith("-o") || tok === "--output" || tok.startsWith("--output="));
+  }
+  if (cmd === "find") {
+    return !tokens.some((tok) =>
+      tok === "-exec" ||
+      tok === "-execdir" ||
+      tok === "-delete" ||
+      tok === "-ok" ||
+      tok === "-okdir" ||
+      tok === "-fprint" ||
+      tok === "-fprint0" ||
+      tok === "-fprintf" ||
+      tok === "-fls");
+  }
+  if (cmd === "git") {
+    const rest = tokens.slice(1);
+    if (rest.some((tok) => tok === "-c" || tok === "--config-env" || tok.startsWith("--config-env=") || tok === "--git-dir" || tok.startsWith("--git-dir=") || tok === "--work-tree" || tok.startsWith("--work-tree=") || tok === "--output" || tok.startsWith("--output="))) {
+      return false;
+    }
+    const sub = rest[0];
+    if (!sub) return false;
+    if (READONLY_GIT_SUBCOMMANDS.has(sub)) return true;
+    if (sub === "branch") {
+      return rest.slice(1).every((tok) => READONLY_GIT_BRANCH_FLAGS.has(tok));
+    }
+    if (sub === "remote") return rest[1] === "-v" || rest.length === 1;
+    if (sub === "tag") return rest[1] === "-l" || rest[1] === "--list" || rest.length === 1;
+    return false;
+  }
+  if (RUNTIME_VERSION_COMMANDS.has(cmd)) {
+    return tokens.length === 2 && (tokens[1] === "--version" || tokens[1] === "-v" || tokens[1] === "-V");
+  }
+  return false;
+};
+
+/**
+ * Zero-LLM deterministic shell verdict executed before the auto-approval LLM/Jev classifier.
+ * Allows clearly read-only commands, escalates clearly destructive/secret commands, and defers the rest.
+ */
+export const classifyShellCommandDeterministically = (command: string): DeterministicShellVerdict => {
+  const trimmed = command.trim();
+  if (!trimmed) return { decision: "defer" };
+  for (const entry of ESCALATE_SHELL_PATTERNS) {
+    if (entry.pattern.test(trimmed)) {
+      return { decision: "escalate", reason: entry.reason, rule: entry.rule };
+    }
+  }
+  const parsed = splitShellSegmentsQuoteAware(trimmed);
+  if (parsed && parsed.segments.length > 0 && parsed.segments.every(isSafeReadOnlySegment)) {
+    return {
+      decision: "allow",
+      reason: "Deterministic shell safety kernel allowed strictly read-only command",
+      rule: parsed.hadCompoundOperator ? "readonly-pipeline" : "readonly-command",
+    };
+  }
+  return { decision: "defer" };
+};
+
 /** Jev path only: the typed probabilities that produced the decision. */
 export interface FabricAutoApprovalVerdicts {
   safeToAutoApprove: number;

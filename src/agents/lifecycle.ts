@@ -42,6 +42,9 @@ export class AgentAdmission {
     if (!semaphore) this.#parents.set(parentId, semaphore = new Semaphore(this.concurrency));
     return semaphore.acquire(signal);
   }
+  isAtCapacity(parentId: string): boolean {
+    return this.#parents.get(parentId)?.isAtCapacity ?? false;
+  }
   admit(depth: number): void {
     if (depth > this.maxDepth) throw new Error(`Fabric agent depth limit reached (${this.maxDepth})`);
     if (this.starts >= this.maxStarts) throw new Error(`Fabric agent start limit reached (${this.maxStarts})`);

@@ -133,6 +133,7 @@ export class FabricConversationTranscriptRenderer {
   private readonly messageComponents = new Map<string, MessageCacheRecord>();
   private readonly assistantComponents = new Map<string, AssistantCacheRecord>();
   private readonly markdownThemeCache = new Map<string, MarkdownTheme>();
+  private readonly userLineCache = new Map<string, readonly string[]>();
   private readonly highlightInvalidate: () => void;
   private disposed = false;
   private currentTargetId = "";
@@ -154,6 +155,7 @@ export class FabricConversationTranscriptRenderer {
   private lastWidth = 0;
   private frameLines: string[] | undefined;
   private frameFlags = "";
+  private tailFrameCache: { startRow: number; flags: string; width: number; lines: string[] } | undefined;
   private planDirty = true;
 
   constructor(
@@ -176,6 +178,7 @@ export class FabricConversationTranscriptRenderer {
     this.messageComponents.clear();
     this.assistantComponents.clear();
     this.markdownThemeCache.clear();
+    this.userLineCache.clear();
     this.messageRows.clear();
     this.toolRows.clear();
     this.rows = [];
@@ -183,6 +186,7 @@ export class FabricConversationTranscriptRenderer {
     this.lastTools = [];
     this.lastPartial = undefined;
     this.frameLines = undefined;
+    this.tailFrameCache = undefined;
     this.planDirty = true;
   }
 
@@ -192,15 +196,11 @@ export class FabricConversationTranscriptRenderer {
     this.invalidate();
   }
 
-  render(transcript: NativeConversationTranscript, width: number, options: FabricConversationTranscriptRenderOptions, ownership?: "copy"): string[];
-  render(transcript: NativeConversationTranscript, width: number, options: FabricConversationTranscriptRenderOptions, ownership: "borrow"): readonly string[];
-  render(
+  private syncPlan(
     transcript: NativeConversationTranscript,
     width: number,
     options: FabricConversationTranscriptRenderOptions,
-    ownership: "copy" | "borrow" = "copy",
-  ): readonly string[] {
-    if (this.disposed || width <= 0) return [];
+  ): number {
     width = Math.max(1, width);
     // Revisions are reader-local, and a participant can roll to a new activation.
     const sourceKey = stableKey([options.target.id, options.target.cwd ?? process.cwd(), transcript.sourceId,
@@ -227,48 +227,141 @@ export class FabricConversationTranscriptRenderer {
       !sameItems(streaming.tools, this.lastTools) || streaming.partialAssistant !== this.lastPartial) {
       this.reconcileRows(transcript, options);
       this.lastVersion = version;
+      this.tailFrameCache = undefined;
     }
     if (width !== this.lastWidth) {
       this.lastWidth = width;
       for (const row of this.rows) row.lines = undefined;
       this.frameLines = undefined;
+      this.tailFrameCache = undefined;
     }
-    for (const row of this.rows) {
-      if (row.lines && !row.dynamic) continue;
-      const lines = row.render(width);
-      if (!row.lines || !sameItems(row.lines, lines)) {
-        // Dynamic renderers still run every frame, but unchanged image/spinner
-        // output must not rebuild the entire retained transcript. Snapshot their
-        // rows in case a custom component reuses and mutates its output array.
-        row.lines = row.dynamic ? lines.slice() : lines;
-        this.frameLines = undefined;
+    return width;
+  }
+
+  private renderRow(row: RenderedRow, width: number): boolean {
+    if (row.lines && !row.dynamic) return false;
+    const lines = row.render(width);
+    if (!row.lines || !sameItems(row.lines, lines)) {
+      // Dynamic renderers still run every frame, but unchanged image/spinner
+      // output must not rebuild the entire retained transcript. Snapshot their
+      // rows in case a custom component reuses and mutates its output array.
+      row.lines = row.dynamic ? lines.slice() : lines;
+      this.frameLines = undefined;
+      this.tailFrameCache = undefined;
+      return true;
+    }
+    return false;
+  }
+
+  private buildFullFrameLines(transcript: NativeConversationTranscript): string[] {
+    const lines: string[] = [];
+    const streaming = transcript.streaming;
+    if (!transcript.messages.length && !streaming.partialAssistant && !streaming.tools.length) {
+      lines.push(this.theme.fg("dim", "No retained transcript yet; new agent activity will appear here."));
+    } else {
+      if (transcript.hasMore) {
+        lines.push(this.theme.fg("dim", "↑ older activity available · ctrl+↑ past the top to load"));
+      }
+      for (const row of this.rows) {
+        if (!row.lines?.length) continue;
+        if (row.spacer && lines.length) lines.push("");
+        for (const line of row.lines) lines.push(line);
+      }
+      if (transcript.hasNewer) {
+        lines.push(this.theme.fg("dim", "↓ newer activity available · ctrl+↓ past the bottom to load"));
       }
     }
+    return lines;
+  }
+
+  render(transcript: NativeConversationTranscript, width: number, options: FabricConversationTranscriptRenderOptions, ownership?: "copy"): string[];
+  render(transcript: NativeConversationTranscript, width: number, options: FabricConversationTranscriptRenderOptions, ownership: "borrow"): readonly string[];
+  render(
+    transcript: NativeConversationTranscript,
+    width: number,
+    options: FabricConversationTranscriptRenderOptions,
+    ownership: "copy" | "borrow" = "copy",
+  ): readonly string[] {
+    if (this.disposed || width <= 0) return [];
+    width = this.syncPlan(transcript, width, options);
+    for (const row of this.rows) this.renderRow(row, width);
     const flags = `${transcript.hasMore}:${transcript.hasNewer}`;
     if (!this.frameLines || flags !== this.frameFlags) {
-      const lines: string[] = [];
-      if (!transcript.messages.length && !streaming.partialAssistant && !streaming.tools.length) {
-        lines.push(this.theme.fg("dim", "No retained transcript yet; new agent activity will appear here."));
-      } else {
-        if (transcript.hasMore) {
-          lines.push(this.theme.fg("dim", "↑ older activity available · ctrl+↑ past the top to load"));
-        }
-        for (const row of this.rows) {
-          if (!row.lines?.length) continue;
-          if (row.spacer && lines.length) lines.push("");
-          for (const line of row.lines) lines.push(line);
-        }
-        if (transcript.hasNewer) {
-          lines.push(this.theme.fg("dim", "↓ newer activity available · ctrl+↓ past the bottom to load"));
-        }
-      }
-      this.frameLines = lines;
+      this.frameLines = this.buildFullFrameLines(transcript);
       this.frameFlags = flags;
     }
     // The view borrows an immutable snapshot for indexed scrolling/selection.
     // Ordinary callers keep their mutable defensive copy. Never mutate a borrowed
     // frame: all invalidation paths replace it, preserving pinned selections.
     return ownership === "borrow" ? this.frameLines : this.frameLines.slice();
+  }
+
+  /**
+   * Bottom-up virtualized render for follow-latest viewports: formats suffix rows
+   * backward until at least `minLines` are available instead of eagerly formatting
+   * thousands of offscreen historical messages on first open or append.
+   */
+  renderTail(
+    transcript: NativeConversationTranscript,
+    width: number,
+    options: FabricConversationTranscriptRenderOptions,
+    minLines: number,
+  ): { lines: readonly string[]; partial: boolean } {
+    if (this.disposed || width <= 0) return { lines: [], partial: false };
+    width = this.syncPlan(transcript, width, options);
+    const flags = `${transcript.hasMore}:${transcript.hasNewer}`;
+    if (this.frameLines && flags === this.frameFlags) {
+      let dynamicDirty = false;
+      for (const row of this.rows) {
+        if (row.dynamic && this.renderRow(row, width)) dynamicDirty = true;
+      }
+      if (!dynamicDirty && this.frameLines) {
+        return { lines: this.frameLines, partial: false };
+      }
+    }
+    if (minLines <= 0 || this.rows.length <= 24) {
+      return { lines: this.render(transcript, width, options, "borrow"), partial: false };
+    }
+
+    let collected = transcript.hasNewer ? 1 : 0;
+    let startRow = this.rows.length;
+    for (let index = this.rows.length - 1; index >= 0; index--) {
+      const row = this.rows[index]!;
+      this.renderRow(row, width);
+      const len = row.lines?.length ?? 0;
+      startRow = index;
+      if (len > 0) {
+        collected += len + (row.spacer && index > 0 ? 1 : 0);
+        if (collected >= minLines) break;
+      }
+    }
+    if (startRow === 0) {
+      for (const row of this.rows) {
+        if (!row.lines) this.renderRow(row, width);
+      }
+      if (!this.frameLines || flags !== this.frameFlags) {
+        this.frameLines = this.buildFullFrameLines(transcript);
+        this.frameFlags = flags;
+      }
+      return { lines: this.frameLines, partial: false };
+    }
+
+    const cached = this.tailFrameCache;
+    if (cached && cached.startRow === startRow && cached.flags === flags && cached.width === width) {
+      return { lines: cached.lines, partial: true };
+    }
+    const lines: string[] = [];
+    for (let index = startRow; index < this.rows.length; index++) {
+      const row = this.rows[index]!;
+      if (!row.lines?.length) continue;
+      if (row.spacer && (lines.length > 0 || startRow > 0)) lines.push("");
+      for (const line of row.lines) lines.push(line);
+    }
+    if (transcript.hasNewer) {
+      lines.push(this.theme.fg("dim", "↓ newer activity available · ctrl+↓ past the bottom to load"));
+    }
+    this.tailFrameCache = { startRow, flags, width, lines };
+    return { lines, partial: true };
   }
 
   private reconcileRows(
@@ -454,13 +547,27 @@ export class FabricConversationTranscriptRenderer {
     width: number,
     options: FabricConversationTranscriptRenderOptions,
   ): readonly string[] {
+    const pad = options.outputPad ?? 1;
+    const key = `${this.optionsKey}\0${pad}\0${width}\0${text}`;
+    const cached = this.userLineCache.get(key);
+    if (cached) {
+      this.userLineCache.delete(key);
+      this.userLineCache.set(key, cached);
+      return cached;
+    }
     const component = new (getConversationHost().UserMessageComponent)(
       terminalSafe(text, false),
       this.markdownTheme(options),
-      options.outputPad ?? 1,
+      pad,
       this.rendererOptions.markdownTransformers,
     );
-    return safeRender(component, width, () => this.plainTextFallback(text, width));
+    const rendered = safeRender(component, width, () => this.plainTextFallback(text, width));
+    this.userLineCache.set(key, rendered);
+    if (this.userLineCache.size > 512) {
+      const oldest = this.userLineCache.keys().next().value;
+      if (oldest !== undefined) this.userLineCache.delete(oldest);
+    }
+    return rendered;
   }
 
   private renderAssistantContent(

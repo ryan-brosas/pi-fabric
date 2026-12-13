@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 // Base64 and image-block heuristics are shared with the fabric_exec media
 // sanitizer so both channels agree on what counts as a payload.
 import { isImageContent, looksLikeBase64 } from "../core/media-sanitize.js";
+import { redactInlineSecrets } from "../util.js";
 import type { ImageContent } from "@earendil-works/pi-ai";
 
 interface FabricActorHostMediaDescriptor {
@@ -37,17 +38,6 @@ const isSensitiveKey = (key: string): boolean => {
     "clientsecret",
   ].some((sensitive) => normalized === sensitive || normalized.endsWith(sensitive));
 };
-
-const redactInlineSecrets = (value: string): string =>
-  value
-    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, "Bearer [redacted]")
-    .replace(/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic [redacted]")
-    .replace(/\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]")
-    .replace(
-      /\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-Api-Key)\s*:\s*[^\r\n;]+/gi,
-      "$1: [redacted]",
-    )
-    .replace(/(https?:\/\/)[^\s/:@]+:[^\s/@]+@/gi, "$1[redacted]@");
 
 
 interface SanitizedFabricActorHostValue {

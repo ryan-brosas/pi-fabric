@@ -75,6 +75,7 @@
     "dist/",
     "native/",
     "skillsets/",
+    "contrib/",
     "docs/",
     "README.md",
     "LICENSE",

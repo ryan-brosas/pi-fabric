@@ -86,6 +86,7 @@ interface FabricAgentRequest {
   /** Pi only write confinement; bash needs shell: "unconfined". */
   readOnly?: boolean;
   writableRoots?: string[];
+  deniedReadRoots?: string[];
   shell?: "deny" | "unconfined";
   /** Narrow the host-issued scope; omitted inherits it. Refused when this session is unscoped. */
   scope?: { grants: { resource: string; actions: ("read" | "write" | "execute")[] }[] };
@@ -98,8 +99,10 @@ interface FabricAgentRequest {
   instructions?: string;
   timeout_ms?: number;
   residency?: FabricParticipantResidency;
-  /** agents.spawn only: return a "queued" handle at once; the run starts when a concurrency slot frees. */
+  /** agents.spawn only: return a "queued" handle at once instead of waiting for a free agents.maxConcurrent slot. */
   queue?: boolean;
+  /** agents.spawn only: queue automatically when all agents.maxConcurrent slots are busy. Set false to override agents.autoQueue: true. */
+  autoQueue?: boolean;
   /** Opt in to session persistence for hook-based observability and external trace ingestion. */
   persistSession?: boolean;
 }
@@ -783,6 +786,26 @@ interface FabricAgentDefinition {
   /** Set when the file cannot be used; name is then the file name without .md. */
   error?: string;
 }
+interface FabricAgentWorktreeDiffResult {
+  path: string;
+  branch?: string;
+  baseRef?: string;
+  stat: string;
+  patch: string;
+  changedFiles: string[];
+  untrackedFiles: string[];
+  truncated: boolean;
+}
+interface FabricAgentWorktreeMergeResult {
+  merged: boolean;
+  strategy: "ff-only" | "merge" | "squash";
+  branch: string;
+  targetBranch: string;
+  targetHead?: string;
+  conflicts?: string[];
+  cleanedUp?: boolean;
+  dryRun?: boolean;
+}
 interface FabricAgentsApi {
   run(args: FabricAgentRequest): Promise<FabricAgentResult>;
   /** Hosted capability only; resumes a paused direct child without exposing its checkpoint. */
@@ -837,6 +860,14 @@ interface FabricAgentsApi {
   models(args?: { runner?: FabricAgentRunner; refresh?: boolean; model?: string }): Promise<FabricModelInfo[]>;
   stop(args: FabricAgentTargetArgs): Promise<FabricAgentResult | FabricActorInfo | FabricRemoteControlResult>;
   cleanup(args: FabricAgentTargetArgs & { deleteBranch?: boolean; delete_branch?: boolean }): Promise<{ cleaned: boolean }>;
+  diff(args: FabricAgentTargetArgs & { maxChars?: number; files?: string[] }): Promise<FabricAgentWorktreeDiffResult>;
+  merge(args: FabricAgentTargetArgs & {
+    strategy?: "ff-only" | "merge" | "squash";
+    commitMessage?: string;
+    dryRun?: boolean;
+    cleanup?: boolean;
+    deleteBranch?: boolean;
+  }): Promise<FabricAgentWorktreeMergeResult>;
   /** Park an idle hosted run of this session; the runner must declare the sleep capability. */
   sleep(args: { id: string }): Promise<{ id: string; requested: "sleep" }>;
   /** Resume a hosted run that agents.sleep parked. */
@@ -885,6 +916,54 @@ interface FabricAgentsApi {
     before?: number;
     runId?: string;
   }): Promise<FabricActorLog | FabricAgentLog>;
+  enqueue(args: {
+    kind?: "prompt" | "agent" | "actor_turn";
+    task?: string;
+    prompt?: string;
+    actorId?: string;
+    message?: string;
+    data?: unknown;
+    payload?: Record<string, unknown>;
+    pool?: string;
+    cwd?: string;
+    model?: string;
+    thinking?: FabricThinking;
+    tools?: string[];
+    systemPrompt?: string;
+    maxTurns?: number;
+    priority?: number;
+    maxAttempts?: number;
+    runAt?: number;
+    idempotencyKey?: string;
+    name?: string;
+  }): Promise<Record<string, unknown>>;
+  jobs(args?: {
+    status?: "Queued" | "Claimed" | "Running" | "Completed" | "RetryWait" | "DeadLetter" | "Cancelled";
+    pool?: string;
+    kind?: "prompt" | "agent" | "actor_turn";
+    limit?: number;
+    offset?: number;
+  }): Promise<Array<Record<string, unknown>>>;
+  job(args: { id: string }): Promise<Record<string, unknown> | null>;
+  retryJob(args: { id: string }): Promise<Record<string, unknown>>;
+  cancelJob(args: { id: string }): Promise<Record<string, unknown>>;
+  schedule(args: {
+    id?: string;
+    name: string;
+    kind: "cron" | "interval" | "once";
+    cronExpr?: string;
+    intervalMs?: number;
+    runAt?: number;
+    jobKind?: "prompt" | "agent" | "actor_turn";
+    payload: Record<string, unknown>;
+    pool?: string;
+    priority?: number;
+    maxAttempts?: number;
+    enabled?: boolean;
+    cwd?: string;
+  }): Promise<Record<string, unknown>>;
+  schedules(): Promise<Array<Record<string, unknown>>>;
+  unschedule(args: { id: string }): Promise<{ deleted: boolean }>;
 }
 interface FabricMcpResult {
   text: string;
@@ -1208,6 +1287,45 @@ interface FabricMemoryApi {
     branches?: FabricMemoryBranches;
     sessions?: FabricMemorySessionInfo[];
     error?: FabricMemoryError;
+  }>;
+  observe(args: {
+    kind?: "correction" | "preference" | "fact" | "pattern";
+    scope?: "project" | "global";
+    content: string;
+    tags?: string[];
+    supersedes?: string;
+  }): Promise<{
+    observation: {
+      id: string;
+      timestamp: number;
+      kind: "correction" | "preference" | "fact" | "pattern";
+      scope: "project" | "global";
+      projectRoot?: string;
+      content: string;
+      tags?: string[];
+      sourceSessionId?: string;
+      supersedes?: string;
+    };
+  }>;
+  observations(args?: {
+    scope?: "project" | "global" | "all";
+    kind?: "correction" | "preference" | "fact" | "pattern";
+    query?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<{
+    total: number;
+    observations: Array<{
+      id: string;
+      timestamp: number;
+      kind: "correction" | "preference" | "fact" | "pattern";
+      scope: "project" | "global";
+      projectRoot?: string;
+      content: string;
+      tags?: string[];
+      sourceSessionId?: string;
+      supersedes?: string;
+    }>;
   }>;
 }
 interface FabricStateTransitionArgs {
@@ -1555,14 +1673,22 @@ interface FabricProgramRecord extends FabricProgramSummary {
 }
 interface FabricProgramsApi {
   /** Always saved as a candidate; identical content returns the same ref. */
-  save(args: { name: string; kind?: "fabric" | "jev"; kernel?: "typescript" | "python"; code?: string; jevProgram?: Record<string, unknown>; description?: string; inputSchema?: Record<string, unknown> }): Promise<{ ref: string; digest: string }>;
-  list(args?: { name?: string; status?: FabricProgramStatus }): Promise<FabricProgramSummary[]>;
+  save(args: { name: string; kind?: "fabric" | "jev"; kernel?: "typescript" | "python"; code?: string; jevProgram?: Record<string, unknown>; description?: string; inputSchema?: Record<string, unknown>; scope?: "project" | "global" }): Promise<{ ref: string; digest: string }>;
+  list(args?: { name?: string; status?: FabricProgramStatus; scope?: "project" | "global" }): Promise<FabricProgramSummary[]>;
   /** ref: name (latest promoted, else latest candidate), name@<digest prefix >= 12>, or a full digest. */
   get(args: { ref: string }): Promise<FabricProgramRecord>;
   /** Runs nested with this program's capabilities; args.input becomes the saved program's input global. */
   run<T = unknown>(args: { ref: string; input?: unknown; requirePromoted?: boolean }): Promise<T>;
 }
 
+interface FabricCompactionFoldRecord {
+  id: string;
+  start: number;
+  end: number;
+  summary: string;
+  createdAt: number;
+  active: boolean;
+}
 interface FabricCompactApi {
   request(args?: {
     reason?: string;
@@ -1606,6 +1732,13 @@ interface FabricCompactApi {
   }>;
   /** Persistent carry-forward focus rendered in every Fabric summary until cleared; no args reads. Under a claim the owner keeps it. */
   carry(args?: { items?: string[]; add?: string[]; remove?: string[]; clear?: boolean }): Promise<{ items: string[]; claim?: FabricCompactionClaimRef }>;
+  /** Reversible message-range folding persisted on the branch; no args lists active/inactive folds. */
+  fold(args?: { start?: number; end?: number; summary?: string; restore?: string; clear?: boolean }): Promise<{
+    folds: FabricCompactionFoldRecord[];
+    fold?: FabricCompactionFoldRecord;
+    restored?: FabricCompactionFoldRecord;
+    cleared?: number;
+  }>;
   /** Under a claim, says which was cancelled: Fabric's own pending request, the owner's, or both. */
   cancel(): Promise<{
     cancelled: true;
@@ -1630,7 +1763,10 @@ interface FabricPrewalkApi {
     steps: string[];
     verification: string[];
     risks: string;
-  }): Promise<{ recorded: true; readiness: "ready"; plan: string }>;
+    files?: string[];
+    verifyCommands?: string[];
+    handoffNow?: boolean;
+  }): Promise<{ recorded: true; readiness: "ready"; plan: string; handoffScheduled?: boolean }>;
   status(): Promise<{
     state: "idle" | "armed" | "handing_off" | "continuation_pending";
     planRequired: boolean;

@@ -28,5 +28,9 @@
   ],
   "project": [
     "src/**/*.ts"
+  ],
+  "ignoreBinaries": [
+    "omarchy",
+    "omarchy-shell"
   ]
 }

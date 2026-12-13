@@ -267,7 +267,17 @@ export class LiteralCallScanner {
     shadowedConsts: Set<string>,
   ): void {
     const seen = new Set<string>();
-    const empty = new Set<string>();
+    const invalidateRoot = (expr: ts.Expression): void => {
+      let cur = expr;
+      while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+        cur = cur.expression;
+      }
+      if (ts.isIdentifier(cur)) {
+        shadowedConsts.add(cur.text);
+        constEnv.delete(cur.text);
+      }
+    };
+    const MUTATING_ARRAY_METHODS = new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin"]);
     for (const stmt of source.statements) {
       if (!ts.isVariableStatement(stmt)) continue;
       const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
@@ -284,25 +294,37 @@ export class LiteralCallScanner {
         }
         seen.add(name);
         const evaluated = evalLiteral(decl.initializer, constEnv, shadowedConsts);
-        if (evaluated.ok && isJsonShape(evaluated.value) && (typeof evaluated.value !== "object" || evaluated.value === null)) {
+        if (evaluated.ok && isJsonShape(evaluated.value)) {
           constEnv.set(name, evaluated.value);
         } else {
           shadowedConsts.add(name);
         }
       }
     }
-    // Check for any non-const mutation or re-assignment anywhere in the file.
+    // Check for any non-const mutation, re-assignment, or property/element mutation anywhere in the file.
     const checkMutation = (node: ts.Node): void => {
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-        if (ts.isIdentifier(node.left)) {
-          shadowedConsts.add(node.left.text);
-          constEnv.delete(node.left.text);
-        }
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        invalidateRoot(node.left);
+      } else if (ts.isDeleteExpression(node)) {
+        invalidateRoot(node.expression);
+      } else if (ts.isPrefixUnaryExpression(node) && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+        invalidateRoot(node.operand);
+      } else if (ts.isPostfixUnaryExpression(node)) {
+        invalidateRoot(node.operand);
+      } else if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        MUTATING_ARRAY_METHODS.has(node.expression.name.text)
+      ) {
+        invalidateRoot(node.expression.expression);
       }
       ts.forEachChild(node, checkMutation);
     };
     checkMutation(source);
-    void empty;
   }
 
   // Zero-arg calls mean `{}`; a single object literal is the documented

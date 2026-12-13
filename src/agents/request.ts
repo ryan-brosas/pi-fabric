@@ -75,12 +75,17 @@ export const normalizeAgentRunRequest = (
       : inheritedModel
         ? { model: inheritedModel }
         : {}),
+    ...(Array.isArray(args.fallbackModels) &&
+        args.fallbackModels.every((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      ? { fallbackModels: [...args.fallbackModels] }
+      : {}),
     ...(args.modelMatch === "exact" ? { modelMatch: "exact" as const } : {}),
     // Shape is checked fail-closed by the manager; only a literal true holds.
     ...(args.holdQuestions !== undefined && args.holdQuestions !== false
       ? { holdQuestions: args.holdQuestions as true }
       : {}),
-    ...(args.queue === true ? { queue: true as const } : {}),
+    ...(args.queue === true ? { queue: true } : {}),
+    ...(typeof args.autoQueue === "boolean" ? { autoQueue: args.autoQueue } : {}),
     ...(typeof args.persona === "string" && args.persona.trim()
       ? { persona: args.persona.trim() }
       : {}),
@@ -98,6 +103,7 @@ export const normalizeAgentRunRequest = (
     // Shapes are checked fail-closed by the manager before launch.
     ...(args.readOnly !== undefined ? { readOnly: args.readOnly as boolean } : {}),
     ...(args.writableRoots !== undefined ? { writableRoots: args.writableRoots as string[] } : {}),
+    ...(args.deniedReadRoots !== undefined ? { deniedReadRoots: args.deniedReadRoots as string[] } : {}),
     ...(args.shell !== undefined ? { shell: args.shell as "deny" | "unconfined" } : {}),
     ...(args.scope !== undefined ? { scope: args.scope as NonNullable<AgentRunRequest["scope"]> } : {}),
     ...(args.residency === "session" || args.residency === "durable"

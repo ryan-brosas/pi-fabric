@@ -1067,4 +1067,109 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(db.get("kept-session")?.status).toBe("stopped");
     expect(db.get("kept-actor")?.status).toBe("failed");
   });
+
+  it("rejects out-of-range explicit shardId and oversized HostNdjsonDecoder frames", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    const { client } = await startTestDaemon(offline, { maxShards: 2 });
+    await expect(
+      client.createConversation({ cwd: makeTempDir("pf-bad-shard-"), shardId: 5 }),
+    ).rejects.toThrow(/Invalid shard route/);
+
+    const { HostNdjsonDecoder } = await import("../src/cli/host/protocol.js");
+    const decoder = new HostNdjsonDecoder(16);
+    expect(() => decoder.push(`${JSON.stringify({ type: "ok", pad: "0123456789abcdef" })}\n`)).toThrow(/exceeded 16 bytes/);
+    const decoderPartial = new HostNdjsonDecoder(16);
+    expect(() => decoderPartial.push('{"type":"too_long_partial_line"')).toThrow(/exceeded 16 bytes/);
+  });
+
+  it("reconfigures existing conversations with updateIfExists, persists delete tombstones across restart, and reconciles stale active rows on boot", async () => {
+    const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
+    const root = makeTempDir("pf-tombstone-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = makeTempDir("pf-tombstone-work-");
+
+    const server1 = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+      maxShards: 2,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    const client1 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+    });
+    expect(client1).toBeDefined();
+
+    const created = await client1!.createConversation({
+      id: "actor:tomb-1",
+      kind: "actor",
+      name: "alpha",
+      cwd: workDir,
+      systemPrompt: "v1",
+      tools: ["read"],
+    });
+    expect(created.name).toBe("alpha");
+
+    const updated = await client1!.createConversation({
+      id: "actor:tomb-1",
+      kind: "actor",
+      name: "alpha-v2",
+      cwd: workDir,
+      systemPrompt: "v2",
+      tools: ["read", "grep"],
+      updateIfExists: true,
+    });
+    expect(updated.id).toBe("actor:tomb-1");
+    expect(updated.name).toBe("alpha-v2");
+
+    // Seed an active row directly into shard0 index simulation by submitting a session or deleting actor.
+    expect(await client1!.deleteConversation("actor:tomb-1")).toEqual({ conversationId: "actor:tomb-1", deleted: true });
+    await expect(client1!.getConversation("actor:tomb-1")).rejects.toThrow(/Unknown daemon conversation/);
+
+    const staleSession = await client1!.createConversation({ cwd: workDir, kind: "session", name: "stale-sess" });
+    client1!.close();
+    await server1.close();
+
+    // Simulate an unclean shutdown leaving stale active status in index.sqlite before restart.
+    const { DaemonIndexDb } = await import("../src/daemon/index-db.js");
+    const rawDb = await DaemonIndexDb.open(path.join(stateDir, "index.sqlite"));
+    rawDb.patch(staleSession.id, { status: "running", updatedAt: Date.now() });
+    rawDb.close();
+
+    const server2 = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+      maxShards: 2,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server2.close());
+    const client2 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testbuild01",
+    });
+    cleanups.push(() => client2!.close());
+
+    // Deleted conversation must stay deleted across shard rehydration and index rebuild.
+    await expect(client2!.getConversation("actor:tomb-1")).rejects.toThrow(/Unknown daemon conversation/);
+    const recovered = await client2!.getConversation(staleSession.id);
+    expect(recovered.status).toBe("idle");
+  });
 });

@@ -17,6 +17,7 @@ import {
   orderAgentsByCreation,
   type FabricDashboardSnapshot,
   type FabricUiAgent,
+  type FabricUiPendingPermission,
 } from "./types.js";
 
 /**
@@ -65,11 +66,11 @@ const totalUsage = (
 /** A widget row that can be selected and opened. */
 export interface FabricWidgetRow {
   /**
-   * Agent id, actor id for an actor's worker row, the main session's id, a
-   * or the exact shell task id.
+   * Agent id, actor id for an actor's worker row, the main session's id,
+   * the exact shell task id, or a pending permission request id.
    */
   id: string;
-  kind: "main" | "agent" | "actor" | "shell";
+  kind: "main" | "agent" | "actor" | "shell" | "permission";
   name: string;
   model?: string;
 }
@@ -77,7 +78,8 @@ export interface FabricWidgetRow {
 type WidgetBodyItem =
   | { type: "participant"; id: string; agent: FabricUiAgent; prefix: string }
   | { type: "shell"; job: FabricShellJobInfo; detail: string }
-  | { type: "observation"; job: FabricShellJobInfo; prefix: string };
+  | { type: "observation"; job: FabricShellJobInfo; prefix: string }
+  | { type: "permission"; permission: FabricUiPendingPermission };
 
 interface WidgetContentPlan {
   headerId: string;
@@ -117,6 +119,10 @@ export interface FabricWidgetInteraction {
    * elsewhere, on the editor border.
    */
   collapseIdle?: () => boolean;
+  /** Quick-stop an active participant or shell task from the dock (2-press `x`). */
+  stop?: (row: FabricWidgetRow) => void;
+  /** Inline approve (`a`) or deny (`d`) a selected pending permission in the dock. */
+  decidePermission?: (id: string, decision: "allowed" | "denied") => void;
 }
 
 /** Model id without its provider prefix: `anthropic/claude-opus-5-5` → `claude-opus-5-5`. */
@@ -197,6 +203,7 @@ const agentLine = (
   prefix: string,
   selected: boolean,
   width: number,
+  armed = false,
 ): string => {
   const status = colorStatus(theme, agent.status, circle(selected));
   const live = isActiveStatus(agent.status);
@@ -220,7 +227,14 @@ const agentLine = (
   const prefixBudget = Math.max(0, Math.floor(width / 3));
   const compactPrefix = prefix.length <= prefixBudget ? prefix : prefixBudget >= 4 ? `…${prefix.slice(-(prefixBudget - 1))}` : "";
   const lead = `${theme.fg("dim", compactPrefix)}${status} ${selected ? theme.bold(name) : theme.fg("muted", name)}`;
-  return fitLine(theme, width, lead, { text: safeText(activity).replace(/\s+/g, " ").trim(), gap: "  ", color: "muted" }, metrics, []);
+  return fitLine(
+    theme,
+    width,
+    lead,
+    { text: safeText(activity).replace(/\s+/g, " ").trim(), gap: "  ", color: "muted" },
+    metrics,
+    armed ? ["press x again to stop"] : [],
+  );
 };
 
 export const shouldShowFabricWidget = (
@@ -233,6 +247,7 @@ export const shouldShowFabricWidget = (
   retention.sync(snapshot);
   // A labelled root keeps its header row, so the label always has a home.
   if (snapshot.sessionLabel) return true;
+  if (snapshot.pendingPermissions?.length) return true;
   if (snapshot.shells?.some(job => job.finishedAt === undefined || isRecentWidgetCompletion(job.finishedAt, snapshot.now))) return true;
   if (snapshot.agents.some((agent) => retention.visible(agent, snapshot))) return true;
   if (snapshot.actors.some((actor) => actor.status !== "stopped")) return true;
@@ -316,6 +331,12 @@ export class FabricWidget implements Component, Focusable {
   private set scrollOffset(offset: number) { this.viewport.offset = offset; }
   private maxScrollOffset = 0;
   private followSelection = false;
+  private stopArmedId: string | undefined;
+  private stopArmedAt = 0;
+
+  private isStopArmed(id: string): boolean {
+    return this.stopArmedId === id && Date.now() - this.stopArmedAt < 3_000;
+  }
 
   /** Select the row on screen, or the first row; used when focus arrives from the keyboard. */
   selectDefault(): void {
@@ -338,7 +359,7 @@ export class FabricWidget implements Component, Focusable {
   }
 
   private interactionKey(): string {
-    return `${this.focused}|${this.selectedId ?? ""}|${this.hoveredId ?? ""}|${this.scrollOffset}|${this.followSelection}|${this.interaction?.viewing?.() ?? ""}|${this.interaction?.collapseIdle?.() ?? ""}`;
+    return `${this.focused}|${this.selectedId ?? ""}|${this.hoveredId ?? ""}|${this.stopArmedId ?? ""}|${this.scrollOffset}|${this.followSelection}|${this.interaction?.viewing?.() ?? ""}|${this.interaction?.collapseIdle?.() ?? ""}`;
   }
 
   handleInput(data: string): void {
@@ -346,22 +367,44 @@ export class FabricWidget implements Component, Focusable {
     this.hoveredId = undefined;
     const rows = this.selectableRows();
     const index = Math.max(0, rows.findIndex((row) => row.id === this.selectedId));
+    const currentRow = rows[index];
     const select = (next: number): void => {
       const row = rows[Math.max(0, Math.min(rows.length - 1, next))];
       if (row) { this.selectedId = row.id; this.followSelection = true; }
     };
     if (matchesKey(data, "escape") || matchesKey(data, FABRIC_WIDGET_FOCUS_SHORTCUT)) {
+      this.stopArmedId = undefined;
       this.interaction?.release();
     } else if (matchesKey(data, "up") || data === "k") {
+      this.stopArmedId = undefined;
       // The editor sits above the list, so ↑ past the top row returns to it.
       if (index === 0 && matchesKey(data, "up")) this.interaction?.release();
       else select(index - 1);
     } else if (matchesKey(data, "down") || data === "j") {
+      this.stopArmedId = undefined;
       select(index + 1);
     } else if (matchesKey(data, "enter")) {
-      const row = rows[index];
-      if (row) this.interaction?.open?.(row);
+      this.stopArmedId = undefined;
+      if (currentRow) this.interaction?.open?.(currentRow);
+    } else if ((data === "a" || data === "d") && currentRow?.kind === "permission" && this.interaction?.decidePermission) {
+      this.stopArmedId = undefined;
+      this.interaction.decidePermission(currentRow.id, data === "a" ? "allowed" : "denied");
+    } else if (
+      data === "x" &&
+      this.interaction?.stop &&
+      currentRow &&
+      currentRow.kind !== "main" &&
+      currentRow.kind !== "permission"
+    ) {
+      if (this.isStopArmed(currentRow.id)) {
+        this.stopArmedId = undefined;
+        this.interaction.stop(currentRow);
+      } else {
+        this.stopArmedId = currentRow.id;
+        this.stopArmedAt = Date.now();
+      }
     } else {
+      this.stopArmedId = undefined;
       // Not a widget key: give focus and the key back to the editor, so typing,
       // Ctrl+C, and extension shortcuts still work after a stray click.
       this.interaction?.release(data);
@@ -552,9 +595,22 @@ export class FabricWidget implements Component, Focusable {
   }
 
   /** Key hints for the header, most important first; the line fitter drops them from the end. */
-  private hints(hasRows: boolean): string[] {
+  private hints(hasRows: boolean, selectedRow?: FabricWidgetRow): string[] {
     if (!this.interaction || this.interaction.hints === false) return [];
-    if (this.focused) return [...(this.interaction.open ? ["⏎ open"] : []), "↑↓ select", "esc back"];
+    if (this.focused) {
+      const extra: string[] = [];
+      if (selectedRow?.kind === "permission" && this.interaction.decidePermission) {
+        extra.push("a allow", "d deny");
+      } else if (
+        this.interaction.stop &&
+        selectedRow &&
+        selectedRow.kind !== "main" &&
+        selectedRow.kind !== "permission"
+      ) {
+        extra.push("x×2 stop");
+      }
+      return [...(this.interaction.open ? ["⏎ open"] : []), "↑↓ select", ...extra, "esc back"];
+    }
     return hasRows ? [FABRIC_WIDGET_FOCUS_HINT] : [];
   }
 
@@ -568,6 +624,7 @@ export class FabricWidget implements Component, Focusable {
         ? candidateRun
         : undefined;
     this.retention.sync(snapshot);
+    const pendingPermissions = snapshot.pendingPermissions ?? [];
     const orderedAgents = orderAgentsByCreation(snapshot.agents);
     const activeAgents: FabricUiAgent[] = [];
     const terminalAgents: FabricUiAgent[] = [];
@@ -602,9 +659,12 @@ export class FabricWidget implements Component, Focusable {
     }
     const listedShells = [...liveShells, ...recentShells];
     const headerStatus =
-      run?.status ??
-      (activeAgents.length > 0 || activeActorWorkers.length > 0 || liveShells.length > 0 ? "running" : "idle");
+      pendingPermissions.length > 0 && !run?.status
+        ? "blocked"
+        : run?.status ??
+          (activeAgents.length > 0 || activeActorWorkers.length > 0 || liveShells.length > 0 ? "running" : "idle");
     const parts: string[] = [];
+    if (pendingPermissions.length > 0) parts.push(`${pendingPermissions.length} blocked`);
 
     const callTotal = nestedCalls.length;
     if (callTotal > 1) {
@@ -648,15 +708,16 @@ export class FabricWidget implements Component, Focusable {
     const participantCount =
       activeAgents.length + terminalAgents.length + activeActorWorkers.length + terminalActorWorkers.length;
     const rows: Array<FabricWidgetRow & { line: number }> = [];
-    const items: Array<
-      | { type: "participant"; id: string; agent: FabricUiAgent; prefix: string }
-      | { type: "shell"; job: FabricShellJobInfo; detail: string }
-      | { type: "observation"; job: FabricShellJobInfo; prefix: string }
-    > = [];
+    const items: WidgetBodyItem[] = [];
     // The header is the main session's row (line 0); body items occupy lines 1..N.
     const label = safeText(snapshot.sessionLabel ?? "Fabric");
     if (this.interaction?.mainId !== undefined) rows.push({ id: headerId, kind: "main", name: label, line: 0 });
-    const hasRows = participantCount > 0 || listedShells.length > 0 || this.interaction?.mainId !== undefined;
+    const hasRows = pendingPermissions.length > 0 || participantCount > 0 || listedShells.length > 0 || this.interaction?.mainId !== undefined;
+    for (const permission of pendingPermissions) {
+      const line = items.length + 1;
+      rows.push({ id: permission.id, kind: "permission", name: safeText(permission.ref), line });
+      items.push({ type: "permission", permission });
+    }
 
     // Pre-index observations by target so participant loops stay O(1) instead of O(N * M).
     const observationsByKey = new Map<string, FabricShellJobInfo[]>();
@@ -730,13 +791,14 @@ export class FabricWidget implements Component, Focusable {
     headerWidth: number,
     marked: string,
   ): string {
+    const selectedRow = plan.rows.find((row) => row.id === marked);
     return fitLine(
       this.theme,
       headerWidth,
       `${colorStatus(this.theme, plan.headerStatus, circle(marked === plan.headerId))} ${this.theme.fg("accent", this.theme.bold(plan.label))}`,
       plan.run?.name ? { text: safeText(plan.run.name), gap: " ", color: "muted" } : undefined,
       plan.parts,
-      this.hints(plan.hasRows),
+      this.hints(plan.hasRows, selectedRow),
     );
   }
 
@@ -746,19 +808,39 @@ export class FabricWidget implements Component, Focusable {
     width: number,
     marked: string,
   ): string {
+    if (item.type === "permission") {
+      const { permission } = item;
+      const selected = permission.id === marked;
+      const refName = safeText(permission.ref);
+      const preview = safeText(permission.preview).replace(/\s+/g, " ").trim();
+      const badges = this.interaction?.decidePermission ? ["[a] allow", "[d] deny"] : ["[blocked]"];
+      return fitLine(
+        this.theme,
+        width,
+        `${colorStatus(this.theme, "blocked", circle(selected))} ${selected ? this.theme.bold(refName) : this.theme.fg("warning", refName)}`,
+        {
+          text: preview ? `${permission.risk} · ${preview}` : permission.risk,
+          gap: "  ",
+          color: "muted",
+        },
+        badges,
+        [],
+      );
+    }
     if (item.type === "participant") {
-      return agentLine(this.theme, item.agent, snapshot.now, item.prefix, item.id === marked, width);
+      return agentLine(this.theme, item.agent, snapshot.now, item.prefix, item.id === marked, width, this.isStopArmed(item.id));
     }
     if (item.type === "observation") {
       const { job, prefix } = item;
       const active = job.finishedAt === undefined;
       const status = job.stopping ? "stopping" : active ? "watching" : job.status === "timed_out" ? "expired" : job.status === "killed" ? "stopped" : "ended";
       const delivery = job.monitor?.delivery === "wake" ? "wake owner" : "UI only";
+      const armed = this.isStopArmed(job.id) ? " · press x again to stop" : "";
       const remaining = active && job.monitor ? ` · expires in ${formatDuration(Math.max(0, job.startedAt + job.monitor.timeoutMs - snapshot.now)) || "0s"}` : "";
       return fitLine(
         this.theme,
         width,
-        `${prefix}${colorStatus(this.theme, job.stopping ? "stopping" : job.status, circle(job.id === marked))} ${this.theme.fg("muted", job.id.slice(0, 8))} ${this.theme.fg("muted", `${status} · ${delivery}${remaining}`)}`,
+        `${prefix}${colorStatus(this.theme, job.stopping ? "stopping" : job.status, circle(job.id === marked))} ${this.theme.fg("muted", job.id.slice(0, 8))} ${this.theme.fg("muted", `${status} · ${delivery}${remaining}${armed}`)}`,
         { text: safeText(job.description ?? `Observe ${job.observes!.kind} ${job.observes!.id.slice(0, 8)}`), gap: " · ", color: "dim" },
         [],
         [],
@@ -769,13 +851,14 @@ export class FabricWidget implements Component, Focusable {
     const elapsed = formatDuration((job.finishedAt ?? snapshot.now) - job.startedAt) || "0s";
     const selected = job.id === marked;
     const name = job.id.slice(0, 8);
+    const armed = this.isStopArmed(job.id) ? " · press x again to stop" : "";
     return fitLine(
       this.theme,
       width,
       `${colorStatus(this.theme, status, circle(selected))} ${selected ? this.theme.bold(name) : this.theme.fg("muted", name)}${
         detail ? ` ${this.theme.fg("muted", detail)}` : ""
       }`,
-      { text: safeText(job.description ?? job.command), gap: this.theme.fg("dim", ` · ${elapsed} · `), color: "muted" },
+      { text: `${safeText(job.description ?? job.command)}${armed}`, gap: this.theme.fg("dim", ` · ${elapsed} · `), color: "muted" },
       [],
       [],
     );

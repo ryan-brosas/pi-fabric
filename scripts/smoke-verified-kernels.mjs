@@ -13,7 +13,7 @@ import { meshGrantTake } from "../dist/verified/generated/grants.js";
 import { budgetAdmission } from "../dist/verified/generated/budget.js";
 import { outputCeiling, humanWaitAdmission } from "../dist/verified/generated/execution.js";
 import { promptGuidance } from "../dist/verified/generated/prompt-guidance.js";
-import { daemonApprovalStep, daemonAuthGate, daemonEligibility, daemonExtensionBridge, daemonIdleStep, daemonShardRouting } from "../dist/verified/generated/daemon.js";
+import { daemonApprovalStep, daemonAuthGate, daemonEligibility, daemonExtensionBridge, daemonFactoryJobStep, daemonIdleStep, daemonShardRouting } from "../dist/verified/generated/daemon.js";
 import { speculationAdmission, speculationCheck, speculationAccounting } from "../dist/verified/generated/speculation.js";
 
 // The retired PoC must not remain reachable through package exports.
@@ -57,7 +57,10 @@ assert.deepEqual(call(daemonAuthGate, { authenticated: 0, isHello: 1, protocolMa
   "out.allowed": 0, "out.nextAuthenticated": 0, "out.closeConnection": 1,
 });
 assert.equal(daemonApprovalStep.step({}, daemonApprovalStep.init({}), { event: 0, writeDenied: 1, requiresApproval: 1, isNested: 0 }).scalars.action, 3);
-assert.equal(daemonIdleStep.step({ idleExitMs: 5000 }, { scalars: { phase: 0, clients: 1, activeRuns: 0, idleSince: 0, shouldClose: 0 }, maps: {} }, { event: 4, now: 10000 }).scalars.shouldClose, 0);
+assert.equal(daemonIdleStep.step({ idleExitMs: 5000 }, { scalars: { phase: 0, clients: 1, activeRuns: 0, factoryPins: 0, idleSince: 0, shouldClose: 0 }, maps: {} }, { event: 5, now: 10000, pins: 0 }).scalars.shouldClose, 0);
+assert.equal(daemonIdleStep.step({ idleExitMs: 5000 }, { scalars: { phase: 1, clients: 0, activeRuns: 0, factoryPins: 1, idleSince: 0, shouldClose: 0 }, maps: {} }, { event: 5, now: 10000, pins: 0 }).scalars.shouldClose, 0);
+assert.equal(daemonFactoryJobStep.step({ maxAttempts: 2 }, { scalars: { phase: 0, attempts: 0, action: 0 }, maps: {} }, { event: 0 }).scalars.phase, 1);
+assert.equal(daemonFactoryJobStep.step({ maxAttempts: 2 }, { scalars: { phase: 1, attempts: 0, action: 0 }, maps: {} }, { event: 1 }).scalars.action, 1);
 assert.deepEqual(call(daemonExtensionBridge, {
   isFabric: 0, hasDurableExport: 0, loadFailed: 1, bridgeEnabled: 1, isInteractive: 0,
   registersProvider: 1, hasRuntimeHooks: 0, hasCustomTools: 0, hasCustomTuiRenderer: 0,

@@ -46,6 +46,7 @@ import {
   RESIDENT_HOST_FORMAT,
   residentDeliveryPrefix,
   residentHostId,
+  type ResidentActorPatch,
   type ResidentAgentMetadata,
   type ResidentCommand,
   type ResidentCommandResponse,
@@ -367,6 +368,18 @@ class ResidentHost {
         rootId: config.rootId,
         meshCursorPath: path.join(config.residencyRoot, "actor-mesh-cursor.json"),
         retention: config.retention,
+        onDeleteActorConversation: (actorId) =>
+          import("../daemon/client.js")
+            .then(async ({ FabricDaemonClient }) => {
+              const client = await FabricDaemonClient.connectExisting();
+              if (!client) return;
+              try {
+                await client.deleteConversation(`actor:${actorId}`);
+              } finally {
+                client.close();
+              }
+            })
+            .catch(() => undefined),
         resolvePiModel: resolveResidentPiModel,
       },
     ], actorRoots, config.mesh.actorScope);
@@ -907,6 +920,51 @@ class ResidentHost {
               actor: actor as FabricActorInfo,
               completedAt: Date.now(),
             };
+      } else if (command.operation === "updateActor") {
+        if (!this.actors.owns(command.id)) {
+          throw new Error(`Resident host does not own ${command.id}`);
+        }
+        const patch = command.patch;
+        let actor: FabricActorInfo;
+        switch (patch.operation) {
+          case "setModel":
+            actor = await this.actors.setModel(
+              command.id,
+              patch.model,
+              patch.scope ?? "project",
+            );
+            break;
+          case "setThinking":
+            actor = await this.actors.setThinking(
+              command.id,
+              patch.thinking,
+              patch.scope ?? "project",
+            );
+            break;
+          case "setTools":
+            actor = await this.actors.setTools(command.id, patch.tools ?? []);
+            break;
+          case "setEvents":
+            actor = await this.actors.setEvents(command.id, patch.events ?? []);
+            break;
+          case "setDeliveryPolicy":
+            actor = await this.actors.setDeliveryPolicy(
+              command.id,
+              patch.delivery ?? "mailbox",
+              patch.triggerTurn ?? false,
+            );
+            break;
+          case "setInstructions":
+            actor = await this.actors.setInstructions(command.id, patch.instructions ?? "");
+            break;
+        }
+        response = {
+          format: RESIDENT_HOST_FORMAT,
+          requestId,
+          ok: true,
+          actor,
+          completedAt: Date.now(),
+        };
       } else {
         if (!this.actors.owns(command.id)) {
           throw new Error(`Resident host does not own ${command.id}`);

@@ -12,6 +12,7 @@ import type { FabricThinking } from "../thinking.js";
 
 export const DAEMON_PROTOCOL_VERSION = 1 as const;
 export const DAEMON_OWNER_FORMAT = 1 as const;
+export const DAEMON_STATE_SCHEMA_VERSION = "v1" as const;
 export const DAEMON_ENV_RUNTIME_DIR = "PI_FABRIC_DAEMON_DIR";
 export const DAEMON_ENV_STATE_DIR = "PI_FABRIC_DAEMON_STATE_DIR";
 export const DAEMON_ENV_SHARDS = "PI_FABRIC_DAEMON_SHARDS";
@@ -110,6 +111,174 @@ export interface DaemonShardStatus {
   watchedConversations: number;
 }
 
+export type DaemonFactoryJobKind = "prompt" | "agent" | "actor_turn";
+
+export type DaemonFactoryJobStatus =
+  | "Queued"
+  | "Claimed"
+  | "Running"
+  | "Completed"
+  | "RetryWait"
+  | "DeadLetter"
+  | "Cancelled";
+
+export interface DaemonFactoryJob {
+  id: string;
+  pool: string;
+  kind: DaemonFactoryJobKind;
+  payload: Record<string, unknown>;
+  status: DaemonFactoryJobStatus;
+  priority: number;
+  attempts: number;
+  maxAttempts: number;
+  nextRunAt: number;
+  createdAt: number;
+  updatedAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  conversationId?: string;
+  result?: unknown;
+  error?: string;
+  idempotencyKey?: string;
+  rootId?: string;
+  cwd: string;
+}
+
+export interface DaemonFactoryEnqueueParams {
+  kind?: DaemonFactoryJobKind;
+  task?: string;
+  prompt?: string;
+  actorId?: string;
+  message?: string;
+  data?: unknown;
+  payload?: Record<string, unknown>;
+  pool?: string;
+  cwd?: string;
+  model?: string;
+  thinking?: FabricThinking;
+  tools?: readonly string[];
+  systemPrompt?: string;
+  maxTurns?: number;
+  priority?: number;
+  maxAttempts?: number;
+  runAt?: number;
+  idempotencyKey?: string;
+  rootId?: string;
+  name?: string;
+}
+
+export interface DaemonFactoryJobsFilter {
+  status?: DaemonFactoryJobStatus;
+  pool?: string;
+  kind?: DaemonFactoryJobKind;
+  limit?: number;
+  offset?: number;
+}
+
+export type DaemonFactoryScheduleKind = "cron" | "interval" | "once";
+
+export interface DaemonFactorySchedule {
+  id: string;
+  name: string;
+  kind: DaemonFactoryScheduleKind;
+  cronExpr?: string;
+  intervalMs?: number;
+  runAt?: number;
+  jobKind: DaemonFactoryJobKind;
+  payload: Record<string, unknown>;
+  pool: string;
+  priority: number;
+  maxAttempts: number;
+  enabled: boolean;
+  nextRunAt?: number;
+  lastRunAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  cwd: string;
+}
+
+export interface DaemonFactoryScheduleUpsertParams {
+  id?: string;
+  name: string;
+  kind: DaemonFactoryScheduleKind;
+  cronExpr?: string;
+  intervalMs?: number;
+  runAt?: number;
+  jobKind?: DaemonFactoryJobKind;
+  payload: Record<string, unknown>;
+  pool?: string;
+  priority?: number;
+  maxAttempts?: number;
+  enabled?: boolean;
+  cwd?: string;
+}
+
+export interface DaemonFactoryActorDefinition {
+  instructions: string;
+  model?: string;
+  thinking?: FabricThinking;
+  tools?: readonly string[];
+  topics?: readonly string[];
+  delivery?: "mailbox" | "steer" | "followUp" | "nextTurn";
+  responseMode?: "text" | "directive";
+  triggerTurn?: boolean;
+  coalesce?: boolean;
+  timeoutMs?: number;
+  extensions?: boolean;
+  maxTurns?: number;
+}
+
+export interface DaemonFactoryActor {
+  id: string;
+  name: string;
+  cwd: string;
+  meshRoot?: string;
+  definition: DaemonFactoryActorDefinition;
+  status: "idle" | "running" | "stopped" | "error";
+  enabled: boolean;
+  lastRunAt?: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+  cursorOffset: number;
+  cursorSeq?: number;
+}
+
+export interface DaemonFactoryActorUpsertParams {
+  id?: string;
+  name: string;
+  cwd: string;
+  meshRoot?: string;
+  definition: DaemonFactoryActorDefinition;
+  enabled?: boolean;
+}
+
+export interface DaemonFactoryStatusSnapshot {
+  jobs: Record<DaemonFactoryJobStatus, number>;
+  totalJobs: number;
+  activeJobs: number;
+  schedules: number;
+  enabledSchedules: number;
+  actors: number;
+  enabledActors: number;
+  pins: number;
+  maxConcurrent: number;
+}
+
+export interface DaemonGcParams {
+  dryRun?: boolean;
+  olderThanDays?: number;
+  pruneLegacyDirs?: boolean;
+}
+
+export interface DaemonGcResult {
+  dryRun: boolean;
+  prunedConversations: number;
+  prunedFactoryJobs: number;
+  prunedLegacyDirs: string[];
+  freedBytes: number;
+}
+
 export interface DaemonStatusSnapshot {
   pid: number;
   protocolVersion: typeof DAEMON_PROTOCOL_VERSION;
@@ -124,6 +293,7 @@ export interface DaemonStatusSnapshot {
   activeConversations: number;
   totalRssBytes: number;
   shards: DaemonShardStatus[];
+  factory?: DaemonFactoryStatusSnapshot;
 }
 
 export interface DaemonCreateConversationParams {
@@ -156,6 +326,7 @@ export interface DaemonCreateConversationParams {
   writePolicy?: FabricWritePolicy;
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
+  childSkills?: { catalog: readonly string[]; noSkills?: boolean };
   approvalMode?: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions (tools/hooks/sections) are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;
@@ -164,6 +335,13 @@ export interface DaemonCreateConversationParams {
   seedMessages?: Array<{ role: "user" | "assistant"; content: unknown; timestamp?: number }>;
   /** Optional explicit shard index override (used by benchmarks/tests). */
   shardId?: number;
+  /** When true and `id` already exists on a shard, reconfigure it in place instead of ignoring changes. */
+  updateIfExists?: boolean;
+}
+
+export interface DaemonDeleteConversationResult {
+  deleted: boolean;
+  conversationId?: string;
 }
 
 export interface DaemonSubmitParams {
@@ -180,9 +358,21 @@ export interface DaemonConfigureParams {
   model?: string | null;
   thinking?: FabricThinking | null;
   tools?: readonly string[] | null;
+  excludeTools?: readonly string[] | null;
+  noTools?: boolean;
   fullCodeMode?: boolean;
+  recursive?: boolean;
+  piExtensionsEnabled?: boolean;
   cwd?: string;
   name?: string;
+  systemPrompt?: string | null;
+  appendSystemPrompt?: string | null;
+  writePolicy?: FabricWritePolicy | null;
+  scope?: Readonly<FabricScope> | null;
+  lineage?: FabricAgentLineage | null;
+  childSkills?: { catalog: readonly string[]; noSkills?: boolean } | null;
+  schema?: Record<string, unknown> | null;
+  modelMatch?: "exact" | "fallback" | null;
   maxTurns?: number | null;
   compaction?: { enabled?: boolean; reserveTokens?: number; keepRecentTokens?: number; backgroundTokens?: number } | null;
 }
@@ -434,7 +624,7 @@ export function resolveDaemonPaths(options: {
   );
   const stateDir = path.resolve(
     options.stateDir ??
-      (envState || path.join(agentDir, "fabric-daemon", buildHash)),
+      (envState || path.join(agentDir, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION)),
   );
 
   const pipeKey = createHash("sha256").update(`${runtimeDir}:${uid}:${buildHash}`).digest("hex").slice(0, 16);
@@ -492,7 +682,8 @@ export class NdjsonDecoder {
 
   push(chunk: Buffer | string): DaemonWireMessage[] {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    this.#buffer += text;
+    const buf = this.#buffer ? this.#buffer + text : text;
+    this.#buffer = buf;
     const assertWithinLimit = (value: string): void => {
       if (Buffer.byteLength(value) > this.#maxLineBytes) {
         this.#buffer = "";
@@ -500,17 +691,20 @@ export class NdjsonDecoder {
       }
     };
     const messages: DaemonWireMessage[] = [];
+    let offset = 0;
     for (;;) {
-      const nl = this.#buffer.indexOf("\n");
+      const nl = buf.indexOf("\n", offset);
       if (nl < 0) break;
-      const rawLine = this.#buffer.slice(0, nl);
-      this.#buffer = this.#buffer.slice(nl + 1);
+      const rawLine = buf.slice(offset, nl);
+      offset = nl + 1;
       assertWithinLimit(rawLine);
       const line = rawLine.trim();
       if (!line) continue;
       messages.push(JSON.parse(line) as DaemonWireMessage);
     }
-    assertWithinLimit(this.#buffer);
+    const tail = offset > 0 ? buf.slice(offset) : buf;
+    this.#buffer = tail;
+    assertWithinLimit(tail);
     return messages;
   }
 }

@@ -4,9 +4,10 @@ import path from "node:path";
 import type { FabricOwnedModelGuidance } from "../components/model-guidance.js";
 import type { FabricModelAliases, FabricModelCandidate } from "../core/model-resolution.js";
 import type { FabricAgentConfig, FabricMeshConfig, FabricRetentionConfig } from "../config.js";
-import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
+import type { FabricActorDelivery, FabricActorHostEvent, FabricActorInfo, FabricActorRequest } from "../actors/types.js";
 import type { AgentHandleInfo, AgentRunRequest, FabricRunOutcome } from "../agents/types.js";
 import type { FabricKernel } from "../runtime/kernel.js";
+import type { FabricThinking } from "../thinking.js";
 import type { MeshIdentity } from "../mesh/store.js";
 import type { OwnerHeartbeatFields } from "../core/atomic-write.js";
 import type { FabricScope } from "../protocol.js";
@@ -161,12 +162,41 @@ interface ResidentCreateActorCommand {
   createdAt: number;
 }
 
+export interface ResidentActorPatch {
+  operation:
+    | "setModel"
+    | "setThinking"
+    | "setTools"
+    | "setEvents"
+    | "setDeliveryPolicy"
+    | "setInstructions";
+  model?: string;
+  thinking?: FabricThinking;
+  tools?: string[];
+  events?: FabricActorHostEvent[];
+  delivery?: FabricActorDelivery;
+  triggerTurn?: boolean;
+  instructions?: string;
+  scope?: "session" | "project";
+}
+
+interface ResidentUpdateActorCommand {
+  format: typeof RESIDENT_HOST_FORMAT;
+  operation: "updateActor";
+  requestId: string;
+  rootId: string;
+  id: string;
+  patch: ResidentActorPatch;
+  createdAt: number;
+}
+
 export type ResidentCommand =
   | ResidentSpawnCommand
   | ResidentCleanupCommand
   | ResidentForegroundCommand
   | ResidentRemoveActorCommand
-  | ResidentCreateActorCommand;
+  | ResidentCreateActorCommand
+  | ResidentUpdateActorCommand;
 
 export interface ResidentCommandResponse {
   format: typeof RESIDENT_HOST_FORMAT;

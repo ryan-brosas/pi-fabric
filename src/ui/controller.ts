@@ -504,6 +504,37 @@ export class FabricUiController {
             if (epoch === this.#epoch) this.#refresh();
             return result;
           },
+          setModel: async (id, model) => {
+            const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
+            if (!actor) {
+              throw new Error("Runtime model switching is supported for persistent actors; spawn a new agent to change one-shot model.");
+            }
+            await this.state.actors.setModel(id, model, "session");
+            if (epoch === this.#epoch) this.#refresh();
+            return `Switched ${actor.name} model to ${model}`;
+          },
+          worktreeDiff: async (id) => {
+            const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
+            const agentId = actor?.worker?.id ?? id;
+            const diff = await this.state.agents.diffWorktree(agentId, { maxChars: 4000 });
+            const totalChanged = diff.changedFiles.length + diff.untrackedFiles.length;
+            const summary =
+              totalChanged === 0
+                ? `Worktree clean${diff.branch ? ` (${diff.branch})` : ""}`
+                : `${diff.changedFiles.length} changed, ${diff.untrackedFiles.length} untracked${diff.branch ? ` on ${diff.branch}` : ""}${diff.stat.trim() ? `\n${diff.stat.trim()}` : ""}`;
+            return { summary, ...(diff.patch ? { diff: diff.patch } : {}) };
+          },
+          worktreeMerge: async (id) => {
+            const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
+            const agentId = actor?.worker?.id ?? id;
+            const result = await this.state.agents.mergeWorktree(agentId);
+            if (epoch === this.#epoch) this.#refresh();
+            if (!result.merged) {
+              const conflicts = result.conflicts?.length ? ` · conflicts: ${result.conflicts.join(", ")}` : "";
+              return { summary: `Merge not completed for ${result.branch} → ${result.targetBranch}${conflicts}` };
+            }
+            return { summary: `Merged ${result.branch} into ${result.targetBranch} (${result.strategy})` };
+          },
           close: () => done(undefined),
         });
         this.#conversationView = view;
@@ -663,6 +694,18 @@ export class FabricUiController {
     };
     const onImportActor = (globalActorId: string): void => {
       try {
+        if (typeof this.state.importGlobalActor === "function") {
+          this.state
+            .importGlobalActor(globalActorId)
+            .then(({ def, actor }) => {
+              context.ui.notify(`Imported global actor "${def.name}" as ${actor.name}`, "info");
+              this.#refresh();
+            })
+            .catch((error) =>
+              context.ui.notify(error instanceof Error ? error.message : String(error), "error"),
+            );
+          return;
+        }
         // resolve() rereads the template library and throws while it cannot be read.
         const def = this.state.globalActors.resolve(globalActorId);
         if (!def) return;
@@ -688,6 +731,31 @@ export class FabricUiController {
       } catch (error) {
         context.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }
+    };
+    const onPermissionBatchDecide = (decision: "allowed" | "denied"): void => {
+      const queue = this.state.sessionApprovals?.peekPermissions?.();
+      if (!queue) return;
+      const pending = queue.list().filter((record) => record.status === "pending");
+      let settled = 0;
+      for (const record of pending) {
+        try {
+          queue.decide(record.id, decision);
+          settled++;
+        } catch {
+          // Skip races where an entry expired or was already decided.
+        }
+      }
+      context.ui.setStatus(
+        "fabric-permissions",
+        queue.pendingCount ? `${queue.pendingCount} blocked · /fabric permissions` : undefined,
+      );
+      if (settled > 0) {
+        context.ui.notify(
+          `${decision === "allowed" ? "Allowed once" : "Denied"} ${settled} blocked call${settled === 1 ? "" : "s"}`,
+          "info",
+        );
+      }
+      this.#refresh();
     };
     const onRemoveGlobalActor = (globalActorId: string): void => {
       try {
@@ -745,6 +813,7 @@ export class FabricUiController {
             onImportActor,
             onExportActor,
             onRemoveGlobalActor,
+            onPermissionBatchDecide,
           });
         },
         {
@@ -788,6 +857,7 @@ export class FabricUiController {
     const active =
       labelPending ||
       expiryDelay !== undefined ||
+      this.#snapshot.pendingPermissions?.length ||
       this.#snapshot.shells?.some(job => job.finishedAt === undefined) ||
       this.#snapshot.runs.some((run) => run.status === "running") ||
       this.#snapshot.peers.length > 0 ||
@@ -1018,6 +1088,35 @@ export class FabricUiController {
               requestRender: () => tui.requestRender(),
               rendered: () => this.#keepWidgetLast(context),
               availableRows: (width) => this.#footerDock?.availableRows(width),
+              stop: (row) => {
+                if (row.kind === "shell") {
+                  this.state.shellJobs?.get(row.id)?.stop();
+                  this.#refresh();
+                } else if (row.kind === "agent" || row.kind === "actor") {
+                  void this.state.stopParticipant(row.id).then(
+                    () => this.#refresh(),
+                    (error) => context.ui.notify(safeText(error instanceof Error ? error.message : String(error)), "error"),
+                  );
+                }
+              },
+              decidePermission: (id, decision) => {
+                const queue = this.state.sessionApprovals?.peekPermissions?.();
+                if (!queue) return;
+                try {
+                  const record = queue.decide(id, decision);
+                  context.ui.setStatus(
+                    "fabric-permissions",
+                    queue.pendingCount ? `${queue.pendingCount} blocked · /fabric permissions` : undefined,
+                  );
+                  context.ui.notify(
+                    `${decision === "allowed" ? "Approved once" : "Denied"}: ${safeText(record.ref)}`,
+                    "info",
+                  );
+                  this.#refresh();
+                } catch (error) {
+                  context.ui.notify(safeText(error instanceof Error ? error.message : String(error)), "warning");
+                }
+              },
             },
             this.#widgetViewport,
           );

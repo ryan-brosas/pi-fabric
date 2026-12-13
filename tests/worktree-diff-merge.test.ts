@@ -1,0 +1,161 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WorktreeManager } from "../src/agents/worktree-manager.js";
+
+const roots: string[] = [];
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+const createRepo = () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fabric-wt-merge-")));
+  roots.push(root);
+  git(root, "init", "-q");
+  git(root, "config", "user.name", "Test");
+  git(root, "config", "user.email", "test@example.invalid");
+  fs.writeFileSync(path.join(root, "a.txt"), "one\ntwo\n");
+  fs.writeFileSync(path.join(root, "b.txt"), "alpha\n");
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "initial");
+  return root;
+};
+
+afterEach(() => {
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe("WorktreeManager diff and merge", () => {
+  it("returns filtered and bounded diffs including untracked files", async () => {
+    const root = createRepo();
+    const manager = new WorktreeManager();
+    const id = "diff0000111122223333444455556666";
+    const lease = await manager.create(id, root, "diff-worker");
+
+    fs.writeFileSync(path.join(lease.path, "a.txt"), "one\nchanged\n");
+    fs.writeFileSync(path.join(lease.path, "b.txt"), "beta\n" + "line\n".repeat(400));
+    fs.writeFileSync(path.join(lease.path, "new.txt"), "fresh\n");
+
+    const filtered = await manager.diff(id, { files: ["a.txt"] });
+    expect(filtered.changedFiles).toEqual(["a.txt"]);
+    expect(filtered.untrackedFiles).toEqual([]);
+    expect(filtered.patch).toContain("+changed");
+    expect(filtered.patch).not.toContain("+beta");
+    expect(filtered.truncated).toBe(false);
+
+    const truncated = await manager.diff(id, { maxChars: 1000 });
+    expect(truncated.changedFiles).toEqual(["a.txt", "b.txt", "new.txt"]);
+    expect(truncated.untrackedFiles).toEqual(["new.txt"]);
+    expect(truncated.patch.length).toBeLessThanOrEqual(1000);
+    expect(truncated.truncated).toBe(true);
+
+    await manager.cleanup(id, true);
+  });
+
+  it("refuses merging dirty worktrees or dirty target repositories", async () => {
+    const root = createRepo();
+    const manager = new WorktreeManager();
+    const id = "dirty000111122223333444455556666";
+    const lease = await manager.create(id, root, "dirty-worker");
+
+    fs.writeFileSync(path.join(lease.path, "a.txt"), "uncommitted\n");
+    await expect(manager.merge(id)).rejects.toThrow(/Worktree has uncommitted changes/);
+
+    git(lease.path, "config", "user.name", "Worker");
+    git(lease.path, "config", "user.email", "worker@example.invalid");
+    git(lease.path, "add", "a.txt");
+    git(lease.path, "commit", "-qm", "worker commit");
+
+    fs.writeFileSync(path.join(root, "a.txt"), "dirty target\n");
+    await expect(manager.merge(id)).rejects.toThrow(/Target repository has uncommitted changes/);
+    // dryRun is allowed even if target has tracked edits, because merge-tree does not touch index/workdir.
+    expect(await manager.merge(id, { dryRun: true })).toMatchObject({ merged: true, dryRun: true });
+
+    git(root, "checkout", "--", "a.txt");
+    await manager.cleanup(id, true);
+  });
+
+  it("detects merge conflicts in dryRun and merge without mutating target HEAD or working tree", async () => {
+    const root = createRepo();
+    const manager = new WorktreeManager();
+    const id = "conf0000111122223333444455556666";
+    const lease = await manager.create(id, root, "conflict-worker");
+
+    git(lease.path, "config", "user.name", "Worker");
+    git(lease.path, "config", "user.email", "worker@example.invalid");
+    fs.writeFileSync(path.join(lease.path, "a.txt"), "worker side\n");
+    git(lease.path, "add", "a.txt");
+    git(lease.path, "commit", "-qm", "worker side");
+
+    fs.writeFileSync(path.join(root, "a.txt"), "main side\n");
+    git(root, "add", "a.txt");
+    git(root, "commit", "-qm", "main side");
+    const targetBefore = git(root, "rev-parse", "HEAD").trim();
+
+    const dryConflict = await manager.merge(id, { dryRun: true });
+    expect(dryConflict.merged).toBe(false);
+    expect(dryConflict.dryRun).toBe(true);
+    expect(dryConflict.conflicts?.some((entry) => entry.includes("a.txt"))).toBe(true);
+    expect(git(root, "rev-parse", "HEAD").trim()).toBe(targetBefore);
+    expect(git(root, "status", "--porcelain")).toBe("");
+
+    const liveConflict = await manager.merge(id);
+    expect(liveConflict.merged).toBe(false);
+    expect(liveConflict.conflicts?.some((entry) => entry.includes("a.txt"))).toBe(true);
+    expect(git(root, "rev-parse", "HEAD").trim()).toBe(targetBefore);
+    expect(git(root, "status", "--porcelain")).toBe("");
+
+    await manager.cleanup(id, true);
+  });
+
+  it("rejects ff-only on diverged branches and merges + squashes cleanly with cleanup", async () => {
+    const root = createRepo();
+    const manager = new WorktreeManager();
+
+    const id1 = "ff000000111122223333444455556666";
+    const lease1 = await manager.create(id1, root, "ff-worker");
+    git(lease1.path, "config", "user.name", "Worker");
+    git(lease1.path, "config", "user.email", "worker@example.invalid");
+    fs.writeFileSync(path.join(lease1.path, "a.txt"), "ff edit\n");
+    git(lease1.path, "add", "a.txt");
+    git(lease1.path, "commit", "-qm", "ff edit");
+
+    // Diverge target cleanly on a different file b.txt
+    fs.writeFileSync(path.join(root, "b.txt"), "diverged\n");
+    git(root, "add", "b.txt");
+    git(root, "commit", "-qm", "diverge main");
+
+    const ffRejected = await manager.merge(id1, { strategy: "ff-only" });
+    expect(ffRejected.merged).toBe(false);
+    expect(ffRejected.conflicts?.[0]).toContain("fast-forward");
+
+    const merged = await manager.merge(id1, { strategy: "merge", cleanup: true, deleteBranch: true });
+    expect(merged).toMatchObject({ merged: true, strategy: "merge", cleanedUp: true });
+    expect(fs.readFileSync(path.join(root, "a.txt"), "utf8")).toBe("ff edit\n");
+    expect(fs.existsSync(lease1.path)).toBe(false);
+    expect(git(root, "branch", "--list", lease1.branch)).toBe("");
+
+    // Now test squash strategy
+    const id2 = "sq000000111122223333444455556666";
+    const lease2 = await manager.create(id2, root, "squash-worker");
+    git(lease2.path, "config", "user.name", "Worker");
+    git(lease2.path, "config", "user.email", "worker@example.invalid");
+    fs.writeFileSync(path.join(lease2.path, "b.txt"), "squashed\n");
+    git(lease2.path, "add", "b.txt");
+    git(lease2.path, "commit", "-qm", "squash commit 1");
+    fs.writeFileSync(path.join(lease2.path, "c.txt"), "extra file\n");
+    git(lease2.path, "add", "c.txt");
+    git(lease2.path, "commit", "-qm", "squash commit 2");
+
+    const squashed = await manager.merge(id2, {
+      strategy: "squash",
+      commitMessage: "feat: squash worker output",
+      cleanup: true,
+      deleteBranch: true,
+    });
+    expect(squashed).toMatchObject({ merged: true, strategy: "squash", cleanedUp: true });
+    expect(git(root, "log", "-1", "--pretty=%s").trim()).toBe("feat: squash worker output");
+    expect(fs.readFileSync(path.join(root, "c.txt"), "utf8")).toBe("extra file\n");
+  });
+});

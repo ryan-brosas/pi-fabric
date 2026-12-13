@@ -8,3 +8,4 @@ export declare const daemonApprovalStep: Machine;
 export declare const daemonIdleStep: Machine;
 export declare const daemonExtensionBridge: Machine;
 export declare const daemonUiPromptStep: Machine;
+export declare const daemonFactoryJobStep: Machine;

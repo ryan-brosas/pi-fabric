@@ -8,6 +8,7 @@ import {
   MAX_PROGRAM_REF_CHARS,
   normalizeProgramInput,
   ProgramStore,
+  globalProgramsDirectory,
   programRef,
   programsDirectory,
   type FabricProgramSummary,
@@ -94,7 +95,15 @@ export const runHostProgram = async (
       displayName = `Program ${callerCodeLabel(sha256)}`;
     } else {
       const store = new ProgramStore(programsDirectory(context.cwd));
-      const record = await store.resolve(request.ref, { requirePromoted: request.requirePromoted === true });
+      let record;
+      try {
+        record = await store.resolve(request.ref, { requirePromoted: request.requirePromoted === true });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!message.startsWith("Unknown program:")) throw error;
+        const globalStore = new ProgramStore(globalProgramsDirectory());
+        record = await globalStore.resolve(request.ref, { requirePromoted: request.requirePromoted === true });
+      }
       program = programRef(record, true);
       // Pin the resolved digest so a concurrent promotion cannot swap versions.
       ref = record.digest;

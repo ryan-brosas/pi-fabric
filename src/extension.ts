@@ -102,7 +102,9 @@ import {
   type FabricToolPlacementMode,
 } from "./protocol.js";
 import type { AgentToolResultMessage } from "./agents/types.js";
-import { FabricUiController } from "./ui/controller.js";
+import type { FabricUiController as FabricUiControllerType } from "./ui/controller.js";
+import type { FabricConversationTranscriptRendererOptions } from "./ui/conversation-render.js";
+import type { CodePreviewSettings } from "./ui/code-preview.js";
 import { installFabricEscapeHalt } from "./ui/escape-halt.js";
 import { installFabricShellHangKeys } from "./ui/shell-hang-keys.js";
 import { FabricToolDisplayController } from "./ui/tool-display.js";
@@ -111,6 +113,7 @@ import { registerHandoffCompletionRenderer } from "./ui/handoff-completion.js";
 import { FabricTerminalTitle, installTerminalTitle } from "./ui/terminal-title.js";
 import { boundModelOutput, outputFormatBudget } from "./output-budget.js";
 import { formatFabricValue } from "./ui/structured.js";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureLoadedFileIdentity } from "./build-identity.js";
@@ -119,6 +122,89 @@ import { installFabricCrashGuard } from "./core/crash-guard.js";
 export const FABRIC_MANAGED_HOST_VERSION = 2;
 export type { FabricManagedHostOptions } from "./managed-host.js";
 import type { FabricManagedHostOptions } from "./managed-host.js";
+
+const createLazyFabricUi = (
+  state: FabricState,
+  codePreviewSettings: CodePreviewSettings,
+  conversationRenderers: FabricConversationTranscriptRendererOptions,
+): FabricUiControllerType => {
+  let loaded: FabricUiControllerType | undefined;
+  let pending: Promise<FabricUiControllerType> | undefined;
+  let stopped = false;
+  const load = (): Promise<FabricUiControllerType> => {
+    if (loaded) return Promise.resolve(loaded);
+    return (pending ??= import("./ui/controller.js").then(({ FabricUiController }) => {
+      const instance = new FabricUiController(state, codePreviewSettings, conversationRenderers);
+      loaded = instance;
+      return instance;
+    }));
+  };
+  return {
+    get ownsInput() {
+      return loaded?.ownsInput ?? false;
+    },
+    start(context: ExtensionContext) {
+      stopped = false;
+      if (!state.config.ui.enabled || context.mode !== "tui") {
+        loaded?.stop();
+        return;
+      }
+      void load().then((ui) => {
+        if (!stopped) ui.start(context);
+      });
+    },
+    stop() {
+      stopped = true;
+      loaded?.stop();
+    },
+    focusWidget(context: ExtensionContext) {
+      stopped = false;
+      void load().then((ui) => {
+        if (!stopped) ui.focusWidget(context);
+      });
+    },
+    openDashboard(context: ExtensionContext) {
+      stopped = false;
+      return load().then((ui) => ui.openDashboard(context));
+    },
+    openConversation(context: ExtensionContext, target?: string) {
+      stopped = false;
+      return load().then((ui) => ui.openConversation(context, target));
+    },
+    openTasks(context: ExtensionContext, id?: string) {
+      stopped = false;
+      return load().then((ui) => ui.openTasks(context, id));
+    },
+    snapshot() {
+      if (loaded) return loaded.snapshot();
+      const now = Date.now();
+      return {
+        now,
+        runs: [],
+        main: {
+          id: "main",
+          name: "Main",
+          kind: "main",
+          status: "idle",
+          runner: "pi",
+          transport: "host",
+          cwd: process.cwd(),
+          startedAt: now,
+          updatedAt: now,
+          pendingMessages: false,
+          local: true,
+        },
+        peers: [],
+        agents: [],
+        actors: [],
+        componentGraph: { components: [], edges: [], cycles: [] },
+        globalActors: [],
+        state: [],
+        events: [],
+      };
+    },
+  } as unknown as FabricUiControllerType;
+};
 
 // Pi 1.2 also fires before_agent_start for a run that a custom message starts
 // (pi.sendMessage(..., { triggerTurn: true }) while idle). That event carries
@@ -290,7 +376,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   );
   const pendingHandoffs = new Map<string, PendingFabricHandoff>();
   const toolOwnership = new FabricToolOwnership(pi);
-  const fabricUi = new FabricUiController(state, codePreviewSettings, {
+  const fabricUi = createLazyFabricUi(state, codePreviewSettings, {
     getToolDefinition: (name) => name === "fabric_exec" ? fabricTool : capturedTools.get(name)?.definition,
     get markdownTransformers() { return capturedTools.runner?.getMarkdownTransformers(); },
     getMessageRenderer: (type) => capturedTools.runner?.getMessageRenderer(type),
@@ -1027,6 +1113,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     if (interrupted) state.compact.cancel();
     const settledInPlace = await settleInPlacePrewalk(state.prewalk, pi, context, {
       compactOnReturn: !interrupted && state.config.prewalk.compactOnReturn,
+      ...(state.config.prewalk.compactOnReturnMinTokens !== undefined
+        ? { compactOnReturnMinTokens: state.config.prewalk.compactOnReturnMinTokens }
+        : {}),
       compact: state.compact,
     });
     if (!settledInPlace && state.prewalk.settleTask(sessionId)) {
@@ -1077,7 +1166,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
 
   // Pi 0.80.6 intentionally ignores `isError` returned by custom-tool
   // execute(). Repair the finalized outer result through official middleware.
-  pi.on("tool_result", (event) => fabricToolLifecycle.toolResult(event));
+  pi.on("tool_result", (event) => {
+    if (state.bootstrapped && event.toolName !== "fabric_exec") {
+      directToolApproval.observeToolResult(event);
+    }
+    return fabricToolLifecycle.toolResult(event);
+  });
 
   pi.on("tool_result", (event, context) => {
     if (event.toolName !== "read" || event.isError) return undefined;
@@ -1280,11 +1374,12 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     unsubscribeExtractiveConfig();
   });
   pi.on("before_agent_start", async (event, context) => {
+    const prompt = userPromptText(event);
+    if (prompt !== undefined) state.sessionApprovals.clearTaint();
     if (!extractiveConfig()?.enabled) { invalidateExtractive(true); return; }
     // A custom message has no prompt to rank against, and the view anchors
     // before the last user message, which here is an earlier turn. Drop any
     // prepared view but keep the annotation cache for the next user run.
-    const prompt = userPromptText(event);
     if (prompt === undefined) { invalidateExtractive(); return; }
     const epoch = ++extractiveEpoch;
     const sessionId = context.sessionManager.getSessionId();
@@ -1315,7 +1410,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       state.initialized && state.prewalk.planRequired(sessionId),
     );
     let changed = continuation.changed || planning.changed;
-    const messages = planning.messages.map((message) => {
+    let messages = planning.messages.map((message) => {
       if (message.role !== "user") return message;
       if (typeof message.content === "string") {
         const content = expandSkillDirMarkersInSkillBlock(message.content);
@@ -1334,6 +1429,18 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       });
       return messageChanged ? { ...message, content } : message;
     });
+    const branch = context.sessionManager.getBranch();
+    const hasFoldEntries = branch.some(
+      (entry) => entry.type === "custom" && entry.customType === "pi-fabric-context-fold",
+    );
+    if (hasFoldEntries) {
+      const { applyCompactionFolds, readCompactionFolds } = await import("./compaction/fold.js");
+      const folded = applyCompactionFolds(messages, readCompactionFolds(branch));
+      if (folded !== messages) {
+        messages = folded;
+        changed = true;
+      }
+    }
     const repairOrphans = (state.bootstrapped ? state.config : DEFAULT_FABRIC_CONFIG).compaction.repairOrphans;
     if (!repairOrphans) return changed ? { messages } : undefined;
     // Identity-preserving: a defect-free list comes back unchanged.
@@ -1351,6 +1458,40 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // prompt options. Keep the older conversation prefix and raw work intact.
     const projected = extractiveHistory?.inject(context, messages) ?? messages;
     return projected !== messages || messages.length !== event.messages.length ? { messages: projected } : undefined;
+  });
+
+  const OBSERVATIONS_CUSTOM_TYPE = "fabric-memory-observations";
+  pi.on("context", async (event, context) => {
+    const messages = event.messages.filter(
+      (message) => !(message.role === "custom" && message.customType === OBSERVATIONS_CUSTOM_TYPE),
+    );
+    const hadPrior = messages.length !== event.messages.length;
+    const cwd = context.cwd;
+    const agentDir = resolveAgentDir();
+    const hasObservations =
+      fs.existsSync(path.join(cwd, ".pi", "fabric", "observations.jsonl")) ||
+      fs.existsSync(path.join(agentDir, "fabric", "observations.jsonl"));
+    if (!hasObservations) return hadPrior ? { messages } : undefined;
+    const { formatObservationsForPrompt } = await import("./memory/observations.js");
+    const formatted = formatObservationsForPrompt({ agentDir, cwd });
+    if (!formatted) return hadPrior ? { messages } : undefined;
+    let userIndex = messages.length - 1;
+    while (userIndex >= 0 && messages[userIndex]!.role !== "user") userIndex -= 1;
+    const insertAt = userIndex >= 0 ? userIndex : 0;
+    const injected = {
+      role: "custom" as const,
+      customType: OBSERVATIONS_CUSTOM_TYPE,
+      content: formatted,
+      display: false,
+      timestamp: 0,
+    };
+    return {
+      messages: [
+        ...messages.slice(0, insertAt),
+        injected as unknown as (typeof messages)[number],
+        ...messages.slice(insertAt),
+      ],
+    };
   });
   // Prompt guidance builders load at the first agent start, not while registering.
   let promptGuidance: Promise<typeof import("./core/prompt-guidance.js")> | undefined;

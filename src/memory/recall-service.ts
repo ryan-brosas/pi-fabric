@@ -252,7 +252,7 @@ export async function processMemoryRecall(
     cache.forgetRecallContinuation(cached);
   }
 
-  if (hydrate && refs[0]) {
+  if (hydrate && refs[0] && (expectedSourceHash !== undefined || expectedLineageFingerprint !== undefined)) {
     const state = plan.stateFor(refs[0]);
     const lineage = plan.lineageFor(refs[0], branches);
     const sourceChanged = expectedSourceHash !== undefined &&
@@ -312,7 +312,94 @@ export async function processMemoryRecall(
       timeoutMs: context.config.regexTimeoutMs ?? DEFAULT_REGEX_TIMEOUT_MS,
     },
   };
-  const result = await searchMemoryIndex(index.shards, index.digests, searchQuery);
+  let result = await searchMemoryIndex(index.shards, index.digests, searchQuery);
+  if (
+    context.config.fts === true &&
+    !sourceId &&
+    query &&
+    queryMode !== "regex" &&
+    index.shards.length > 0 &&
+    result.segments.length > 0
+  ) {
+    const ftsModule = await import("./sqlite-fts.js");
+    const fts = await ftsModule.acquirePooledMemoryFtsIndex(options.indexDir);
+    if (fts) {
+      fts.syncShards(index.shards);
+      const ftsHits = fts.search(
+        query,
+        Math.max(50, (offset ?? 0) + pageSize * 3),
+        queryMode === "phrase" ? "all" : queryMatch,
+        {
+          ...(role !== undefined ? { role } : {}),
+          ...(tool !== undefined ? { tool } : {}),
+          ...(ref !== undefined ? { ref } : {}),
+          sessionFiles: index.shards.map((shard) => shard.sessionFile),
+        },
+      );
+      if (ftsHits.length > 0) {
+        const segmentKey = (seg: (typeof result.segments)[number]): string =>
+          `${seg.sessionFile}\0${seg.entryRange.first}..${seg.entryRange.last}`;
+        const byFile = new Map<string, Array<(typeof result.segments)[number]>>();
+        for (const segment of result.segments) {
+          const list = byFile.get(segment.sessionFile) ?? [];
+          list.push(segment);
+          byFile.set(segment.sessionFile, list);
+        }
+        const bm25List = result.segments.map((segment) => ({
+          key: segmentKey(segment),
+          item: segment,
+        }));
+        const ftsList: Array<{ key: string; item: (typeof result.segments)[number] }> = [];
+        for (const hit of ftsHits) {
+          const candidates = byFile.get(hit.sessionFile);
+          if (!candidates) continue;
+          const matched = candidates.find(
+            (segment) =>
+              hit.entryIndex >= segment.entryRange.first &&
+              hit.entryIndex <= segment.entryRange.last,
+          );
+          if (matched) ftsList.push({ key: segmentKey(matched), item: matched });
+        }
+        if (ftsList.length > 0) {
+          const fused = ftsModule.fuseRrfRankings([bm25List, ftsList]);
+          const fusedScore = new Map(fused.map((entry) => [entry.key, entry.score]));
+          const maxFusedScore = fused[0]?.score || 1;
+          const reScoredSegments = fused.map((entry) => ({
+            ...entry.item,
+            score: Number((entry.item.score + (entry.score / maxFusedScore) * 10).toFixed(6)),
+          }));
+          const reScoredByKey = new Map(
+            reScoredSegments.map((segment) => [segmentKey(segment), segment]),
+          );
+          const fusedItems = [
+            ...reScoredSegments.map((segment) => ({ kind: "entry" as const, segment })),
+            ...result.digestHits.map((digest) => ({ kind: "digest" as const, digest })),
+          ].sort((left, right) => {
+            const leftFused = left.kind === "entry"
+              ? fusedScore.get(segmentKey(left.segment)) ?? 0
+              : 0;
+            const rightFused = right.kind === "entry"
+              ? fusedScore.get(segmentKey(right.segment)) ?? 0
+              : 0;
+            if (left.kind === "entry" && right.kind === "entry" && rightFused !== leftFused) {
+              return rightFused - leftFused;
+            }
+            const leftScore = left.kind === "entry" ? left.segment.score : left.digest.score;
+            const rightScore = right.kind === "entry" ? right.segment.score : right.digest.score;
+            return rightScore - leftScore;
+          });
+          result = {
+            ...result,
+            segments: fusedItems
+              .filter((item): item is { kind: "entry"; segment: (typeof result.segments)[number] } =>
+                item.kind === "entry")
+              .map((item) => reScoredByKey.get(segmentKey(item.segment)) ?? item.segment),
+            items: fusedItems,
+          };
+        }
+      }
+    }
+  }
   const coverage = {
     ...index.coverage,
     complete: index.coverage.complete && result.queryCoverage.complete,

@@ -4,9 +4,9 @@
 //   2. parseDirectExecCommand: simple argv commands with zero shell syntax or
 //      builtins that can bypass `/bin/bash` via the C11 posix_spawn forwarder.
 
-// Any shell metacharacter, quote, glob, redirection, subshell, expansion, or
-// line break disqualifies a command from both fast paths (fail closed to bash).
-const SHELL_META_RE = /[;|&`$><\n\r()\\{}*?~'"!=\[\]]/;
+// Unquoted/direct-exec paths still reject all shell metacharacters & quotes.
+// Safe read-only bash allows literal quoted args (without metacharacters) and `--flag=value`.
+const SAFE_BASH_META_RE = /[;|&`$><\n\r()\\{}*?~!\[\]]/;
 const DIRECT_SHELL_META_RE = /[;|&`$><\n\r()\\{}*?~'"!\[\]]/;
 
 const SAFE_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
@@ -39,6 +39,9 @@ const UNSAFE_GIT_FLAGS: ReadonlySet<string> = new Set([
   "--set-upstream-to",
   "--unset-upstream",
   "--track",
+  "--ext-diff",
+  "--textconv",
+  "-O",
 ]);
 
 const SAFE_GIT_BRANCH_FLAGS: ReadonlySet<string> = new Set([
@@ -140,6 +143,53 @@ export interface ParsedSafeReadOnlyBash {
 }
 
 /**
+ * Tokenize a safe read-only command supporting single/double quoted literal
+ * substrings (still rejecting all shell metacharacters even inside quotes)
+ * and `--flag=value` options. Rejects env prefixes like `FOO=1 cmd`.
+ */
+const tokenizeSafeReadOnlyCommand = (command: string): string[] | undefined => {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.length > 2_048 || SAFE_BASH_META_RE.test(trimmed)) return undefined;
+  const argv: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        argv.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "#" && !inToken) return undefined;
+    current += ch;
+    inToken = true;
+  }
+  if (quote) return undefined;
+  if (inToken) argv.push(current);
+  if (argv.length === 0 || argv.length > 120) return undefined;
+  const bin = argv[0]!;
+  if (!bin || bin.includes("=") || bin.includes("'") || bin.includes('"')) return undefined;
+  return argv;
+};
+
+/**
  * Parse a `pi.bash` command that is guaranteed read-only and free of shell
  * syntax, config injection, or output redirection. Returns undefined for any
  * ambiguous or potentially mutating command.
@@ -148,10 +198,9 @@ export const parseSafeReadOnlyBashCommand = (
   command: unknown,
 ): ParsedSafeReadOnlyBash | undefined => {
   if (typeof command !== "string") return undefined;
-  const trimmed = command.trim();
-  if (!trimmed || trimmed.length > 2_048 || SHELL_META_RE.test(trimmed)) return undefined;
-  const argv = trimmed.split(/\s+/);
-  const bin = argv[0];
+  const argv = tokenizeSafeReadOnlyCommand(command);
+  if (!argv) return undefined;
+  const bin = argv[0]!;
   if (!bin) return undefined;
   if (bin === "git") {
     const sub = argv[1];

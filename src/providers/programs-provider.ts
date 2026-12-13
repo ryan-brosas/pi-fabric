@@ -16,7 +16,10 @@ import {
   programInputError,
   programRef,
   type FabricProgramKernel,
+  type FabricProgramRecord,
+  type FabricProgramSaveInput,
   type FabricProgramStatus,
+  type FabricProgramSummary,
   type ProgramStore,
 } from "../programs/store.js";
 import { actionArgNormalizer } from "./arg-normalization.js";
@@ -43,6 +46,7 @@ const descriptors: FabricActionDescriptor[] = [
         jevProgram: { type: "object" },
         description: { type: "string", maxLength: MAX_PROGRAM_DESCRIPTION_CHARS },
         inputSchema: { type: "object" },
+        scope: { type: "string", enum: ["project", "global"] },
       },
     },
     risk: "write",
@@ -58,6 +62,7 @@ const descriptors: FabricActionDescriptor[] = [
       properties: {
         name: { type: "string", minLength: 1, maxLength: MAX_PROGRAM_NAME_CHARS },
         status: { type: "string", enum: ["candidate", "promoted", "retired"] },
+        scope: { type: "string", enum: ["project", "global"] },
       },
     },
     risk: "read",
@@ -105,7 +110,22 @@ export class ProgramsProvider implements FabricProvider {
     readonly store: ProgramStore,
     readonly defaultKernel: () => FabricProgramKernel,
     readonly nestedRunner: (parentToolCallId: string) => FabricNestedProgramRunner | undefined,
+    readonly globalStore?: ProgramStore,
   ) {}
+
+  async #resolveAcrossStores(
+    ref: unknown,
+    options?: { requirePromoted?: boolean },
+  ): Promise<FabricProgramRecord> {
+    try {
+      return await this.store.resolve(ref, options);
+    } catch (error) {
+      if (!this.globalStore) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.startsWith("Unknown program:")) throw error;
+      return this.globalStore.resolve(ref, options);
+    }
+  }
 
   async list(request: FabricProviderListRequest): Promise<FabricActionDescriptor[]> {
     const query = request.query?.toLowerCase();
@@ -127,17 +147,40 @@ export class ProgramsProvider implements FabricProvider {
     if (error) throw new Error(`Invalid programs.${name} arguments: ${error}`);
     switch (name) {
       case "save": {
-        const { record, created } = await this.store.save(args, this.defaultKernel());
+        const { scope, ...saveInput } = args;
+        let targetStore = this.store;
+        if (scope === "global") {
+          if (!this.globalStore) {
+            throw new Error("Global programs store is not configured in this host");
+          }
+          targetStore = this.globalStore;
+        }
+        const { record, created } = await targetStore.save(saveInput as FabricProgramSaveInput, this.defaultKernel());
         if (created) context.activity?.({ type: "progress", message: `Program saved: ${programRef(record)}` });
         return { ref: programRef(record), digest: record.digest };
       }
-      case "list":
-        return this.store.list({
+      case "list": {
+        const filter = {
           ...(typeof args.name === "string" ? { name: args.name } : {}),
           ...(typeof args.status === "string" ? { status: args.status as FabricProgramStatus } : {}),
-        });
+        };
+        if (args.scope === "global") {
+          return this.globalStore ? this.globalStore.list(filter) : [];
+        }
+        if (args.scope === "project" || !this.globalStore) {
+          return this.store.list(filter);
+        }
+        const projectItems = await this.store.list(filter);
+        const globalItems = await this.globalStore.list(filter);
+        const seen = new Set(projectItems.map((item) => item.ref));
+        const merged: FabricProgramSummary[] = [...projectItems];
+        for (const item of globalItems) {
+          if (!seen.has(item.ref)) merged.push(item);
+        }
+        return merged.sort((left, right) => left.name.localeCompare(right.name) || right.createdAt - left.createdAt);
+      }
       case "get": {
-        const record = await this.store.resolve(args.ref);
+        const record = await this.#resolveAcrossStores(args.ref);
         return { ref: programRef(record), ...record };
       }
       case "run":
@@ -161,7 +204,7 @@ export class ProgramsProvider implements FabricProvider {
       }
       return runner.run({ program: label, code: programSourceWithInput(caller.code, "typescript", input) }, context.signal);
     }
-    const record = await this.store.resolve(args.ref, { requirePromoted: args.requirePromoted === true });
+    const record = await this.#resolveAcrossStores(args.ref, { requirePromoted: args.requirePromoted === true });
     const label = programRef(record, true);
     if (record.status === "retired") throw new Error(`Program ${label} is retired; a user can promote it again with /fabric programs promote`);
     const input = normalizeProgramInput(args.input);

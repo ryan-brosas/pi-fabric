@@ -404,4 +404,85 @@ describe("pi-fabric CLI regressions", () => {
     await vi.waitFor(async () => expect(await statusOf()).not.toBe("waiting"), { timeout: 10_000 });
     expect(fs.existsSync(targetFile)).toBe(false);
   });
+
+  it("exposes daemon status Factory line and daemon gc/jobs/schedules/actors CLI subcommands", async () => {
+    const root = makeTempDir("pf-cli-factory-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "cli-test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(Array.from({ length: 10 }, () => () => fauxAssistantMessage("ok")));
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "cli-test",
+          name: "CLI Test",
+          key: "offline/cli-test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "cli-test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir });
+    if (!client) throw new Error("Failed to connect to test daemon");
+    cleanups.push(() => client.close());
+
+    const job = await client.factoryEnqueueJob({ prompt: "cli-job", cwd: workDir });
+    const sched = await client.factoryUpsertSchedule({
+      name: "cli-sched",
+      kind: "interval",
+      intervalMs: 60_000,
+      payload: { prompt: "tick" },
+      cwd: workDir,
+    });
+    const actor = await client.factoryUpsertActor({
+      name: "cli-actor",
+      cwd: workDir,
+      definition: { instructions: "Help.", topics: ["build.*"] },
+    });
+
+    const pathFlags = ["--agent-dir", agentDir, "--runtime-dir", runtimeDir, "--state-dir", stateDir];
+    const textStatus = await runCliProcess(["daemon", "status", ...pathFlags]);
+    expect(textStatus.code, textStatus.stderr).toBe(0);
+    expect(textStatus.stdout).toContain("Factory:");
+
+    const jobsRes = await runCliProcess(["daemon", "jobs", "--json", ...pathFlags]);
+    expect(jobsRes.code, jobsRes.stderr).toBe(0);
+    expect(JSON.parse(jobsRes.stdout).some((j: { id: string }) => j.id === job.id)).toBe(true);
+
+    const schedulesRes = await runCliProcess(["daemon", "schedules", "--json", ...pathFlags]);
+    expect(schedulesRes.code, schedulesRes.stderr).toBe(0);
+    expect(JSON.parse(schedulesRes.stdout).some((s: { id: string }) => s.id === sched.id)).toBe(true);
+
+    const actorsRes = await runCliProcess(["daemon", "actors", "--json", "--cwd", workDir, ...pathFlags]);
+    expect(actorsRes.code, actorsRes.stderr).toBe(0);
+    expect(JSON.parse(actorsRes.stdout).some((a: { id: string }) => a.id === actor.id)).toBe(true);
+
+    const gcRes = await runCliProcess(["daemon", "gc", "--dry-run", "--json", ...pathFlags]);
+    expect(gcRes.code, gcRes.stderr).toBe(0);
+    expect(JSON.parse(gcRes.stdout)).toMatchObject({ dryRun: true });
+  });
 });

@@ -918,6 +918,56 @@ describe("outer-boundary Prewalk", () => {
     expect(hostCompact).toHaveBeenCalledTimes(1);
   });
 
+  it("skips prewalk return compaction when context usage is below compactOnReturnMinTokens", async () => {
+    const controller = new PrewalkController();
+    controller.arm({ model: "anthropic/executor", sessionId: "session-1", task: "Implement the guard" });
+    const pending = claimHandoff(controller, execution(), "session-1", "json");
+    const ctx = context();
+    const ext = extension();
+
+    await runFabricHandoffAtBoundary(controller, unusedRunner(), ext.value, pending!, outerResult(), ctx.value);
+    const continuation = ext.sendMessage.mock.calls.find(
+      ([message]) => message.customType === "pi-fabric-prewalk-continue",
+    )?.[0] as { details: { continuationId: string } };
+    controller.acceptContinuation("session-1", continuation.details.continuationId);
+    ctx.value.model = ctx.target as typeof ctx.value.model;
+
+    const compact = new CompactController();
+    const hostCompact = vi.fn<ExtensionContext["compact"]>((options) => {
+      options?.onComplete?.({ summary: "compacted", firstKeptEntryId: "kept", tokensBefore: 30_000 });
+    });
+    ctx.value.compact = hostCompact;
+    (ctx.value as unknown as { getContextUsage: () => { tokens: number } }).getContextUsage = () => ({ tokens: 4_000 });
+
+    expect(
+      await settleInPlacePrewalk(controller, ext.value, ctx.value, {
+        compact,
+        compactOnReturnMinTokens: 10_000,
+      }),
+    ).toBe(true);
+    expect(hostCompact).not.toHaveBeenCalled();
+
+    // Now test at/above threshold: compaction runs.
+    controller.arm({ model: "anthropic/executor", sessionId: "session-1", task: "Second run" });
+    const pending2 = claimHandoff(controller, execution(), "session-1", "json");
+    await runFabricHandoffAtBoundary(controller, unusedRunner(), ext.value, pending2!, outerResult(), ctx.value);
+    const continuations = ext.sendMessage.mock.calls.filter(
+      ([message]) => message.customType === "pi-fabric-prewalk-continue",
+    );
+    const cont2 = continuations.at(-1)?.[0] as { details: { continuationId: string } };
+    controller.acceptContinuation("session-1", cont2.details.continuationId);
+    ctx.value.model = ctx.target as typeof ctx.value.model;
+    (ctx.value as unknown as { getContextUsage: () => { tokens: number } }).getContextUsage = () => ({ tokens: 12_000 });
+
+    expect(
+      await settleInPlacePrewalk(controller, ext.value, ctx.value, {
+        compact,
+        compactOnReturnMinTokens: 10_000,
+      }),
+    ).toBe(true);
+    expect(hostCompact).toHaveBeenCalledTimes(1);
+  });
+
   it("restores Main without compacting when compactOnReturn is disabled", async () => {
     const controller = new PrewalkController();
     controller.arm({

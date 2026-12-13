@@ -149,6 +149,30 @@ const checkedCarryArguments = (args: Record<string, unknown>): CompactionCarryUp
 
 
 
+const foldSchema = Type.Object({
+  start: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: "Inclusive start message index to fold",
+  })),
+  end: Type.Optional(Type.Integer({
+    minimum: 0,
+    description: "Inclusive end message index to fold (>= start)",
+  })),
+  summary: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 2048,
+    description: "Concise summary replacing the folded range",
+  })),
+  restore: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 64,
+    description: "Existing fold id to restore",
+  })),
+  clear: Type.Optional(Type.Boolean({
+    description: "Clear all recorded folds when true",
+  })),
+}, { additionalProperties: false });
+
 const descriptors: FabricActionDescriptor[] = [
   {
     name: "request",
@@ -181,6 +205,13 @@ const descriptors: FabricActionDescriptor[] = [
     risk: "write",
   },
   {
+    name: "fold",
+    description:
+      "List, create, restore, or clear reversible `<acp>mNNNNN-mMMMMM</acp>` message-range folds persisted in the session branch. No arguments lists current folds.",
+    inputSchema: foldSchema as unknown as Record<string, unknown>,
+    risk: "write",
+  },
+  {
     name: "cancel",
     description: "Clear a pending compaction intent before the host commits it",
     inputSchema: emptySchema,
@@ -200,10 +231,12 @@ type CompactionConfig = FabricConfig["compaction"];
 export interface CompactProviderOptions {
   /** Live compaction config (bands, output reserve, thresholds). */
   config?: () => CompactionConfig;
-  /** Session custom-entry writer (`pi.appendEntry`); required for carry updates. */
-  appendEntry?: (customType: string, data: CompactionCarryEntryData) => void;
+  /** Session custom-entry writer (`pi.appendEntry`); required for carry and fold updates. */
+  appendEntry?: (customType: string, data: CompactionCarryEntryData | Record<string, unknown>) => void;
   /** The extension holding the compaction owner claim, if any. */
   owner?: () => ActiveCompactionOwner | undefined;
+  /** Optional caller identity stamped on newly created compaction folds. */
+  foldOwner?: () => string | undefined;
 }
 
 // Owner handler results cross into program results: JSON only, bounded.
@@ -311,6 +344,56 @@ export class CompactProvider implements FabricProvider {
     return { items };
   }
 
+  async #fold(
+    args: Record<string, unknown>,
+    context: FabricInvocationContext,
+  ): Promise<unknown> {
+    const allowedKeys = new Set(["start", "end", "summary", "restore", "clear"]);
+    for (const key of Object.keys(args)) {
+      if (!allowedKeys.has(key)) throw new Error(`Invalid compact.fold arguments: unknown field ${key}`);
+    }
+    const branch = branchOf(context);
+    const {
+      COMPACTION_FOLD_ENTRY_TYPE,
+      mutateCompactionFolds,
+      readCompactionFoldLedger,
+    } = await import("../compaction/fold.js");
+    const ledger = branch ? readCompactionFoldLedger(branch) : { folds: [], maxId: 0 };
+    const observedOwner = ownerFromContext(context.extensionContext);
+    const owner = this.options.foldOwner?.() ?? (observedOwner !== "none" ? observedOwner : undefined);
+    const result = mutateCompactionFolds(ledger.folds, args, {
+      prevMaxId: ledger.maxId,
+      ...(owner ? { owner } : {}),
+    });
+    if (!result.mutated && result.restored === undefined && result.cleared === undefined) {
+      return { folds: result.folds };
+    }
+    if (result.mutated) {
+      if (!branch || !this.options.appendEntry) {
+        throw new Error("compact.fold cannot persist: no host session is available");
+      }
+      this.options.appendEntry(COMPACTION_FOLD_ENTRY_TYPE, {
+        version: 1,
+        folds: result.folds,
+        ...(result.nextId !== undefined ? { nextId: result.nextId } : {}),
+      });
+      context.activity?.({
+        type: "progress",
+        message: result.fold
+          ? `Compaction fold ${result.fold.id} recorded ([${result.fold.start}..${result.fold.end}])`
+          : result.restored
+            ? `Compaction fold ${result.restored.id} restored`
+            : "Compaction folds cleared",
+      });
+    }
+    return {
+      folds: result.folds,
+      ...(result.fold ? { fold: result.fold } : {}),
+      ...(result.restored ? { restored: result.restored } : {}),
+      ...(result.cleared !== undefined ? { cleared: result.cleared } : {}),
+    };
+  }
+
   async list(
     request: FabricProviderListRequest,
     _context: FabricInvocationContext,
@@ -378,6 +461,8 @@ export class CompactProvider implements FabricProvider {
         return compactionPressure(context.extensionContext, this.#config());
       case "carry":
         return this.#carry(checkedCarryArguments(args), context);
+      case "fold":
+        return this.#fold(args, context);
       case "cancel":
         this.controller.cancel();
         context.activity?.({ type: "progress", message: "Compaction request cancelled" });
@@ -549,6 +634,8 @@ export class CompactProvider implements FabricProvider {
           ...(result !== undefined ? { result } : {}),
         };
       }
+      case "fold":
+        throw unsupported("fold");
       default:
         throw new Error(`Unknown compact action: ${actionName}`);
     }

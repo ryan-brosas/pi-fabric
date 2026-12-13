@@ -28,6 +28,8 @@ const PREWALK_RETURN_COMPACTION_INSTRUCTIONS = [
 export interface InPlacePrewalkSettleOptions {
   // Enabled by default when a compact controller is provided.
   compactOnReturn?: boolean;
+  // Minimum context token usage required to run prewalk return compaction.
+  compactOnReturnMinTokens?: number;
   compact?: {
     request(intent: CompactRequestIntent): unknown;
     maybeCommit(context: ExtensionContext): Promise<void>;
@@ -155,11 +157,23 @@ export const settleInPlacePrewalk = async (
     // intent (e.g. requested by the model) wins over ours. The commit is
     // best-effort; the controller records failures without throwing.
     if (!options.compact.status?.().pending) {
-      options.compact.request({
-        reason: "in-place prewalk return",
-        instructions: PREWALK_RETURN_COMPACTION_INSTRUCTIONS,
-        requestedBy: "prewalk",
-      });
+      const minTokens = options.compactOnReturnMinTokens;
+      const usageTokens = minTokens !== undefined && minTokens > 0
+        ? context.getContextUsage?.()?.tokens
+        : undefined;
+      const meetsThreshold =
+        minTokens === undefined ||
+        minTokens <= 0 ||
+        (typeof usageTokens === "number" &&
+          Number.isFinite(usageTokens) &&
+          usageTokens >= minTokens);
+      if (meetsThreshold) {
+        options.compact.request({
+          reason: "in-place prewalk return",
+          instructions: PREWALK_RETURN_COMPACTION_INSTRUCTIONS,
+          requestedBy: "prewalk",
+        });
+      }
     }
     await options.compact.maybeCommit(context);
   }

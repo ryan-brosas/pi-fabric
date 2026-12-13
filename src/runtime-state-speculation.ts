@@ -19,7 +19,12 @@ export interface RuntimeStateSpeculationHooks {
   /** Called once when a `fabric_exec` tool call begins streaming to pre-warm runtime/compiler. */
   onFabricExecStart?(toolCallId: string, context: ExtensionContext): void;
   /** Called when a `fabric_exec` tool call finishes streaming to pre-compile before `message_end`. */
-  onFabricExecEnd?(toolCallId: string, code: string, context: ExtensionContext): void;
+  onFabricExecEnd?(
+    toolCallId: string,
+    code: string,
+    context: ExtensionContext,
+    strings?: Record<string, string>,
+  ): void;
   /** Optional direct-tool eligibility callback for non-`fabric_exec` read calls at `toolcall_end`. */
   allowDirectTool?(ref: string, args: Record<string, unknown>): boolean;
 }
@@ -80,9 +85,9 @@ export class RuntimeStateSpeculation {
           this.hooks.onFabricExecStart?.(toolCallId, extensionContext);
         }
       },
-      onFabricExecEnd: (toolCallId, code, extensionContext) => {
+      onFabricExecEnd: (toolCallId, code, extensionContext, strings) => {
         if (this.readConfig()?.prewarm !== false) {
-          this.hooks.onFabricExecEnd?.(toolCallId, code, extensionContext);
+          this.hooks.onFabricExecEnd?.(toolCallId, code, extensionContext, strings);
         }
       },
       onDirectToolCallEnd: (toolCallId, toolName, args, extensionContext) => {

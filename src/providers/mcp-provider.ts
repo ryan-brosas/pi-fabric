@@ -14,6 +14,7 @@ import type {
   FabricToolAnnotations,
 } from "../protocol.js";
 import { sanitizeMcpRefPart } from "../ref-names.js";
+import { scoreActionSearchCorpus } from "../core/action-registry.js";
 import {
   hashServerDefinition,
   MCP_DESCRIPTOR_CACHE_VERSION,
@@ -41,8 +42,31 @@ const emptyObjectSchema = {
 const managementDescriptors: FabricActionDescriptor[] = [
   {
     name: "$servers",
-    description: "List MCP servers discovered by mcporter",
-    inputSchema: emptyObjectSchema,
+    description: "List MCP servers discovered by mcporter, optionally including compact tool summaries",
+    inputSchema: {
+      type: "object",
+      properties: {
+        includeTools: { type: "boolean" },
+        query: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    risk: "read",
+    namespace: "management",
+  },
+  {
+    name: "$search",
+    description: "Search cached MCP tools offline using corpus-aware BM25 ranking without starting servers",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1 },
+        server: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
     risk: "read",
     namespace: "management",
   },
@@ -364,8 +388,26 @@ export class McpProvider implements FabricProvider {
     if (this.#source && actionName.startsWith("$")) {
       throw new Error("MCP management is unavailable for a hosted source");
     }
+    if (actionName === "$search") {
+      return this.#searchOffline(args);
+    }
     if (actionName === "$servers") {
+      if (args.includeTools !== undefined && typeof args.includeTools !== "boolean") {
+        throw new Error("Invalid mcp.$servers arguments: includeTools must be a boolean");
+      }
+      if (args.query !== undefined && typeof args.query !== "string") {
+        throw new Error("Invalid mcp.$servers arguments: query must be a string");
+      }
+      const includeTools = args.includeTools === true || typeof args.query === "string";
+      const toolQuery = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
+      const filterTools = (tools: ReadonlyArray<{ name: string; description?: string }>) =>
+        tools
+          .filter((tool) => !toolQuery || `${tool.name} ${tool.description ?? ""}`.toLowerCase().includes(toolQuery))
+          .map((tool) => ({ name: tool.name, description: tool.description ?? "" }));
       const runtime = await this.#getRuntime();
+      if (includeTools && this.#cacheOn && this.#servers.size === 0) {
+        await this.#hydrateCacheOffline();
+      }
       const servers = runtime.listServers().filter(server => !this.#native?.owns(server)).map((server) => {
         const definition = runtime.getDefinition(server);
         if (!this.#cacheOn) {
@@ -382,9 +424,19 @@ export class McpProvider implements FabricProvider {
           transport: definition.command.kind,
           tools: entry?.tools.length ?? 0,
           stale: entry === undefined || entry.stale,
+          ...(includeTools ? { toolSummaries: filterTools(entry?.tools ?? []) } : {}),
         };
       });
-      return [...servers, ...(this.#native?.serverInfo() ?? [])];
+      const nativeServers = (this.#native?.serverInfo() ?? []).map((info) => {
+        if (!includeTools) return info;
+        const descriptors = this.#native?.list({ namespace: info.name }) ?? [];
+        const toolSummaries = filterTools(descriptors.map((descriptor) => ({
+          name: descriptor.name.includes(".") ? descriptor.name.slice(descriptor.name.indexOf(".") + 1) : descriptor.name,
+          description: descriptor.description,
+        })));
+        return { ...info, toolSummaries };
+      });
+      return [...servers, ...nativeServers];
     }
     if (actionName === "$reload") {
       await this.#resetRuntime();
@@ -566,6 +618,112 @@ export class McpProvider implements FabricProvider {
         },
       );
     });
+  }
+
+  async #hydrateCacheOffline(): Promise<void> {
+    if (!this.#cacheOn || !this.#store || this.#servers.size > 0) return;
+    const snapshot = await this.#store.load().catch(() => undefined);
+    if (!snapshot) return;
+    for (const [name, raw] of Object.entries(snapshot.servers)) {
+      const parsed = parseCachedServer(raw);
+      if (parsed && !this.#native?.owns(name)) {
+        this.#servers.set(name, this.#toWorking(parsed, parsed.stale));
+      }
+    }
+  }
+
+  async #searchOffline(args: Record<string, unknown>): Promise<unknown> {
+    if (typeof args.query !== "string" || !args.query.trim()) {
+      throw new Error("Invalid mcp.$search arguments: query must be a non-empty string");
+    }
+    if (args.server !== undefined && typeof args.server !== "string") {
+      throw new Error("Invalid mcp.$search arguments: server must be a string");
+    }
+    const rawLimit = args.limit;
+    if (rawLimit !== undefined && (typeof rawLimit !== "number" || !Number.isSafeInteger(rawLimit) || rawLimit < 1)) {
+      throw new Error("Invalid mcp.$search arguments: limit must be a positive integer");
+    }
+    const limit = Math.min(100, rawLimit ?? 20);
+    const serverFilter = args.server?.trim();
+    const serverFilterNormalized = serverFilter ? sanitizeMcpRefPart(serverFilter) : undefined;
+
+    if (this.#cacheOn && this.#servers.size === 0) {
+      await this.#hydrateCacheOffline();
+    }
+
+    const candidates: Array<{
+      ref: string;
+      name: string;
+      description: string;
+      provider: string;
+      namespace?: string;
+      inputSchema: unknown;
+      server: string;
+      tool: string;
+      serverDescription: string;
+    }> = [];
+    const staleServers: string[] = [];
+
+    for (const [server, entry] of this.#servers) {
+      if (entry.stale) staleServers.push(server);
+      if (serverFilter && server !== serverFilter && sanitizeMcpRefPart(server) !== serverFilterNormalized) {
+        continue;
+      }
+      for (const tool of entry.tools) {
+        const descriptor = this.#toolDescriptor(server, tool);
+        candidates.push({
+          ref: `mcp.${descriptor.name}`,
+          name: descriptor.name,
+          description: descriptor.description,
+          provider: "mcp",
+          ...(descriptor.namespace !== undefined ? { namespace: descriptor.namespace } : {}),
+          inputSchema: descriptor.inputSchema,
+          server,
+          tool: tool.name,
+          serverDescription: entry.description ?? "",
+        });
+      }
+    }
+
+    for (const info of this.#native?.serverInfo() ?? []) {
+      if (serverFilter && info.name !== serverFilter && sanitizeMcpRefPart(info.name) !== serverFilterNormalized) {
+        continue;
+      }
+      for (const descriptor of this.#native?.list({ namespace: info.name }) ?? []) {
+        const dot = descriptor.name.indexOf(".");
+        const toolName = dot >= 0 ? descriptor.name.slice(dot + 1) : descriptor.name;
+        candidates.push({
+          ref: `mcp.${descriptor.name}`,
+          name: descriptor.name,
+          description: descriptor.description,
+          provider: "mcp",
+          ...(descriptor.namespace !== undefined ? { namespace: descriptor.namespace } : {}),
+          inputSchema: descriptor.inputSchema,
+          server: info.name,
+          tool: toolName,
+          serverDescription: "",
+        });
+      }
+    }
+
+    const ranked = scoreActionSearchCorpus(args.query, candidates, (item) => item.serverDescription)
+      .filter((entry) => entry.score > 0)
+      .sort((left, right) => right.score - left.score || left.action.ref.localeCompare(right.action.ref));
+
+    staleServers.sort();
+    return {
+      query: args.query,
+      total: ranked.length,
+      matches: ranked.slice(0, limit).map(({ action, score }) => ({
+        ref: action.ref,
+        server: action.server,
+        tool: action.tool,
+        description: action.description,
+        score: Math.round(score * 1_000) / 1_000,
+      })),
+      offline: true,
+      staleServers,
+    };
   }
 
   // Session-opening hydration: adopt the persisted descriptor cache. Never

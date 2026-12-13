@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { getAgentRunner, isFabricRunnerId } from "../agents/runner-registry.js";
 import type { FabricCapabilityRequirement } from "../components/types.js";
-import { writeJsonAtomic } from "../core/atomic-write.js";
-import type { FabricAgentTransport } from "../config.js";
+import {
+  formatShortLockOwner,
+  reapStaleShortLock,
+  releaseShortLock,
+  tryAcquireShortLock,
+  writeJsonAtomic,
+} from "../core/atomic-write.js";
+import type { FabricAgentTransport, FabricPythonRuntime } from "../config.js";
 import { isFabricThinking, type FabricThinking } from "../thinking.js";
 import { resolveActorDeliveryPolicy } from "./delivery-policy.js";
 import { ActorStoreReadError, readStoreJson } from "./store-read.js";
@@ -66,6 +73,69 @@ const atomicWrite = (filePath: string, value: unknown): void => {
   writeJsonAtomic(filePath, value, { space: 2 });
 };
 
+const GLOBAL_ACTOR_LOCK_TIMEOUT_MS = 5_000;
+const GLOBAL_ACTOR_STALE_LOCK_MS = 30_000;
+
+const waitSyncMs = (ms: number): void => {
+  if (typeof SharedArrayBuffer !== "function" || typeof Atomics?.wait !== "function") return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // SharedArrayBuffer/Atomics may be disabled; caller bounds the loop by wall-clock deadline.
+  }
+};
+
+const pidIsRunning = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const OPTIONAL_PATCH_KEYS = [
+  "residency",
+  "kernel",
+  "pythonRuntime",
+  "model",
+  "thinking",
+  "tools",
+  "transport",
+  "timeoutMs",
+  "extensions",
+  "requires",
+  "validWhile",
+] as const;
+
+const mergeActorRequestPatch = (
+  existing: GlobalActorDefinition,
+  patch: Partial<FabricActorRequest>,
+): FabricActorRequest => {
+  const merged: FabricActorRequest = {
+    name: patch.name ?? existing.name,
+    instructions: patch.instructions ?? existing.instructions,
+    events: patch.events ?? existing.events,
+    topics: patch.topics ?? existing.topics,
+    delivery: patch.delivery ?? existing.delivery,
+    responseMode: patch.responseMode ?? existing.responseMode,
+    triggerTurn: patch.triggerTurn ?? existing.triggerTurn,
+    coalesce: patch.coalesce ?? existing.coalesce,
+    runner: patch.runner ?? existing.runner,
+  };
+  const target = merged as unknown as Record<string, unknown>;
+  const patchObj = patch as Record<string, unknown>;
+  const existingObj = existing as unknown as Record<string, unknown>;
+  for (const key of OPTIONAL_PATCH_KEYS) {
+    const nextValue = patchObj[key] !== undefined ? patchObj[key] : existingObj[key];
+    if (nextValue !== undefined) target[key] = nextValue;
+  }
+  return merged;
+};
+
+const PYTHON_RUNTIMES = new Set<FabricPythonRuntime>(["cpython", "monty"]);
+
 const clone = <T>(value: T): T => structuredClone(value);
 
 /**
@@ -111,6 +181,7 @@ export class GlobalActorRegistry {
   readonly #actors = new Map<string, GlobalActorDefinition>();
   #unloaded: unknown[] = [];
   #loadError: ActorStoreReadError | undefined;
+  #loadedFingerprint: string | undefined;
   readonly #path: string;
   readonly #maxBytes: number;
 
@@ -143,15 +214,58 @@ export class GlobalActorRegistry {
    * definition.
    */
   create(def: FabricActorRequest, overwrite = false): GlobalActorDefinition {
-    this.#requireLoaded();
-    const validated = this.#validate(def);
-    const existing = [...this.#actors.values()].find((actor) => actor.name === validated.name);
-    if (existing) {
-      if (!overwrite) {
-        throw new Error(`A global actor named ${validated.name} already exists (${existing.id})`);
+    return this.#withLock(() => {
+      this.#reloadUnderLock();
+      const validated = this.#validate(def);
+      const existing = [...this.#actors.values()].find((actor) => actor.name === validated.name);
+      if (existing) {
+        if (!overwrite) {
+          throw new Error(`A global actor named ${validated.name} already exists (${existing.id})`);
+        }
+        // Store the new template whole. Spreading the old one would keep fields the
+        // new one omits (a kernel next to a non-Pi runner), which load rejects.
+        const updated: GlobalActorDefinition = {
+          ...validated,
+          id: existing.id,
+          createdAt: existing.createdAt,
+          updatedAt: Date.now(),
+        };
+        this.#actors.set(existing.id, updated);
+        this.#save();
+        return clone(updated);
       }
-      // Store the new template whole. Spreading the old one would keep fields the
-      // new one omits (a kernel next to a non-Pi runner), which load rejects.
+      const created: GlobalActorDefinition = {
+        ...validated,
+        id: randomUUID().replaceAll("-", ""),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      this.#actors.set(created.id, created);
+      this.#save();
+      return clone(created);
+    });
+  }
+
+  /**
+   * Apply a partial patch to a stored template (e.g. new instructions). Only
+   * the supplied fields are replaced; the rest are preserved. Re-validates any
+   * changed field.
+   */
+  update(idOrName: string, patch: Partial<FabricActorRequest>): GlobalActorDefinition {
+    return this.#withLock(() => {
+      this.#reloadUnderLock();
+      const existing = resolveDefinition(this.#actors, idOrName);
+      if (!existing) throw new Error(`Unknown global actor: ${idOrName}`);
+      const merged = mergeActorRequestPatch(existing, patch);
+      const validated = this.#validate(merged);
+      if (validated.name !== existing.name) {
+        const clash = [...this.#actors.values()].find(
+          (actor) => actor.id !== existing.id && actor.name === validated.name,
+        );
+        if (clash) {
+          throw new Error(`A global actor named ${validated.name} already exists (${clash.id})`);
+        }
+      }
       const updated: GlobalActorDefinition = {
         ...validated,
         id: existing.id,
@@ -161,91 +275,18 @@ export class GlobalActorRegistry {
       this.#actors.set(existing.id, updated);
       this.#save();
       return clone(updated);
-    }
-    const created: GlobalActorDefinition = {
-      ...validated,
-      id: randomUUID().replaceAll("-", ""),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    this.#actors.set(created.id, created);
-    this.#save();
-    return clone(created);
-  }
-
-  /**
-   * Apply a partial patch to a stored template (e.g. new instructions). Only
-   * the supplied fields are replaced; the rest are preserved. Re-validates any
-   * changed field.
-   */
-  update(idOrName: string, patch: Partial<FabricActorRequest>): GlobalActorDefinition {
-    this.#requireLoaded();
-    const existing = resolveDefinition(this.#actors, idOrName);
-    if (!existing) throw new Error(`Unknown global actor: ${idOrName}`);
-    const merged: FabricActorRequest = {
-      name: patch.name ?? existing.name,
-      instructions: patch.instructions ?? existing.instructions,
-      events: patch.events ?? existing.events,
-      topics: patch.topics ?? existing.topics,
-      delivery: patch.delivery ?? existing.delivery,
-      responseMode: patch.responseMode ?? existing.responseMode,
-      triggerTurn: patch.triggerTurn ?? existing.triggerTurn,
-      coalesce: patch.coalesce ?? existing.coalesce,
-      ...(patch.residency !== undefined
-        ? { residency: patch.residency }
-        : existing.residency
-          ? { residency: existing.residency }
-          : {}),
-      runner: patch.runner ?? existing.runner,
-      ...(patch.kernel !== undefined ? { kernel: patch.kernel } : existing.kernel ? { kernel: existing.kernel } : {}),
-      ...(patch.model !== undefined ? { model: patch.model } : existing.model ? { model: existing.model } : {}),
-      ...(patch.thinking !== undefined ? { thinking: patch.thinking } : existing.thinking ? { thinking: existing.thinking } : {}),
-      ...(patch.tools !== undefined ? { tools: patch.tools } : existing.tools ? { tools: existing.tools } : {}),
-      ...(patch.transport !== undefined ? { transport: patch.transport } : existing.transport ? { transport: existing.transport } : {}),
-      ...(patch.timeoutMs !== undefined ? { timeoutMs: patch.timeoutMs } : existing.timeoutMs ? { timeoutMs: existing.timeoutMs } : {}),
-      ...(patch.extensions !== undefined
-        ? { extensions: patch.extensions }
-        : typeof existing.extensions === "boolean"
-          ? { extensions: existing.extensions }
-          : {}),
-      ...(patch.requires !== undefined
-        ? { requires: patch.requires }
-        : existing.requires
-          ? { requires: existing.requires }
-          : {}),
-      ...(patch.validWhile !== undefined
-        ? { validWhile: patch.validWhile }
-        : existing.validWhile
-          ? { validWhile: existing.validWhile }
-          : {}),
-    };
-    const validated = this.#validate(merged);
-    if (validated.name !== existing.name) {
-      const clash = [...this.#actors.values()].find(
-        (actor) => actor.id !== existing.id && actor.name === validated.name,
-      );
-      if (clash) {
-        throw new Error(`A global actor named ${validated.name} already exists (${clash.id})`);
-      }
-    }
-    const updated: GlobalActorDefinition = {
-      ...validated,
-      id: existing.id,
-      createdAt: existing.createdAt,
-      updatedAt: Date.now(),
-    };
-    this.#actors.set(existing.id, updated);
-    this.#save();
-    return clone(updated);
+    });
   }
 
   remove(idOrName: string): { removed: boolean } {
-    this.#requireLoaded();
-    const existing = resolveDefinition(this.#actors, idOrName);
-    if (!existing) return { removed: false };
-    this.#actors.delete(existing.id);
-    this.#save();
-    return { removed: true };
+    return this.#withLock(() => {
+      this.#reloadUnderLock();
+      const existing = resolveDefinition(this.#actors, idOrName);
+      if (!existing) return { removed: false };
+      this.#actors.delete(existing.id);
+      this.#save();
+      return { removed: true };
+    });
   }
 
   /**
@@ -268,6 +309,7 @@ export class GlobalActorRegistry {
       ...(def.residency ? { residency: def.residency } : {}),
       runner: def.runner,
       ...(def.kernel ? { kernel: def.kernel } : {}),
+      ...(def.pythonRuntime ? { pythonRuntime: def.pythonRuntime } : {}),
       ...(def.model ? { model: def.model } : {}),
       ...(def.thinking ? { thinking: def.thinking } : {}),
       ...(def.tools ? { tools: [...def.tools] } : {}),
@@ -321,6 +363,11 @@ export class GlobalActorRegistry {
     if (def.kernel && def.kernel !== "inherit" && ((runner !== "pi" && runner !== "pi-durable") || def.extensions === false)) {
       throw new Error("An explicit Fabric kernel requires a Pi actor with extensions enabled");
     }
+    const pythonRuntime = def.pythonRuntime !== undefined
+      ? PYTHON_RUNTIMES.has(def.pythonRuntime)
+        ? def.pythonRuntime
+        : (() => { throw new Error(`Invalid Fabric actor pythonRuntime: ${String(def.pythonRuntime)}`); })()
+      : undefined;
     const model = typeof def.model === "string" && def.model.trim() ? def.model.trim() : undefined;
     const thinking =
       def.thinking !== undefined && isFabricThinking(def.thinking) ? def.thinking : undefined;
@@ -351,6 +398,7 @@ export class GlobalActorRegistry {
       residency,
       runner,
       ...(def.kernel ? { kernel: def.kernel } : {}),
+      ...(pythonRuntime ? { pythonRuntime } : {}),
       ...(model ? { model } : {}),
       ...(thinking ? { thinking } : {}),
       ...(tools ? { tools } : {}),
@@ -362,9 +410,15 @@ export class GlobalActorRegistry {
     };
   }
 
-  /** Retry a failed read; throw if the file still cannot be read. */
+  /** Retry a failed read or external modification; throw if the file cannot be read. */
   #requireLoaded(): void {
-    if (!this.#loadError) return;
+    const fingerprint = this.#fingerprint();
+    if (!this.#loadError && fingerprint === this.#loadedFingerprint) return;
+    this.#tryLoad();
+    if (this.#loadError) throw this.#loadError;
+  }
+
+  #reloadUnderLock(): void {
     this.#tryLoad();
     if (this.#loadError) throw this.#loadError;
   }
@@ -375,11 +429,13 @@ export class GlobalActorRegistry {
     try {
       this.#load();
       this.#loadError = undefined;
+      this.#loadedFingerprint = this.#fingerprint();
     } catch (error) {
       if (!(error instanceof ActorStoreReadError)) throw error;
       this.#actors.clear();
       this.#unloaded = [];
       this.#loadError = error;
+      this.#loadedFingerprint = undefined;
     }
   }
 
@@ -430,9 +486,11 @@ export class GlobalActorRegistry {
       (delivery === "steer" || delivery === "followUp") && record.triggerTurn === true;
     const coalesce = record.coalesce !== false;
     const residency = record.residency === "durable" ? "durable" : "session";
-    const runner = isFabricRunnerId(record.runner) && record.runner !== "veda" ? record.runner : "pi";
+    const runner = isFabricRunnerId(record.runner) && record.runner !== "veda" ? record.runner : "pi-durable";
     if (record.kernel !== undefined && record.kernel !== "inherit" && record.kernel !== "typescript" && record.kernel !== "python") return false;
     if (record.kernel && record.kernel !== "inherit" && ((runner !== "pi" && runner !== "pi-durable") || record.extensions === false)) return false;
+    if (record.pythonRuntime !== undefined && !PYTHON_RUNTIMES.has(record.pythonRuntime)) return false;
+    const pythonRuntime = record.pythonRuntime;
     const thinking: FabricThinking | undefined = isFabricThinking(record.thinking)
       ? record.thinking
       : undefined;
@@ -467,6 +525,7 @@ export class GlobalActorRegistry {
       residency,
       runner,
       ...(record.kernel ? { kernel: record.kernel } : {}),
+      ...(pythonRuntime ? { pythonRuntime } : {}),
       createdAt: record.createdAt,
       updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : record.createdAt,
       ...(typeof record.model === "string" && record.model ? { model: record.model } : {}),
@@ -486,5 +545,36 @@ export class GlobalActorRegistry {
     if (this.#loadError) throw this.#loadError;
     const file: RegistryFile = { format: 1, actors: [...this.#actors.values(), ...this.#unloaded] };
     atomicWrite(this.#path, file);
+    this.#loadedFingerprint = this.#fingerprint();
+  }
+
+  #fingerprint(): string | undefined {
+    try {
+      const stat = fs.statSync(this.#path);
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #withLock<T>(operation: () => T): T {
+    const lockPath = `${this.#path}.lock`;
+    const deadline = Date.now() + GLOBAL_ACTOR_LOCK_TIMEOUT_MS;
+    const token = randomUUID();
+    fs.mkdirSync(path.dirname(this.#path), { recursive: true, mode: 0o700 });
+    while (!tryAcquireShortLock(lockPath, formatShortLockOwner(token))) {
+      if (reapStaleShortLock(lockPath, { staleMs: GLOBAL_ACTOR_STALE_LOCK_MS, legacyAlive: pidIsRunning })) {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("Timed out waiting for the global Fabric actor registry lock");
+      }
+      waitSyncMs(5);
+    }
+    try {
+      return operation();
+    } finally {
+      releaseShortLock(lockPath, token);
+    }
   }
 }

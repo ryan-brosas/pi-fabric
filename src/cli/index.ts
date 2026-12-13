@@ -13,8 +13,8 @@ import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
  *   actors through the shared sharded `pi-durable` daemon.
  * - `-p` / `--mode text|json|rpc` / piped stdin runs headlessly directly over the
  *   shared daemon socket without importing `@earendil-works/pi-coding-agent`.
- * - `daemon`, `attach`, `--thin-tui`, `mesh`, and `decisions` dispatch to
- *   dedicated lightweight modules.
+ * - `daemon`, `attach`, `--thin-tui`, `mesh`, `decisions`, `doctor`, `status`,
+ *   `programs`, and `memory` dispatch to dedicated lightweight modules.
  */
 type FabricCliCommand = (argv: string[]) => Promise<number>;
 
@@ -22,6 +22,10 @@ const commands: Record<string, () => Promise<FabricCliCommand>> = {
   mesh: async () => (await import("./mesh.js")).runMeshCli,
   decisions: async () => (await import("./decisions.js")).runDecisionsCli,
   daemon: async () => (await import("./daemon.js")).runDaemonCli,
+  doctor: async () => (await import("./inspect.js")).runDoctorCli,
+  status: async () => (await import("./inspect.js")).runStatusCli,
+  programs: async () => (await import("./inspect.js")).runProgramsCli,
+  memory: async () => (await import("./inspect.js")).runMemoryCli,
 };
 
 const PI_PASSTHROUGH_COMMANDS = new Set(["auth", "config", "install", "remove", "update", "list", "mcp"]);
@@ -47,6 +51,46 @@ function hasFlag(argv: readonly string[], names: readonly string[]): boolean {
   return false;
 }
 
+const LEADING_GLOBAL_VALUE_FLAGS = new Set(["--cwd", "--agent-dir", "--state-dir", "--runtime-dir", "--socket"]);
+const LEADING_GLOBAL_BOOLEAN_FLAGS = new Set(["--json", "--quiet", "--verbose"]);
+
+function extractLeadingCommand(argv: readonly string[]): {
+  command?: string;
+  commandIndex: number;
+  leadingFlags: string[];
+  afterCommand: string[];
+} {
+  const leadingFlags: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--") break;
+    if (!arg.startsWith("-")) {
+      return {
+        command: arg,
+        commandIndex: i,
+        leadingFlags,
+        afterCommand: argv.slice(i + 1),
+      };
+    }
+    const eqIndex = arg.indexOf("=");
+    const flagName = eqIndex >= 0 ? arg.slice(0, eqIndex) : arg;
+    if (LEADING_GLOBAL_BOOLEAN_FLAGS.has(flagName)) {
+      leadingFlags.push(arg);
+      continue;
+    }
+    if (LEADING_GLOBAL_VALUE_FLAGS.has(flagName)) {
+      leadingFlags.push(arg);
+      if (eqIndex < 0 && i + 1 < argv.length) {
+        leadingFlags.push(argv[i + 1]!);
+        i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return { commandIndex: -1, leadingFlags: [], afterCommand: [] };
+}
+
 export async function runFabricCli(argv: string[]): Promise<number> {
   const first = argv[0];
 
@@ -60,12 +104,19 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     process.stdout.write(`${formatCliUsage()}\n`);
     return 0;
   }
-  if (first === "mesh" || first === "decisions" || first === "daemon") {
-    const load = commands[first]!;
-    return (await load())(argv.slice(1));
+  const leading = extractLeadingCommand(argv);
+  const resolvedCommand = leading.command;
+  if (resolvedCommand === "help" && leading.leadingFlags.length === 0) {
+    const { formatCliUsage } = await import("./args.js");
+    process.stdout.write(`${formatCliUsage()}\n`);
+    return 0;
   }
-  if (first === "attach") {
-    const targetId = argv[1];
+  if (resolvedCommand && Object.hasOwn(commands, resolvedCommand)) {
+    const load = commands[resolvedCommand]!;
+    return (await load())([...leading.afterCommand, ...leading.leadingFlags]);
+  }
+  if (resolvedCommand === "attach") {
+    const targetId = leading.afterCommand[0];
     if (!targetId) {
       process.stderr.write("Usage: pi-fabric attach <conversation-id>\n");
       return 2;
@@ -73,7 +124,7 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     const { parseFabricCliArgs } = await import("./args.js");
     let extraParsed;
     try {
-      extraParsed = parseFabricCliArgs(argv.slice(2));
+      extraParsed = parseFabricCliArgs([...leading.leadingFlags, ...leading.afterCommand.slice(1)]);
     } catch (error) {
       process.stderr.write(`pi-fabric: ${error instanceof Error ? error.message : String(error)}\n`);
       return 2;

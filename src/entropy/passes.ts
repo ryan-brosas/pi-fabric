@@ -343,3 +343,88 @@ export const evaluateGate = (before: EntropyReport, after: EntropyReport): Entro
     reasons,
   };
 };
+
+const sanitizeProgramSegment = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[-_.]+$/g, "") || "step";
+
+/** Converts a sequence-fuse entropy proposal into a review-ready `programs.save` payload. */
+export const materializeSequenceFuseProgram = (
+  proposal: Extract<EntropyProposal, { kind: "sequence-fuse" }>,
+  options: { name?: string } = {},
+): {
+  kind: "fabric";
+  kernel: "typescript";
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  code: string;
+} => {
+  const defaultName = `fused-${proposal.sequence.map(sanitizeProgramSegment).join("-")}`
+    .slice(0, 64)
+    .replace(/[-_.]+$/g, "");
+  const name = (options.name?.trim() || defaultName || "fused-sequence")
+    .slice(0, 64);
+  const stepLines = proposal.sequence.map((ref, index) => {
+    const key = `step${index}`;
+    return `const ${key} = await tools.call({ ref: ${JSON.stringify(ref)}, args: (argsInput[${JSON.stringify(ref)}] ?? {}) as Record<string, unknown> });`;
+  });
+  const stepKeys = proposal.sequence.map((ref, index) => `  { ref: ${JSON.stringify(ref)}, result: step${index} }`);
+  const code = [
+    "// Materialized from entropy sequence-fuse proposal for review before saving.",
+    "const argsInput = (typeof input === \"object\" && input !== null && !Array.isArray(input) ? input : {}) as Record<string, unknown>;",
+    ...stepLines,
+    "return [",
+    ...stepKeys.map((line, index) => (index + 1 < stepKeys.length ? `${line},` : line)),
+    "];",
+  ].join("\n");
+  return {
+    kind: "fabric",
+    kernel: "typescript",
+    name,
+    description: `Fused composite for ${proposal.sequence.join(" -> ")} (observed ${proposal.occurrences} times)`,
+    inputSchema: {
+      type: "object",
+      additionalProperties: true,
+    },
+    code,
+  };
+};
+
+/** Formats a `declare-enum` entropy proposal into an explicit schema review patch. */
+export const formatDeclareEnumSchemaPatch = (
+  proposal: Extract<EntropyProposal, { kind: "declare-enum" }>,
+): {
+  ref: string;
+  property: string;
+  annotation: typeof ENTROPY_ENUM_CANDIDATE_ANNOTATION;
+  enumValues: (string | number | boolean)[];
+  calls: number;
+  topShare: number;
+  patch: {
+    properties: Record<
+      string,
+      {
+        enum: (string | number | boolean)[];
+        [key: string]: unknown;
+      }
+    >;
+  };
+} => ({
+  ref: proposal.ref,
+  property: proposal.key,
+  annotation: ENTROPY_ENUM_CANDIDATE_ANNOTATION,
+  enumValues: [...proposal.values],
+  calls: proposal.calls,
+  topShare: proposal.topShare,
+  patch: {
+    properties: {
+      [proposal.key]: {
+        enum: [...proposal.values],
+        [ENTROPY_ENUM_CANDIDATE_ANNOTATION]: true,
+      },
+    },
+  },
+});

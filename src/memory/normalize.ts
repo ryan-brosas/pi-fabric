@@ -686,6 +686,26 @@ export const normalizeRecords = (
   };
 };
 
+/** Parse JSONL session content into raw record values without splitting into an array of line strings. */
+export const parseSessionRecords = (content: string): unknown[] => {
+  const records: unknown[] = [];
+  let start = 0;
+  const len = content.length;
+  while (start < len) {
+    const nl = content.indexOf("\n", start);
+    const end = nl === -1 ? len : nl;
+    const line = content.slice(start, end).trim();
+    start = nl === -1 ? len : nl + 1;
+    if (!line) continue;
+    try {
+      records.push(JSON.parse(line));
+    } catch {
+      continue;
+    }
+  }
+  return records;
+};
+
 /**
  * Parse a session JSONL file into typed {@link NormalizedEntry} records.
  * File-backed convenience wrapper over {@link normalizeRecords}.
@@ -701,17 +721,7 @@ export const normalizeSession = (
   } catch {
     return { entries: [], header: null, indexCoverage: { complete: false, reasons: ["source_unavailable"] } };
   }
-  const records: unknown[] = [];
-  for (const line of content.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      records.push(JSON.parse(trimmed));
-    } catch {
-      continue;
-    }
-  }
-  return normalizeRecords(records, { sessionFile }, maxEntryChars, options);
+  return normalizeRecords(parseSessionRecords(content), { sessionFile }, maxEntryChars, options);
 };
 
 /** Read only the session header (first JSONL line). */

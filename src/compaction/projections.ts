@@ -410,6 +410,22 @@ const rangeLine = (count: number, items: readonly ErrorItem[], noun: string): st
 // accounts for every failure once: open failures from the newest window are
 // itemized newest first; failures an earlier summary already itemized fill
 // only the room fresh ones leave; the rest and resolved ones become counts.
+const canonicalPathKey = (rawPath: string): string => {
+  const forward = rawPath.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+  return forward.startsWith("./") ? forward.slice(2) : forward;
+};
+
+const normalizedShellCommand = (command: string): string =>
+  command.trim().replace(/\s+/g, " ");
+
+const isShellToolOperation = (operation: StructuralOperation): boolean =>
+  (operation.tool === "bash" || operation.tool === "powershell")
+  && (operation.ref === operation.tool || operation.ref === `pi.${operation.tool}`);
+
+const isFileMutationToolOperation = (operation: StructuralOperation): boolean =>
+  (operation.tool === "edit" || operation.tool === "write")
+  && isFileOperation(operation);
+
 const projectOutstandingWithMetadata = (events: CompactionEvent[], options: ProjectionOptions = {}): ProjectedSection => {
   const operations = collectOperations(events);
   const keyOf = (operation: StructuralOperation): string => {
@@ -421,10 +437,24 @@ const projectOutstandingWithMetadata = (events: CompactionEvent[], options: Proj
     if (command !== undefined) return `bash\0${operation.tool}\0${command}`;
     return `generic\0${operation.ref}\0${JSON.stringify(operation.args)}`;
   };
-  // Latest success index per identity: a failure resolves when one follows it.
+  // Latest success index per identity: a failure resolves when an exact retry,
+  // a later write/edit on the same canonical path, or a whitespace-equivalent shell call succeeds.
   const lastSuccess = new Map<string, number>();
+  const lastFileMutationSuccess = new Map<string, number>();
+  const lastShellNormalizedSuccess = new Map<string, number>();
   for (const operation of operations) {
-    if (operation.outcome === "succeeded") lastSuccess.set(keyOf(operation), operation.index);
+    if (operation.outcome !== "succeeded") continue;
+    lastSuccess.set(keyOf(operation), operation.index);
+    if (isFileMutationToolOperation(operation)) {
+      const path = pathOf(operation.args);
+      if (path) lastFileMutationSuccess.set(canonicalPathKey(path), operation.index);
+    }
+    if (isShellToolOperation(operation) && typeof operation.args.command === "string") {
+      lastShellNormalizedSuccess.set(
+        `${operation.tool}\0${normalizedShellCommand(operation.args.command)}`,
+        operation.index,
+      );
+    }
   }
   const fresh = options.freshEntryIds;
   const items: ErrorItem[] = [];
@@ -441,11 +471,19 @@ const projectOutstandingWithMetadata = (events: CompactionEvent[], options: Proj
         ? `${operation.ref}: ${truncate(firstLine(command), MAX_LINE)}`
         : operation.ref;
     const error = operation.error ? `: ${truncate(firstLine(operation.error), MAX_LINE)}` : `: ${operation.outcome}`;
+    let resolved = (lastSuccess.get(keyOf(operation)) ?? -1) > operation.index;
+    if (!resolved && isFileMutationToolOperation(operation) && path) {
+      resolved = (lastFileMutationSuccess.get(canonicalPathKey(path)) ?? -1) > operation.index;
+    }
+    if (!resolved && isShellToolOperation(operation) && typeof operation.args.command === "string") {
+      const shellKey = `${operation.tool}\0${normalizedShellCommand(operation.args.command)}`;
+      resolved = (lastShellNormalizedSuccess.get(shellKey) ?? -1) > operation.index;
+    }
     items.push({
       index: operation.index,
       entryId: operation.address,
       description: `${subject}${error}`,
-      resolved: (lastSuccess.get(keyOf(operation)) ?? -1) > operation.index,
+      resolved,
       fresh: fresh === undefined || fresh.has(operation.entryId),
     });
   }

@@ -616,6 +616,24 @@ export class ResidencyClient {
     return { removed: true };
   }
 
+  async updateActor(
+    id: string,
+    patch: import("./protocol.js").ResidentActorPatch,
+  ): Promise<FabricActorInfo> {
+    await this.ensureHost();
+    const response = await this.#command({
+      format: RESIDENT_HOST_FORMAT,
+      operation: "updateActor",
+      requestId: randomUUID(),
+      rootId: this.options.config.rootId,
+      id,
+      patch,
+      createdAt: Date.now(),
+    });
+    if (!response.actor) throw new Error("Resident host returned no actor from updateActor");
+    return response.actor;
+  }
+
   async cleanupAgent(id: string, deleteBranch = false): Promise<{ cleaned: boolean }> {
     const metadata = this.#metadata(id);
     if (!metadata) throw new Error(`Unknown durable Fabric agent: ${id}`);

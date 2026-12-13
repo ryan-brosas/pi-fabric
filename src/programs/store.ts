@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Value } from "typebox/value";
 import { writeJsonAtomicAsync } from "../core/atomic-write.js";
@@ -236,6 +237,13 @@ export const summarizeProgram = (record: FabricProgramRecord): FabricProgramSumm
 
 export const programsDirectory = (cwd: string): string =>
   path.join(process.env.PI_FABRIC_PROJECT_ROOT ?? cwd, ".pi", "fabric", "programs");
+
+export const globalProgramsDirectory = (agentDir?: string): string =>
+  path.join(
+    agentDir?.trim() || process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent"),
+    "fabric",
+    "programs",
+  );
 
 export class ProgramStore {
   constructor(readonly directory: string) {}

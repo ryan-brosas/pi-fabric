@@ -414,4 +414,41 @@ describe("PrewalkController plan checkpoint", () => {
     controller.arm({ model: "anthropic/executor", sessionId: "session-1" });
     expect(controller.submitPlan("session-1", recordedPlan)).toBe(false);
   });
+
+  it("claims immediately on prewalk.plan when handoffNow or handoffOnPlan is set", () => {
+    const controller = new PrewalkController();
+    controller.arm({ model: "anthropic/executor", sessionId: "session-1", requirePlan: true });
+    controller.submitPlan("session-1", {
+      ...recordedPlan,
+      files: ["src/prewalk/plan.ts"],
+      verifyCommands: ["bun run typecheck"],
+      handoffNow: true,
+    });
+    expect(controller.claim([audit("prewalk.plan", true, 1)], "session-1")).toMatchObject({
+      kind: "prewalk-claim",
+      mutation: { ref: "prewalk.plan" },
+      readiness: {
+        kind: "planned",
+        plan: {
+          files: ["src/prewalk/plan.ts"],
+          verifyCommands: ["bun run typecheck"],
+          handoffNow: true,
+        },
+      },
+    });
+
+    const controller2 = new PrewalkController();
+    controller2.arm({
+      model: "anthropic/executor",
+      sessionId: "session-2",
+      requirePlan: true,
+      handoffOnPlan: true,
+    });
+    expect(controller2.handoffsOnPlan("session-2")).toBe(true);
+    controller2.submitPlan("session-2", recordedPlan);
+    expect(controller2.claim([audit("prewalk.plan", true, 2)], "session-2")).toMatchObject({
+      kind: "prewalk-claim",
+      mutation: { ref: "prewalk.plan" },
+    });
+  });
 });

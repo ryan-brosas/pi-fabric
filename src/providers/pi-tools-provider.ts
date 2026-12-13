@@ -145,6 +145,7 @@ interface PiToolsProviderHostCapabilities {
   getShellHangMs?: () => number;
   shellJobs?: FabricShellJobStore;
   nativeExecForwarder?: () => boolean;
+  hashlineEnabled?: () => boolean;
 }
 
 const DEFAULT_HOST_CAPABILITIES: PiToolsProviderHostCapabilities = {
@@ -343,6 +344,7 @@ export class PiToolsProvider implements FabricProvider {
   readonly #getShellHangMs: (() => number) | undefined;
   readonly #requireToolHooks: (() => boolean) | undefined;
   readonly #nativeExecForwarder: (() => boolean) | undefined;
+  readonly #hashlineEnabled: (() => boolean) | undefined;
 
   constructor(
     cwd: string,
@@ -354,6 +356,7 @@ export class PiToolsProvider implements FabricProvider {
     this.#requireCapturedOverrides = hostCapabilities.requireCapturedOverrides === true;
     this.#requireToolHooks = hostCapabilities.requireToolHooks;
     this.#nativeExecForwarder = hostCapabilities.nativeExecForwarder;
+    this.#hashlineEnabled = hostCapabilities.hashlineEnabled;
     const powerShellFactory = hostCapabilities.powerShellToolDefinitionFactory;
     this.#powershellDefinitions = powerShellFactory
       ? new PowerShellCwdDefinitions(powerShellFactory)
@@ -800,6 +803,47 @@ export class PiToolsProvider implements FabricProvider {
       // normal execution. The preflight already fired, so downstream must not
       // emit it again and re-apply any argument mutation.
     }
+    if (
+      name === "edit" &&
+      this.#hashlineEnabled?.() === true &&
+      !this.#requireCapturedOverrides &&
+      typeof args.path === "string" &&
+      Array.isArray(args.edits) &&
+      args.edits.length > 0 &&
+      args.edits.every((item) => item && typeof item === "object" && "anchor" in item)
+    ) {
+      const hashlineTool: ToolDefinition<any, any, any> = {
+        ...this.#definitionFor(name, args),
+        execute: async (_toolCallId, rawParams) => {
+          const params = rawParams as { path: string; edits: import("../core/hashline.js").HashlineEdit[] };
+          const { applyHashlineEditsToFile } = await import("../core/hashline.js");
+          const resolvedPath = path.resolve(this.#cwd, String(params.path));
+          const { applied } = await applyHashlineEditsToFile(resolvedPath, params.edits);
+          return {
+            content: [{ type: "text", text: `Applied ${applied} hashline edit(s) to ${params.path}` }],
+            details: { path: resolvedPath, applied, hashline: true },
+          };
+        },
+      };
+      if (!runner) {
+        const result = await this.#runExecute(
+          name,
+          hashlineTool,
+          args,
+          context,
+          (partialResult) => this.#attachPartialPreview(name, partialResult, args, context),
+          undefined,
+        ).catch((error) => {
+          throwIfAborted(context.signal);
+          throw error;
+        });
+        if (result.isError) throw new Error(textContent(result.content).trim() || "Pi tool edit failed");
+        this.#attachReadNote(name, result, context);
+        this.#attachPreview(name, result, args, context);
+        return this.#normalizeResult(name, result, args, context, false);
+      }
+      return this.#invokeWithEvents(name, hashlineTool, args, context, runner, undefined, preflightEmitted, false);
+    }
     // A captured extension override (e.g. an extension that registered a "read"
     // tool) already replays the full event lifecycle itself via
     // CapturedToolsProvider, so delegate to it unchanged.
@@ -987,20 +1031,28 @@ export class PiToolsProvider implements FabricProvider {
   // Schema-enforce and early-startup calls may have no ExtensionRunner, so the
   // top-level tool_result marker middleware cannot run. Expand again at the
   // provider boundary; replacement is idempotent when middleware already ran.
-  #normalizeResult(
+  async #normalizeResult(
     name: PiCoreToolName,
     result: { content: ToolContent; details?: unknown; isError?: boolean; structuredContent?: unknown },
     args: Record<string, unknown>,
     context: FabricInvocationContext,
     readAnchors = false,
-  ): unknown {
+  ): Promise<unknown> {
     if (context.nativeToolResult) return nativeToolResult(this.#definitionFor(name, args), result as PiToolResult);
     const normalized = normalizeResult(name, result);
     if (name !== "read" || typeof normalized !== "string") return normalized;
     // pi.read returns file text; anchors:true keeps the display rows. A cleared
     // structuredContent (content-only redaction) falls back to the display.
     const text = readAnchors ? normalized : readPlainText(normalized, result.structuredContent) ?? normalized;
-    return expandSkillDirMarkersForRead(text, args, this.#cwd);
+    const expanded = expandSkillDirMarkersForRead(text, args, this.#cwd);
+    if (!readAnchors && this.#hashlineEnabled?.() === true) {
+      const { formatHashlines } = await import("../core/hashline.js");
+      const startLine = typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset >= 1
+        ? Math.floor(args.offset)
+        : 1;
+      return formatHashlines(expanded, startLine);
+    }
+    return expanded;
   }
 
   #readDeclaresAnchors(): boolean {
@@ -1138,10 +1190,42 @@ export class PiToolsProvider implements FabricProvider {
     const inputSchema = isPiShellToolName(name)
       ? withShellCwdSchema(tool.parameters)
       : tool.parameters;
+    let schema = closedPiInputSchema(name, inputSchema);
+    if (name === "edit" && this.#hashlineEnabled?.() === true) {
+      const props = (schema as { properties?: Record<string, unknown> }).properties;
+      const editsProp = props?.edits as { items?: Record<string, unknown> } | undefined;
+      if (props && editsProp?.items) {
+        schema = {
+          ...schema,
+          properties: {
+            ...props,
+            edits: {
+              ...editsProp,
+              items: {
+                anyOf: [
+                  editsProp.items,
+                  {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["op", "anchor"],
+                    properties: {
+                      op: { type: "string", enum: ["replace", "delete", "insert_after"] },
+                      anchor: { type: "string" },
+                      endAnchor: { type: "string" },
+                      content: { type: "string" },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        };
+      }
+    }
     return {
       name,
       description: tool.description,
-      inputSchema: closedPiInputSchema(name, inputSchema),
+      inputSchema: schema,
       ...(tool.outputSchema ? {outputSchema: tool.outputSchema as Record<string, unknown>} : {}),
       risk: riskForTool(name),
       namespace: "builtin",

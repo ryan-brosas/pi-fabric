@@ -420,11 +420,11 @@ describe("preview-local commands", () => {
     const h = harness();
     h.command("/help");
     expect(h.render().join("\n")).toContain("Commands: /copy [selection]");
-    for (const command of ["/model", "/copy all", "!pwd"]) {
+    for (const command of ["/unknown", "/copy all", "!pwd"]) {
       h.command(command);
       expect(h.render().join("\n")).toContain("Unsupported command");
     }
-    await expect(h.state.queues.get("a")!.dispatch("/model", "steer")).rejects.toThrow("Control input");
+    await expect(h.state.queues.get("a")!.dispatch("/unknown", "steer")).rejects.toThrow("Control input");
     expect(h.send).not.toHaveBeenCalled();
   });
 
@@ -509,10 +509,10 @@ describe("preview-local commands", () => {
     const suggestions = await provider.getSuggestions(["/co"], 0, 3, options);
     expect(suggestions?.items.map((item) => item.value)).toEqual(["/copy", "/copy selection"]);
     expect(provider.applyCompletion(["/co"], 0, 3, suggestions!.items[0]!, "/co").lines).toEqual(["/copy "]);
-    expect(await provider.getSuggestions(["/model"], 0, 6, options)).toBeNull();
+    expect(await provider.getSuggestions(["/unknown"], 0, 8, options)).toBeNull();
     expect(await provider.getSuggestions(["src/"], 0, 4, options)).toBeNull();
     expect(await conversationCommandCompletion(() => false).getSuggestions(["/"], 0, 1, options)).toBeNull();
-    expect(CONVERSATION_COMMANDS).toHaveLength(6);
+    expect(CONVERSATION_COMMANDS).toHaveLength(9);
   });
 
   it("matches native assistant-only copy semantics without exposing thinking or tools", () => {

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DynamicBorder } from "../ui/dynamic-border.js";
 import {
@@ -9,6 +11,9 @@ import {
 } from "@earendil-works/pi-tui";
 import { FabricTraceSafeError } from "../audit/trace-schema.js";
 import { runAbortable, throwIfAborted } from "../async-settlement.js";
+import { FabricSessionApprovals } from "./session-approvals.js";
+export { FabricSessionApprovals } from "./session-approvals.js";
+export { FabricAutoApprovalClassifier } from "./auto-approval-classifier.js";
 
 type ThemeColorApplicator = (name: string, text: string) => string;
 
@@ -30,6 +35,7 @@ import type { ResolvedFabricAction } from "./action-registry.js";
 import type { FabricHumanWait } from "../runtime/kernel.js";
 import {
   FabricAutoApprovalClassifier,
+  classifyShellCommandDeterministically,
   type FabricAutoApprovalDecision,
   type FabricAutoApprovalVerdicts,
 } from "./auto-approval-classifier.js";
@@ -49,46 +55,33 @@ const inheritedRisks = (): FabricRisk[] => {
     .filter((risk): risk is FabricRisk => allowed.has(risk as FabricRisk));
 };
 
-type ApprovalChoice = "allow-once" | "allow-session" | "deny";
+type ApprovalChoice = "allow-once" | "allow-scope" | "allow-session" | "deny";
 
 const onceLabel = "Allow once";
+const scopeLabel = (risk: FabricRisk, root: string): string =>
+  `Allow ${risk} under ${root} for this session`;
 const sessionLabel = (risk: FabricRisk): string =>
   `Allow ${risk} access for this session`;
 
-export class FabricSessionApprovals {
-  readonly approvedRisks = new Set<FabricRisk>();
-  #generation = 0;
-  #permissions: Promise<import("./permission-queue.js").FabricPermissionQueue> | undefined;
+const extractTargetPath = (
+  args: Record<string, unknown>,
+  cwd: string | undefined,
+): string | undefined => {
+  const raw = [args.path, args.file_path, args.filePath, args.cwd, args.dir, args.directory].find(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  if (!raw) return undefined;
+  return path.resolve(cwd ?? process.cwd(), raw.trim());
+};
 
-  get generation(): number { return this.#generation; }
-
-  permissions(): Promise<import("./permission-queue.js").FabricPermissionQueue> {
-    return this.#permissions ??= import("./permission-queue.js").then(({ FabricPermissionQueue }) => new FabricPermissionQueue());
+const scopeRootForTarget = (targetPath: string): string => {
+  try {
+    if (fs.statSync(targetPath).isDirectory()) return targetPath;
+  } catch {
+    // Target does not exist yet; scope to its parent directory.
   }
-
-  clear(): void {
-    this.#generation++;
-    this.approvedRisks.clear();
-    const previous = this.#permissions;
-    this.#permissions = undefined;
-    void previous?.then(queue => queue.clear(), () => {});
-  }
-  #tail: Promise<void> = Promise.resolve();
-
-  async serialize<T>(request: () => Promise<T>): Promise<T> {
-    const previous = this.#tail;
-    let release: (() => void) | undefined;
-    this.#tail = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      return await request();
-    } finally {
-      release?.();
-    }
-  }
-}
+  return path.dirname(targetPath);
+};
 
 export interface FabricAutoApprovalAudit {
   action: string;
@@ -129,10 +122,22 @@ export class ApprovalController {
   decidesWithoutInteraction(action: ResolvedFabricAction): boolean {
     // A hook may hold any action for a person, so its answer is never known in advance.
     if (this.policyGate?.active) return false;
+    if (this.#isTaintEscalated(action)) return false;
     return this.#policyDecision(action) !== "interactive";
   }
 
-  #policyDecision(action: ResolvedFabricAction): "allow" | "deny-action" | "deny-risk" | "interactive" {
+  #isTaintEscalated(action: ResolvedFabricAction): boolean {
+    if (this.config.taintEscalation !== true || !this.sessionApprovals.isTainted) return false;
+    const override = actionApprovalOverride(this.config.actions, action.ref);
+    if (override === "allow" || override === "deny") return false;
+    if (action.risk === "network" && this.brokeredNetwork?.(action.provider) === true) return false;
+    return action.risk === "write" || action.risk === "execute" || action.risk === "network";
+  }
+
+  #policyDecision(
+    action: ResolvedFabricAction,
+    args: Record<string, unknown> = {},
+  ): "allow" | "deny-action" | "deny-risk" | "interactive" {
     const override = actionApprovalOverride(this.config.actions, action.ref);
     // An action-level deny is absolute: no inherited or session risk grant lifts it.
     if (override === "deny") return "deny-action";
@@ -140,11 +145,16 @@ export class ApprovalController {
     if (action.risk === "network" && this.brokeredNetwork?.(action.provider) === true) return "allow";
     // Exact ref beats provider wildcard beats the risk-class mode.
     const mode = override ?? this.config[action.risk] ?? this.config.default ?? "allow";
+    if (this.#isTaintEscalated(action)) {
+      return mode === "deny" ? "deny-risk" : "interactive";
+    }
+    const targetPath = !this.brokeredNetwork ? extractTargetPath(args, this.context.cwd) : undefined;
     if (
       mode === "allow" ||
       (!this.brokeredNetwork && (
         this.#inheritedRisks.has(action.risk) ||
-        this.sessionApprovals.approvedRisks.has(action.risk)
+        this.sessionApprovals.approvedRisks.has(action.risk) ||
+        (targetPath !== undefined && this.sessionApprovals.hasScopedGrant(action.risk, targetPath))
       ))
     ) return "allow";
     return mode === "deny" ? "deny-risk" : "interactive";
@@ -173,15 +183,21 @@ export class ApprovalController {
         `${action.ref} is denied by the Fabric action policy hook ${hook.hook}: ${hook.reason ?? "no reason given"}`,
       );
     }
-    const policy = this.#policyDecision(action);
+    const policy = this.#policyDecision(action, args);
     if (policy === "deny-action") {
       throw new FabricTraceSafeError(`${action.ref} is denied by the Fabric approvals.actions policy`);
     }
     if (policy === "deny-risk") {
       throw new FabricTraceSafeError(`${action.ref} is denied by the Fabric ${action.risk} policy`);
     }
+    const tainted = this.#isTaintEscalated(action);
+    const taintReason = tainted
+      ? `Session tainted by external data (${this.sessionApprovals.taintSources.join(", ")}); explicit approval required for ${action.ref}`
+      : undefined;
     const mode = actionApprovalOverride(this.config.actions, action.ref) ?? this.config[action.risk] ?? this.config.default ?? "allow";
-    const queue = this.context.hasUI && mode === "auto" ? await this.sessionApprovals.permissions() : undefined;
+    const queue = this.context.hasUI && mode === "auto" && this.config.autoEscalateMode !== "inline"
+      ? await this.sessionApprovals.permissions()
+      : undefined;
     const assertCurrent = (): void => {
       throwIfAborted(signal);
       if (generation !== this.sessionApprovals.generation) throw new FabricTraceSafeError("Permission request cancelled: session changed");
@@ -196,7 +212,11 @@ export class ApprovalController {
     if (existing) throw new FabricTraceSafeError(queue!.message(existing));
     const escalate = async (reason: string): Promise<void> => {
       assertCurrent();
-      if (!queue) return this.#requestApproval(action, reason, humanWait, signal);
+      if (!queue) {
+        return this.sessionApprovals.serialize(() =>
+          this.#requestApproval(action, args, reason, humanWait, signal),
+        );
+      }
       const record = queue.block(action, args, this.context.cwd, reason);
       this.context.ui.setStatus?.("fabric-permissions", `${queue.pendingCount} blocked · /fabric permissions`);
       throw new FabricTraceSafeError(queue.message(record));
@@ -207,6 +227,7 @@ export class ApprovalController {
       // Ask even when configuration or a session grant would allow the action.
       await runAbortable(signal, () => this.sessionApprovals.serialize(() => this.#requestApproval(
         action,
+        args,
         `Held by policy hook ${hook.hook}: ${hook.reason ?? "no reason given"}`,
         humanWait,
         signal,
@@ -230,10 +251,59 @@ export class ApprovalController {
     if (mode !== "auto") {
       await runAbortable(signal, () => this.sessionApprovals.serialize(async () => {
         throwIfAborted(signal);
-        if (!this.sessionApprovals.approvedRisks.has(action.risk)) {
-          await this.#requestApproval(action, undefined, humanWait, signal);
+        const targetPath = !this.brokeredNetwork ? extractTargetPath(args, this.context.cwd) : undefined;
+        const alreadyGranted = !tainted && (
+          this.sessionApprovals.approvedRisks.has(action.risk) ||
+          (targetPath !== undefined && this.sessionApprovals.hasScopedGrant(action.risk, targetPath))
+        );
+        if (!alreadyGranted) {
+          await this.#requestApproval(action, args, taintReason, humanWait, signal);
         }
       }));
+      return;
+    }
+
+    // Auto mode: run the zero-LLM deterministic shell kernel first, then taint lock, then the classifier.
+    if (
+      (action.ref === "pi.bash" || action.ref === "pi.powershell" || action.risk === "execute") &&
+      typeof args.command === "string"
+    ) {
+      const verdict = classifyShellCommandDeterministically(args.command);
+      if (verdict.decision === "escalate") {
+        this.onAutoDecision?.({
+          action: action.ref,
+          risk: action.risk,
+          decision: "escalate",
+          reason: verdict.reason,
+          model: "deterministic-shell",
+          at: Date.now(),
+        });
+        await escalate(verdict.reason);
+        return;
+      }
+      if (verdict.decision === "allow" && !tainted) {
+        this.onAutoDecision?.({
+          action: action.ref,
+          risk: action.risk,
+          decision: "allow",
+          reason: verdict.reason,
+          model: "deterministic-shell",
+          at: Date.now(),
+        });
+        return;
+      }
+    }
+
+    if (tainted) {
+      this.onAutoDecision?.({
+        action: action.ref,
+        risk: action.risk,
+        decision: "escalate",
+        reason: taintReason!,
+        model: "taint-lock",
+        at: Date.now(),
+      });
+      await escalate(taintReason!);
       return;
     }
 
@@ -268,6 +338,7 @@ export class ApprovalController {
 
   async #requestApproval(
     action: ResolvedFabricAction,
+    args: Record<string, unknown>,
     escalationReason?: string,
     humanWait?: FabricHumanWait,
     signal?: AbortSignal,
@@ -289,18 +360,30 @@ export class ApprovalController {
       throw new FabricTraceSafeError(`${action.ref} requires approval, but no interactive UI is available`);
     }
 
+    const scopeable = action.risk === "read" || action.risk === "write" || action.risk === "execute";
+    const targetPath = scopeable ? extractTargetPath(args, this.context.cwd) : undefined;
+    const scopeRoot = targetPath ? scopeRootForTarget(targetPath) : undefined;
+
     const notification = escalationReason
       ? `Fabric auto mode needs approval: ${action.ref} · ${escalationReason}`
       : `Fabric permission requested: ${action.ref} needs ${action.risk} access`;
     this.context.ui.notify(notification, "warning");
     const choice = await ask(() => this.context.mode === "tui"
-      ? this.#requestTuiApproval(action, escalationReason, signal)
-      : this.#requestDialogApproval(action, escalationReason, signal));
+      ? this.#requestTuiApproval(action, scopeRoot, escalationReason, signal)
+      : this.#requestDialogApproval(action, scopeRoot, escalationReason, signal));
     throwIfAborted(signal);
 
     if (choice === "deny") {
       this.context.ui.notify(`Denied ${action.risk} access for ${action.ref}`, "warning");
       throw new FabricTraceSafeError(`User denied ${action.risk} access for ${action.ref}`);
+    }
+    if (choice === "allow-scope" && scopeRoot) {
+      this.sessionApprovals.grantScope(action.risk, scopeRoot);
+      this.context.ui.notify(
+        `Allowed ${action.risk} under ${scopeRoot} for this Pi session`,
+        "info",
+      );
+      return;
     }
     if (choice === "allow-session") {
       this.sessionApprovals.approvedRisks.add(action.risk);
@@ -315,25 +398,31 @@ export class ApprovalController {
 
   async #requestDialogApproval(
     action: ResolvedFabricAction,
+    scopeRoot?: string,
     escalationReason?: string,
     signal?: AbortSignal,
   ): Promise<ApprovalChoice> {
+    const scope = scopeRoot ? scopeLabel(action.risk, scopeRoot) : undefined;
     const session = sessionLabel(action.risk);
     const title = [
       `Pi Fabric permission · ${action.ref} requests ${action.risk} access. ${action.description}`,
       escalationReason,
     ].filter(Boolean).join(" · ");
-    const options = [onceLabel, session, "Deny"];
+    const options = scope
+      ? [onceLabel, scope, session, "Deny"]
+      : [onceLabel, session, "Deny"];
     const picked = signal
       ? await this.context.ui.select(title, options, { signal })
       : await this.context.ui.select(title, options);
     if (picked === onceLabel) return "allow-once";
+    if (scope && picked === scope) return "allow-scope";
     if (picked === session) return "allow-session";
     return "deny";
   }
 
   async #requestTuiApproval(
     action: ResolvedFabricAction,
+    scopeRoot?: string,
     escalationReason?: string,
     signal?: AbortSignal,
   ): Promise<ApprovalChoice> {
@@ -381,6 +470,13 @@ export class ApprovalController {
             label: onceLabel,
             description: "Run only this requested action",
           },
+          ...(scopeRoot
+            ? [{
+                value: "allow-scope",
+                label: scopeLabel(action.risk, scopeRoot),
+                description: "Do not ask again for this directory subtree until the Pi session ends",
+              }]
+            : []),
           {
             value: "allow-session",
             label: sessionLabel(action.risk),

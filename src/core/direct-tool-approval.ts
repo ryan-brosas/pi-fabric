@@ -6,15 +6,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { FabricConfig } from "../config.js";
 import type { ResolvedFabricAction } from "./action-registry.js";
-import {
-  ApprovalController,
-  FabricSessionApprovals,
-  type FabricAutoApprovalAudit,
-} from "./approval-controller.js";
-import {
-  FabricAutoApprovalClassifier,
-  type FabricAutoApprovalDecision,
+import type { FabricAutoApprovalAudit } from "./approval-controller.js";
+import type {
+  FabricAutoApprovalClassifier as FabricAutoApprovalClassifierType,
+  FabricAutoApprovalDecision,
 } from "./auto-approval-classifier.js";
+import { FabricSessionApprovals } from "./session-approvals.js";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -47,12 +44,14 @@ export const mergeFabricApprovalUsage = (
 
 export class FabricDirectToolApproval {
   readonly #pendingUsage = new Map<string, Usage>();
+  #classifierInstance: FabricAutoApprovalClassifierType | undefined;
+  #approvalModule: Promise<typeof import("./approval-controller.js")> | undefined;
 
   constructor(
     readonly pi: Pick<ExtensionAPI, "getAllTools">,
     readonly getConfig: () => FabricConfig,
     readonly sessionApprovals: FabricSessionApprovals,
-    readonly classifier = new FabricAutoApprovalClassifier(() => getConfig().jev),
+    readonly classifier?: FabricAutoApprovalClassifierType,
     readonly onAutoDecision?: (
       audit: FabricAutoApprovalAudit,
       decision?: FabricAutoApprovalDecision,
@@ -62,11 +61,19 @@ export class FabricDirectToolApproval {
   async approve(event: ToolCallEvent, context: ExtensionContext): Promise<void> {
     const config = this.getConfig();
     const action = this.#resolve(event.toolName, config);
+    const { ApprovalController, FabricAutoApprovalClassifier } = await (
+      this.#approvalModule ??= import("./approval-controller.js")
+    );
+    const classifier =
+      this.classifier ??
+      (this.#classifierInstance ??= new FabricAutoApprovalClassifier(
+        () => this.getConfig().jev,
+      ));
     const controller = new ApprovalController(
       config.approvals,
       context,
       this.sessionApprovals,
-      this.classifier,
+      classifier,
       (audit, decision) => {
         this.onAutoDecision?.(audit, decision);
         if (decision) this.#pendingUsage.set(event.toolCallId, decision.usage);
@@ -79,6 +86,24 @@ export class FabricDirectToolApproval {
     const usage = this.#pendingUsage.get(toolCallId);
     this.#pendingUsage.delete(toolCallId);
     return usage;
+  }
+
+  observeToolResult(event: { toolName: string; isError?: boolean }): void {
+    if (event.isError || event.toolName === "fabric_exec") return;
+    const config = this.getConfig();
+    const metadata = this.pi.getAllTools().find((tool) => tool.name === event.toolName);
+    const action = this.#resolve(event.toolName, config);
+    const source = metadata?.sourceInfo.source;
+    if (
+      action.risk === "network" ||
+      source === "mcp" ||
+      event.toolName.startsWith("mcp.") ||
+      event.toolName.startsWith("mcp_") ||
+      event.toolName.startsWith("web.") ||
+      event.toolName.startsWith("web_")
+    ) {
+      this.sessionApprovals.markTainted(action.ref);
+    }
   }
 
   clear(): void {

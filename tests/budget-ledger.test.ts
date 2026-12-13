@@ -9,6 +9,7 @@ import {
   initBudgetLedger,
   readBudgetLedger,
   readBudgetLedgerDetailed,
+  readBudgetLedgerStrict,
 } from "../src/agents/budget-ledger.js";
 
 const temporaryFiles: string[] = [];
@@ -163,5 +164,37 @@ describe("budget ledger", () => {
       cost: 0,
       tokens: 0,
     });
+  });
+
+  it("caches reads by file stat, invalidates on append, tracks unpersisted spend, and fails closed in strict mode", () => {
+    const state = initBudgetLedger(1);
+    temporaryFiles.push(state.file);
+    appendBudgetLedger(state.file, { id: "a", depth: 1, cost: 0.1, tokens: 10, ts: 1 });
+
+    const readSpy = vi.spyOn(fs, "readFileSync");
+    try {
+      expect(readBudgetLedger(state.file).cost).toBeCloseTo(0.1);
+      expect(readBudgetLedger(state.file).cost).toBeCloseTo(0.1);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      appendBudgetLedger(state.file, { id: "b", depth: 1, cost: 0.2, tokens: 20, ts: 2 });
+      expect(readBudgetLedger(state.file).cost).toBeCloseTo(0.3);
+      expect(readSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    const appendSpy = vi.spyOn(fs, "appendFileSync").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    try {
+      appendBudgetLedger(state.file, { id: "c", depth: 1, cost: 0.15, tokens: 15, ts: 3 });
+      expect(readBudgetLedger(state.file).cost).toBeCloseTo(0.45);
+      expect(readBudgetLedgerStrict(state.file).cost).toBeCloseTo(0.45);
+    } finally {
+      appendSpy.mockRestore();
+    }
+
+    expect(() => readBudgetLedgerStrict(path.dirname(state.file))).toThrow(/Failed to read active Fabric budget ledger/);
   });
 });

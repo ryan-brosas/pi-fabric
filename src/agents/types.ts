@@ -66,6 +66,8 @@ export interface AgentRunRequest {
   pythonRuntime?: FabricPythonRuntime;
   transport?: FabricAgentTransport;
   model?: string;
+  /** Ordered failover `provider/id` targets resolved from a model alias for startup retries. */
+  fallbackModels?: readonly string[];
   /** "exact": Pi only; select a visible provider/id without aliases or fuzzy matching. This is not final-dispatch enforcement: later hooks, unknown APIs, providers or extension calls can route data elsewhere. */
   modelMatch?: FabricModelMatch;
   /**
@@ -77,10 +79,16 @@ export interface AgentRunRequest {
   holdQuestions?: true;
   /**
    * agents.spawn only: return a "queued" handle at once instead of waiting
-   * inside the call for a free agents.maxConcurrent slot. The run starts when
-   * a slot frees; agents.stop before then cancels it without launching.
+   * inside the call for a free agents.maxConcurrent slot. The run starts when a
+   * slot frees; agents.stop before then cancels it without launching.
    */
-  queue?: true;
+  queue?: boolean;
+  /**
+   * agents.spawn only: when true, queue automatically only if all
+   * agents.maxConcurrent slots are currently occupied. Set false to override
+   * `agents.autoQueue: true`.
+   */
+  autoQueue?: boolean;
   /** Veda persona name; only used when runner is "veda". */
   persona?: string;
   thinking?: FabricThinking;
@@ -100,6 +108,7 @@ export interface AgentRunRequest {
   /** Write confinement enforced in the Pi child; see child-env.ts. */
   readOnly?: boolean;
   writableRoots?: string[];
+  deniedReadRoots?: string[];
   shell?: "deny" | "unconfined";
   /** Narrow the host-issued scope for the child; omitted inherits it unchanged. See src/scope.ts. */
   scope?: { grants: FabricScopeGrant[] };
@@ -192,6 +201,8 @@ export interface AgentRunRecord {
   transport: AgentRunTransport;
   cwd: string;
   model?: string;
+  /** Ordered failover `provider/id` targets resolved from a model alias for startup retries. */
+  fallbackModels?: readonly string[];
   thinking?: FabricThinking;
   /** Set only when the requested level was clamped into thinking bounds. */
   requestedThinking?: FabricThinking;
@@ -269,6 +280,8 @@ export interface AgentHandleInfo {
   transport: AgentRunTransport;
   cwd: string;
   model?: string;
+  /** Ordered failover `provider/id` targets resolved from a model alias for startup retries. */
+  fallbackModels?: readonly string[];
   thinking?: FabricThinking;
   /** Set only when the requested level was clamped into thinking bounds. */
   requestedThinking?: FabricThinking;
@@ -315,6 +328,8 @@ export interface AgentWorkerOptions {
   maxTurns?: number;
   fabricExtensionPath?: string;
   model?: string;
+  /** Ordered failover `provider/id` targets resolved from a model alias for startup retries. */
+  fallbackModels?: readonly string[];
   thinking?: string;
   /** Serialized effective bounds forwarded as PI_FABRIC_THINKING_BOUNDS. */
   thinkingBounds?: string;

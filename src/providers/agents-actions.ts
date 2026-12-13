@@ -50,6 +50,13 @@ const runProperties = {
     description:
       "Pi runners only (pi, pi-durable). \"exact\" selects a listed provider/id without aliases, closest or fuzzy matching, or alias thinking; invalid selectors and other runners are refused before launch. Admission is strict and a child guard detects model switches and some payload rewrites. This is not a security guarantee or final-dispatch enforcement: later hooks, unknown API payloads, providers and extension-made calls can route data elsewhere; attribution checks may detect drift only after a call. Do not rely on it to prevent data disclosure. Omit for default resolution.",
   },
+  fallbackModels: {
+    type: "array",
+    items: { type: "string", minLength: 1 },
+    maxItems: 8,
+    description:
+      'Ordered backup Pi provider/id models tried on retryable startup failures (429/503/rate-limit/overload) before any turns run. Ignored when modelMatch is "exact".',
+  },
   persona: {
     type: "string",
     description: "Veda persona name for this run, such as frontend, reviewer, worker, or a custom persona.",
@@ -103,6 +110,12 @@ const runProperties = {
     items: { type: "string", maxLength: 4096 },
     maxItems: 32,
     description: "Pi only: confine write/edit to these directories (relative to the child cwd; default the cwd). Shell is refused unless shell: \"unconfined\".",
+  },
+  deniedReadRoots: {
+    type: "array",
+    items: { type: "string", maxLength: 4096 },
+    maxItems: 32,
+    description: "Pi only: deny read/grep/find/ls/write/edit access under these paths or directories.",
   },
   scope: {
     type: "object",
@@ -194,7 +207,12 @@ const spawnSchema = {
     queue: {
       type: "boolean",
       description:
-        "Return a handle with status \"queued\" at once instead of waiting inside this call for a free agents.maxConcurrent slot. The run starts when a slot frees, even after this program ends; wait, status, list, and stop accept the id meanwhile, and stop cancels it without launching. Validation errors still reject the call. Omitted or false keeps the default: spawn waits for a slot.",
+        'Return a handle with status "queued" at once instead of waiting inside this call for a free agents.maxConcurrent slot. The run starts when a slot frees, even after this program ends; wait, status, list, and stop accept the id meanwhile, and stop cancels it without launching. Validation errors still reject the call.',
+    },
+    autoQueue: {
+      type: "boolean",
+      description:
+        'Queue automatically when all agents.maxConcurrent slots are occupied instead of waiting inside agents.spawn. Set false to override agents.autoQueue: true.',
     },
   },
 };
@@ -504,6 +522,39 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
     risk: "write",
   },
   {
+    name: "diff",
+    description: "Inspect the git diff stat, patch, and changed/untracked files for an active child worktree",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 500000 },
+        files: { type: "array", items: { type: "string", minLength: 1 } },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    risk: "read",
+  },
+  {
+    name: "merge",
+    description: "Safely merge a settled child agent's committed worktree branch into target HEAD with preflight conflict detection",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        strategy: { type: "string", enum: ["ff-only", "merge", "squash"] },
+        commitMessage: { type: "string", minLength: 1 },
+        dryRun: { type: "boolean" },
+        cleanup: { type: "boolean" },
+        deleteBranch: { type: "boolean" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+    risk: "write",
+  },
+  {
     name: "create",
     description:
       'Create a persistent actor with independently selected session or project storage. A stopped live actor with the same name must be explicitly removed first. Use scope "global" to save a reusable project-independent template instead of a live actor.',
@@ -769,7 +820,8 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
   },
   {
     name: "setEvents",
-    description: "Replace a persistent actor's session-bound Pi and synthetic tool_error event subscriptions",
+    description:
+      "Replace a project actor or global template's session-bound Pi and synthetic tool_error event subscriptions",
     inputSchema: {
       type: "object",
       properties: {
@@ -781,6 +833,7 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
             enum: [...FABRIC_ACTOR_HOST_EVENTS],
           },
         },
+        scope: { type: "string", enum: ["project", "global"] },
       },
       required: ["id", "events"],
       additionalProperties: false,
@@ -900,5 +953,109 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
       additionalProperties: false,
     },
     risk: "read",
+  },
+  {
+    name: "enqueue",
+    description: "Enqueue a durable background job on the shared pi-fabric daemon factory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["prompt", "agent", "actor_turn"] },
+        task: { type: "string" },
+        prompt: { type: "string" },
+        actorId: { type: "string" },
+        message: { type: "string" },
+        data: {},
+        payload: { type: "object" },
+        pool: { type: "string" },
+        cwd: { type: "string" },
+        model: runProperties.model,
+        thinking: runProperties.thinking,
+        tools: runProperties.tools,
+        systemPrompt: runProperties.systemPrompt,
+        maxTurns: { type: "integer", minimum: 1 },
+        priority: { type: "integer" },
+        maxAttempts: { type: "integer", minimum: 1, maximum: 20 },
+        runAt: { type: "number" },
+        idempotencyKey: { type: "string" },
+        name: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    risk: "agent",
+  },
+  {
+    name: "jobs",
+    description: "List daemon factory background jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"],
+        },
+        pool: { type: "string" },
+        kind: { type: "string", enum: ["prompt", "agent", "actor_turn"] },
+        limit: { type: "integer", minimum: 1, maximum: 1000 },
+        offset: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+    risk: "read",
+  },
+  {
+    name: "job",
+    description: "Get one daemon factory job by ID.",
+    inputSchema: idSchema,
+    risk: "read",
+  },
+  {
+    name: "retryJob",
+    description: "Reset a failed/dead-lettered/cancelled daemon factory job back to Queued.",
+    inputSchema: idSchema,
+    risk: "agent",
+  },
+  {
+    name: "cancelJob",
+    description: "Cancel a pending/waiting daemon factory job.",
+    inputSchema: idSchema,
+    risk: "agent",
+  },
+  {
+    name: "schedule",
+    description: "Create or update a persistent daemon cron, interval, or one-shot schedule.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        name: { type: "string" },
+        kind: { type: "string", enum: ["cron", "interval", "once"] },
+        cronExpr: { type: "string" },
+        intervalMs: { type: "integer", minimum: 50 },
+        runAt: { type: "number" },
+        jobKind: { type: "string", enum: ["prompt", "agent", "actor_turn"] },
+        payload: { type: "object" },
+        pool: { type: "string" },
+        priority: { type: "integer" },
+        maxAttempts: { type: "integer", minimum: 1, maximum: 20 },
+        enabled: { type: "boolean" },
+        cwd: { type: "string" },
+      },
+      required: ["name", "kind", "payload"],
+      additionalProperties: false,
+    },
+    risk: "agent",
+  },
+  {
+    name: "schedules",
+    description: "List persistent daemon factory schedules.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    risk: "read",
+  },
+  {
+    name: "unschedule",
+    description: "Delete a persistent daemon factory schedule by ID.",
+    inputSchema: idSchema,
+    risk: "agent",
   },
 ];

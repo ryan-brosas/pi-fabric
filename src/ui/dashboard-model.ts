@@ -696,6 +696,26 @@ export const matchesFilter = (status: string, filter: StatusFilter): boolean => 
   return status === "failed" || status === "timed_out" || status === "blocked" || status === "error";
 };
 
+export const matchesEntitySearch = (entity: Entity, query: string): boolean => {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  if (
+    entity.label.toLowerCase().includes(needle) ||
+    entity.id.toLowerCase().includes(needle) ||
+    entity.kind.toLowerCase().includes(needle) ||
+    entity.status.toLowerCase().includes(needle)
+  ) {
+    return true;
+  }
+  const value = entity.value as unknown as Record<string, unknown> | undefined;
+  if (!value) return false;
+  for (const field of ["name", "model", "title", "task", "summary"] as const) {
+    const candidate = value[field];
+    if (typeof candidate === "string" && candidate.toLowerCase().includes(needle)) return true;
+  }
+  return false;
+};
+
 export const tokensFor = (
   snapshot: FabricDashboardSnapshot,
   run: FabricActivityRun | undefined,

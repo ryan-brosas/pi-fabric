@@ -19,7 +19,7 @@ import {
   type FabricResultFormat,
   type FabricSchemaMode,
 } from "./config.js";
-import { FabricSessionApprovals } from "./core/approval-controller.js";
+import { FabricSessionApprovals } from "./core/session-approvals.js";
 import { ACTION_POLICY_HOOK_NAME_PATTERN, FabricActionPolicyHooks } from "./core/action-policy-hooks.js";
 import { readChildToolAllowlist } from "./core/child-tool-allowlist.js";
 import { NO_FOREGROUND, resolveForegroundTools, type FabricForegroundResolution } from "./core/foreground-tools.js";
@@ -193,6 +193,10 @@ export class FabricState {
   get compact(): FabricRuntimeState["compact"] { return this.#required().compact; }
   get repairs(): FabricRuntimeState["repairs"] { return this.#required().repairs; }
   get components(): FabricRuntimeState["components"] { return this.#required().components; }
+
+  importGlobalActor(key: string, as?: string) {
+    return this.#required().importGlobalActor(key, as);
+  }
 
   setActivationHook(hook: ActivationHook, onFailure?: ActivationFailureHook): void {
     this.#activationHook = hook;

@@ -153,9 +153,10 @@ export const resolveChildSkills = (
       warn(detail + "; skipped because it is optional.");
       continue;
     }
+    const expanded = stripFrontmatter(source).replaceAll("<skill-dir>", path.dirname(skill.filePath));
     blocks.push(
       `<skill name="${attribute(skill.name)}" location="${attribute(skill.filePath)}">\n` +
-        `References are relative to ${path.dirname(skill.filePath)}.\n\n${stripFrontmatter(source)}\n</skill>`,
+        `References are relative to ${path.dirname(skill.filePath)}.\n\n${expanded}\n</skill>`,
     );
   }
   const catalog = selection.inherit ? [...new Set(parentSkills.map((skill) => skill.filePath))] : [];

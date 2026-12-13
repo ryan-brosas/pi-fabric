@@ -171,4 +171,26 @@ describe("LiteralCallScanner", () => {
     const found = scanner.push("await state.get({ key: \"k\", offset: -2, ratio: 0.5 });");
     expect(found).toEqual([{ ref: "state.get", args: { key: "k", offset: -2, ratio: 0.5 } }]);
   });
+
+  it("folds top-level plain object/array constants unless mutated", () => {
+    const folded = new LiteralCallScanner().push(`
+      const opts = { offset: 10, limit: 5 };
+      await pi.read("src/a.ts", opts);
+    `);
+    expect(folded).toEqual([{ ref: "pi.read", args: { path: "src/a.ts", offset: 10, limit: 5 } }]);
+
+    const mutatedObj = new LiteralCallScanner().push(`
+      const opts = { offset: 10, limit: 5 };
+      opts.offset = 99;
+      await pi.read("src/a.ts", opts);
+    `);
+    expect(mutatedObj).toEqual([]);
+
+    const mutatedArr = new LiteralCallScanner().push(`
+      const items = ["a", "b"];
+      items.push("c");
+      await state.set({ key: "k", value: items });
+    `);
+    expect(mutatedArr).toEqual([]);
+  });
 });

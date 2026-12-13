@@ -78,6 +78,7 @@ import {
   FUZZY_RESOLUTION_MARKERS,
   aliasThinking,
   assertExactModelRequest,
+  resolveAliasFailoverTargets,
   resolvePiModelSelector,
   resolveFabricModel,
   type FabricModelCandidate,
@@ -431,6 +432,7 @@ export class AgentsProvider implements FabricProvider {
     readonly residency?: ResidencyClient,
     readonly ownsRuntime = true,
     readonly modelsConfig: () => FabricModelsConfig = () => DEFAULT_FABRIC_CONFIG.models,
+    readonly resolveGlobalPiModel?: (model: string) => string,
   ) {
     this.#router = new AgentMessageRouter(
       manager, actorManager, mainAgent, participants, control,
@@ -511,6 +513,28 @@ export class AgentsProvider implements FabricProvider {
     return `${resolved.provider}/${resolved.id}`;
   }
 
+  #resolvePiFailoverModels(
+    model: string,
+    resolved: string,
+    context: FabricInvocationContext,
+  ): string[] {
+    let available: FabricModelCandidate[] = [];
+    try {
+      available = context.extensionContext.modelRegistry.getAvailable().map((candidate) => ({
+        provider: String(candidate.provider),
+        id: String(candidate.id),
+        ...(typeof candidate.name === "string" ? { name: candidate.name } : {}),
+      }));
+    } catch {
+      return [];
+    }
+    return resolveAliasFailoverTargets(model, {
+      aliases: this.modelsConfig().aliases,
+      available,
+      exclude: new Set([resolved]),
+    }).map((candidate) => `${candidate.provider}/${candidate.id}`);
+  }
+
   /** Roots for named agent files. Project files load only for a project the host trusts. */
   #agentFileRoots(context: FabricInvocationContext) {
     const trusted = context.extensionContext?.isProjectTrusted;
@@ -564,10 +588,14 @@ export class AgentsProvider implements FabricProvider {
       ? args.thinking
       : aliasThinking(this.modelsConfig().aliases, model);
     const resolved = this.#resolvePiModel(model, context);
+    const fallbackModels = Array.isArray(args.fallbackModels)
+      ? args.fallbackModels
+      : this.#resolvePiFailoverModels(model, resolved, context);
     return {
       ...args,
       ...(thinking ? { thinking } : {}),
       ...(resolved === model ? {} : { model: resolved }),
+      ...(fallbackModels.length > 0 ? { fallbackModels } : {}),
     };
   }
 
@@ -733,7 +761,7 @@ export class AgentsProvider implements FabricProvider {
             runArgs,
             this.#applySeed(
               runArgs,
-              runRequest(this.#resolvePiModelArgs(runArgs, context), context, this.manager, this.modelsConfig()),
+              runRequest(this.#resolvePiModelArgs({ ...runArgs, autoQueue: false }, context), context, this.manager, this.modelsConfig()),
               context,
             ),
             context,
@@ -1109,6 +1137,25 @@ export class AgentsProvider implements FabricProvider {
           ? this.residency.cleanupAgent(id, args.deleteBranch === true)
           : this.manager.cleanup(id, args.deleteBranch === true);
       }
+      case "diff": {
+        const id = String(args.id);
+        return this.manager.diffWorktree(id, {
+          ...(typeof args.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+          ...(Array.isArray(args.files) ? { files: args.files as string[] } : {}),
+        });
+      }
+      case "merge": {
+        const id = String(args.id);
+        return this.manager.mergeWorktree(id, {
+          ...(args.strategy === "ff-only" || args.strategy === "merge" || args.strategy === "squash"
+            ? { strategy: args.strategy }
+            : {}),
+          ...(typeof args.commitMessage === "string" ? { commitMessage: args.commitMessage } : {}),
+          ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
+          ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
+          ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
+        });
+      }
       case "create": {
         await this.manager.ensureRunnerModules?.(
           typeof args.runner === "string" ? args.runner : this.manager.config.runner,
@@ -1133,12 +1180,14 @@ export class AgentsProvider implements FabricProvider {
         const overrides = ownsActor
           ? this.#resolvePiRunBinding(requestedOverrides, actor!.runner, context)
           : requestedOverrides;
-        context.activity?.({
-          type: "entity",
-          id: actor?.id ?? participant!.id,
-          kind: "actor",
-          name: actor?.name ?? participant!.name,
-        });
+        if (actor || participant) {
+          context.activity?.({
+            type: "entity",
+            id: actor?.id ?? participant!.id,
+            kind: "actor",
+            name: actor?.name ?? participant!.name,
+          });
+        }
         if (actor && ownsActor) {
           return waitWithActorProgress(
             this.manager,
@@ -1150,7 +1199,37 @@ export class AgentsProvider implements FabricProvider {
             this.agentToolPreviewEnabled,
           );
         }
-        if (!participant) throw new Error(`Fabric actor ${actor!.id} has no live execution owner`);
+        if (!participant) {
+          if (this.manager.config.sharedDaemon?.mode !== "off") {
+            const factoryResult = await this.#withDaemonClient(false, async (client) => {
+              const found = await client.factoryGetActor(id, this.manager.cwd);
+              if (!found) return undefined;
+              context.activity?.({ type: "entity", id: found.id, kind: "actor", name: found.name });
+              return client.factoryAskActor(
+                found.id,
+                message,
+                args.data,
+                typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+                found.cwd,
+              );
+            });
+            if (factoryResult !== undefined) {
+              const resObj = (factoryResult.result ?? {}) as { text?: string; structured?: unknown; usage?: unknown };
+              return {
+                id: factoryResult.job.id,
+                actorId: factoryResult.actor.id,
+                actorName: factoryResult.actor.name,
+                direction: "out",
+                source: "daemon-factory",
+                createdAt: Date.now(),
+                ...(resObj.text !== undefined ? { text: resObj.text } : {}),
+                ...(resObj.structured !== undefined ? { data: resObj.structured } : {}),
+                ...(resObj.usage !== undefined ? { usage: resObj.usage } : {}),
+              };
+            }
+          }
+          throw new Error(`Fabric actor ${actor?.id ?? id} has no live execution owner`);
+        }
         if (!participant.capabilities.includes("ask")) {
           throw new Error(`Fabric actor owner ${participant.ownerHostId} does not support remote ask`);
         }
@@ -1182,15 +1261,38 @@ export class AgentsProvider implements FabricProvider {
           },
         );
       }
-      case "tell":
+      case "tell": {
+        const id = String(args.id);
+        const message = String(args.message);
+        const { actor, participant } = this.#resolveActorTarget(id);
+        if (!actor && !participant && this.manager.config.sharedDaemon?.mode !== "off") {
+          const told = await this.#withDaemonClient(false, async (client) => {
+            const found = await client.factoryGetActor(id, this.manager.cwd);
+            if (!found) return undefined;
+            return client.factoryTellActor(found.id, message, args.data, found.cwd);
+          });
+          if (told) {
+            return {
+              id: told.job.id,
+              actorId: told.actor.id,
+              actorName: told.actor.name,
+              direction: "in",
+              source: "daemon-factory",
+              createdAt: told.job.createdAt,
+              text: message,
+              ...(args.data !== undefined ? { data: args.data } : {}),
+            };
+          }
+        }
         return this.routeMessage(
-          String(args.id),
-          String(args.message),
+          id,
+          message,
           args.data,
           "followUp",
           context,
           { binding: actorRunBinding(args) },
         );
+      }
       case "steer":
         return this.routeMessage(
           String(args.id),
@@ -1225,10 +1327,36 @@ export class AgentsProvider implements FabricProvider {
         });
         return result;
       }
-      case "actorStatus":
-        return this.actorManager.status(String(args.id));
-      case "actors":
-        return args.scope === "global" ? this.globalActors.list() : this.actorManager.list();
+      case "actorStatus": {
+        const id = String(args.id);
+        try {
+          return this.actorManager.status(id);
+        } catch (error) {
+          if (this.manager.config.sharedDaemon?.mode !== "off") {
+            const found = await this.#withDaemonClient(false, (client) =>
+              client.factoryGetActor(id, this.manager.cwd),
+            );
+            if (found) return this.#toFabricActorInfo(found);
+          }
+          throw error;
+        }
+      }
+      case "actors": {
+        if (args.scope === "global") return this.globalActors.list();
+        const local = this.actorManager.list();
+        if (this.manager.config.sharedDaemon?.mode === "off") return local;
+        const factoryActors = await this.#withDaemonClient(false, async (client) => {
+          const { actors } = await client.factoryListActors(this.manager.cwd);
+          return actors;
+        });
+        if (!factoryActors?.length) return local;
+        const seen = new Set(local.map((a) => a.id));
+        const merged = [...local];
+        for (const fa of factoryActors) {
+          if (!seen.has(fa.id)) merged.push(this.#toFabricActorInfo(fa));
+        }
+        return merged;
+      }
       case "messages": {
         const actor = this.actorManager.status(String(args.id));
         return this.actorManager.messages(
@@ -1239,68 +1367,143 @@ export class AgentsProvider implements FabricProvider {
       case "setModel": {
         const id = String(args.id);
         const model = typeof args.model === "string" ? args.model.trim() : "";
-        const target = this.#resolveActorTarget(id);
-        const ownsActor = target.actor ? this.actorManager.owns(target.actor.id) : false;
-        const runner = target.actor?.runner ?? target.participant!.runner;
-        const resolvedModel = model && ownsActor
-          ? this.#resolvePiModelArgs({ model }, context, runner).model as string
-          : model || undefined;
-        return this.actorManager.setModel(
-          id,
-          resolvedModel,
-          args.scope === "project" ? "project" : "session",
-        );
+        const scope = args.scope === "project" ? "project" : "session";
+        const { actor, participant } = this.#resolveActorTarget(id);
+        const ownsActor = actor ? this.actorManager.owns(actor.id) : false;
+        const runner = actor?.runner ?? participant?.runner ?? this.manager.config.runner;
+        const resolvedModel = model
+          ? (this.#resolvePiModelArgs({ model }, context, runner).model as string)
+          : undefined;
+        if (actor && (scope === "session" || ownsActor)) {
+          return this.actorManager.setModel(actor.id, resolvedModel, scope);
+        }
+        const residency = actor?.residency ?? participant?.residency;
+        if (residency === "durable") {
+          const targetId = actor?.id ?? participant!.id;
+          return this.#residentActorTarget().updateActor(targetId, {
+            operation: "setModel",
+            ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+            scope,
+          });
+        }
+        return this.actorManager.setModel(id, resolvedModel, scope);
       }
-      case "setThinking":
-        return this.actorManager.setThinking(
-          String(args.id),
-          typeof args.thinking === "string" ? args.thinking : undefined,
-          args.scope === "project" ? "project" : "session",
-        );
+      case "setThinking": {
+        const id = String(args.id);
+        const thinking = typeof args.thinking === "string" ? (args.thinking as import("../thinking.js").FabricThinking) : undefined;
+        const scope = args.scope === "project" ? "project" : "session";
+        const { actor, participant } = this.#resolveActorTarget(id);
+        const ownsActor = actor ? this.actorManager.owns(actor.id) : false;
+        if (actor && (scope === "session" || ownsActor)) {
+          return this.actorManager.setThinking(actor.id, thinking, scope);
+        }
+        const residency = actor?.residency ?? participant?.residency;
+        if (residency === "durable") {
+          const targetId = actor?.id ?? participant!.id;
+          return this.#residentActorTarget().updateActor(targetId, {
+            operation: "setThinking",
+            ...(thinking !== undefined ? { thinking } : {}),
+            scope,
+          });
+        }
+        return this.actorManager.setThinking(id, thinking, scope);
+      }
       case "setTools": {
+        const id = String(args.id);
         const tools = stringArray(args.tools) ?? [];
         if (args.scope === "global") {
-          return this.globalActors.update(String(args.id), { tools });
+          return this.globalActors.update(id, { tools });
         }
-        return this.actorManager.setTools(String(args.id), tools);
+        const { actor, participant } = this.#resolveActorTarget(id);
+        if (actor && this.actorManager.owns(actor.id)) {
+          return this.actorManager.setTools(actor.id, tools);
+        }
+        if ((actor?.residency ?? participant?.residency) === "durable") {
+          return this.#residentActorTarget().updateActor(actor?.id ?? participant!.id, {
+            operation: "setTools",
+            tools,
+          });
+        }
+        return this.actorManager.setTools(id, tools);
       }
       case "setEvents": {
+        const id = String(args.id);
         const events = Array.isArray(args.events)
           ? args.events.filter(
               (event): event is FabricActorHostEvent => isFabricActorHostEvent(event),
             )
           : [];
-        return this.actorManager.setEvents(String(args.id), events);
+        if (args.scope === "global") {
+          return this.globalActors.update(id, { events });
+        }
+        const { actor, participant } = this.#resolveActorTarget(id);
+        if (actor && this.actorManager.owns(actor.id)) {
+          return this.actorManager.setEvents(actor.id, events);
+        }
+        if ((actor?.residency ?? participant?.residency) === "durable") {
+          return this.#residentActorTarget().updateActor(actor?.id ?? participant!.id, {
+            operation: "setEvents",
+            events,
+          });
+        }
+        return this.actorManager.setEvents(id, events);
       }
       case "setDeliveryPolicy": {
+        const id = String(args.id);
         const delivery = args.delivery as FabricActorDelivery;
         if (typeof args.triggerTurn !== "boolean") {
           throw new Error("setDeliveryPolicy requires explicit triggerTurn: true or false");
         }
         const triggerTurn = args.triggerTurn;
         if (args.scope === "global") {
-          return this.globalActors.update(String(args.id), { delivery, triggerTurn });
+          return this.globalActors.update(id, { delivery, triggerTurn });
         }
-        return this.actorManager.setDeliveryPolicy(String(args.id), delivery, triggerTurn);
+        const { actor, participant } = this.#resolveActorTarget(id);
+        if (actor && this.actorManager.owns(actor.id)) {
+          return this.actorManager.setDeliveryPolicy(actor.id, delivery, triggerTurn);
+        }
+        if ((actor?.residency ?? participant?.residency) === "durable") {
+          return this.#residentActorTarget().updateActor(actor?.id ?? participant!.id, {
+            operation: "setDeliveryPolicy",
+            delivery,
+            triggerTurn,
+          });
+        }
+        return this.actorManager.setDeliveryPolicy(id, delivery, triggerTurn);
       }
       case "clearMessages":
         return this.actorManager.clearMessages(String(args.id));
       case "remove": {
         if (args.scope === "global") return this.globalActors.remove(String(args.id));
-        const { actor, participant } = this.#resolveActorTarget(String(args.id));
+        const target = String(args.id);
+        const { actor, participant } = this.#resolveActorTarget(target);
         if (actor && this.actorManager.owns(actor.id)) return this.actorManager.remove(actor.id);
+        if (!actor && !participant && this.manager.config.sharedDaemon?.mode !== "off") {
+          const removed = await this.#withDaemonClient(false, (client) =>
+            client.factoryDeleteActor(target, this.manager.cwd),
+          );
+          if (removed?.deleted) return { removed: true, id: target };
+        }
         const residency = actor?.residency ?? participant?.residency;
         if (residency !== "durable") throw new Error("Only the owning host can remove this actor");
         const id = actor?.id ?? participant!.id;
-        return this.residency
-          ? this.residency.removeActor(id)
-          : this.#residentActorClient().removeActor(id);
+        return this.#residentActorTarget().removeActor(id);
       }
       case "setInstructions": {
         const id = String(args.id);
         const instructions = String(args.instructions);
         if (args.scope === "global") {
           return this.globalActors.update(id, { instructions });
+        }
+        const { actor, participant } = this.#resolveActorTarget(id);
+        if (actor && this.actorManager.owns(actor.id)) {
+          return this.actorManager.setInstructions(actor.id, instructions);
+        }
+        if ((actor?.residency ?? participant?.residency) === "durable") {
+          return this.#residentActorTarget().updateActor(actor?.id ?? participant!.id, {
+            operation: "setInstructions",
+            instructions,
+          });
         }
         return this.actorManager.setInstructions(id, instructions);
       }
@@ -1312,24 +1515,9 @@ export class AgentsProvider implements FabricProvider {
               ? args.name.trim()
               : "";
         if (!key) throw new Error("Import requires a template id or name");
-        const def = this.globalActors.resolve(key);
-        if (!def) throw new Error(`Unknown global actor: ${key}`);
-        await this.manager.ensureRunnerModules?.(def.runner ?? this.manager.config.runner);
         const as =
           typeof args.as === "string" && args.as.trim() ? args.as.trim() : undefined;
-        const request = this.globalActors.toRequest(def, as);
-        const resolvedRequest = request.model
-          ? {
-              ...request,
-              model: this.#resolvePiModelArgs(
-                { model: request.model },
-                context,
-                request.runner ?? this.manager.config.runner,
-              ).model as string,
-            }
-          : request;
-        const actor = await this.#createActor(resolvedRequest);
-        this.participants.scheduleRefresh();
+        const { actor } = await this.importGlobalActor(key, as, context);
         context.activity?.({ type: "entity", id: actor.id, kind: "actor", name: actor.name });
         return actor;
       }
@@ -1348,12 +1536,37 @@ export class AgentsProvider implements FabricProvider {
         const before = typeof args.before === "number" ? args.before : undefined;
         try {
           const actor = this.actorManager.status(id);
-          return this.actorManager.readLog(actor.id, {
+          const actorLog = this.actorManager.readLog(actor.id, {
             type,
             lines,
             ...(runId ? { runId } : {}),
             ...(before !== undefined ? { before } : {}),
           });
+          if (
+            actorLog.session.length === 0 &&
+            (!actorLog.run || actorLog.run.events.length === 0) &&
+            actor.runner === "pi-durable"
+          ) {
+            const daemonEntries = await this.#readDaemonEntries(
+              `actor:${actor.id}`,
+              lines,
+              before,
+            );
+            if (daemonEntries && daemonEntries.items.length > 0) {
+              return {
+                ...actorLog,
+                session: daemonEntries.items.map((item, idx) => ({
+                  index: idx,
+                  offset: idx,
+                  raw: JSON.stringify(item),
+                  parsed: item,
+                })),
+                sessionHasMore: daemonEntries.next !== undefined,
+                daemonEntries: daemonEntries.items,
+              };
+            }
+          }
+          return actorLog;
         } catch (error) {
           if (!(error instanceof Error && /Unknown Fabric actor/.test(error.message))) throw error;
           /* not an actor — fall through to agent */
@@ -1369,12 +1582,101 @@ export class AgentsProvider implements FabricProvider {
         } catch (error) {
           // A durable run another root session of this project spawned.
           if (!(error instanceof Error && /Unknown Fabric agent/.test(error.message))) throw error;
-          if (!this.residency?.hasProjectAgent(id)) throw error;
-          return this.residency.readAgentLog(id, { lines, ...(before !== undefined ? { before } : {}) });
+          if (this.residency?.hasProjectAgent(id)) {
+            return this.residency.readAgentLog(id, { lines, ...(before !== undefined ? { before } : {}) });
+          }
+          const daemonEntries = await this.#readDaemonEntries(id, lines, before);
+          if (daemonEntries && daemonEntries.items.length > 0) {
+            return {
+              id,
+              events: daemonEntries.items.map((item, idx) => ({
+                index: idx,
+                offset: idx,
+                raw: JSON.stringify(item),
+                parsed: item,
+              })),
+              hasMore: daemonEntries.next !== undefined,
+              daemonEntries: daemonEntries.items,
+            };
+          }
+          throw error;
         }
       }
-      default:
+      default: {
+        const factory = await this.#invokeFactoryAction(actionName, args, context);
+        if (factory.handled) return factory.value;
         throw new Error(`Unknown agents action: ${actionName}`);
+      }
+    }
+  }
+
+  async #invokeFactoryAction(
+    actionName: string,
+    args: Record<string, unknown>,
+    context: FabricInvocationContext,
+  ): Promise<{ handled: true; value: unknown } | { handled: false }> {
+    const resolvedCwd = typeof args.cwd === "string" ? this.manager.resolveCwd(args.cwd) : this.manager.cwd;
+    switch (actionName) {
+      case "enqueue": {
+        const model =
+          typeof args.model === "string" && args.model.trim()
+            ? (this.#resolvePiModelArgs({ model: args.model }, context).model as string)
+            : undefined;
+        return {
+          handled: true,
+          value: await this.#withDaemonClient(true, (client) =>
+            client.factoryEnqueueJob({
+              ...(args as import("../daemon/protocol.js").DaemonFactoryEnqueueParams),
+              ...(model ? { model } : {}),
+              cwd: resolvedCwd,
+            }),
+          ),
+        };
+      }
+      case "jobs": {
+        const res = await this.#withDaemonClient(false, (client) =>
+          client.factoryListJobs(args as import("../daemon/protocol.js").DaemonFactoryJobsFilter),
+        );
+        return { handled: true, value: res?.jobs ?? [] };
+      }
+      case "job": {
+        const id = String(args.id);
+        return {
+          handled: true,
+          value: (await this.#withDaemonClient(false, (client) => client.factoryGetJob(id))) ?? null,
+        };
+      }
+      case "retryJob":
+        return {
+          handled: true,
+          value: await this.#withDaemonClient(true, (client) => client.factoryRetryJob(String(args.id))),
+        };
+      case "cancelJob":
+        return {
+          handled: true,
+          value: await this.#withDaemonClient(true, (client) => client.factoryCancelJob(String(args.id))),
+        };
+      case "schedule":
+        return {
+          handled: true,
+          value: await this.#withDaemonClient(true, (client) =>
+            client.factoryUpsertSchedule({
+              ...(args as unknown as import("../daemon/protocol.js").DaemonFactoryScheduleUpsertParams),
+              cwd: resolvedCwd,
+            }),
+          ),
+        };
+      case "schedules": {
+        const res = await this.#withDaemonClient(false, (client) => client.factoryListSchedules());
+        return { handled: true, value: res?.schedules ?? [] };
+      }
+      case "unschedule":
+        return {
+          handled: true,
+          value: await this.#withDaemonClient(true, (client) => client.factoryDeleteSchedule(String(args.id))),
+        };
+      default:
+        return { handled: false };
     }
   }
 
@@ -1424,11 +1726,109 @@ export class AgentsProvider implements FabricProvider {
     return this.#router.acceptControl(command, from, signal);
   }
 
+  async importGlobalActor(
+    key: string,
+    as?: string,
+    context?: FabricInvocationContext,
+  ): Promise<{ def: import("../actors/types.js").GlobalActorDefinition; actor: FabricActorInfo }> {
+    const def = this.globalActors.resolve(key);
+    if (!def) throw new Error(`Unknown global actor: ${key}`);
+    const runner = def.runner ?? this.manager.config.runner;
+    await this.manager.ensureRunnerModules?.(runner);
+    const request = this.globalActors.toRequest(def, as);
+    let resolvedModel = request.model;
+    if (request.model) {
+      if (context) {
+        resolvedModel = this.#resolvePiModelArgs({ model: request.model }, context, runner).model as string;
+      } else if ((runner === "pi" || runner === "pi-durable") && this.resolveGlobalPiModel) {
+        resolvedModel = this.resolveGlobalPiModel(request.model);
+      }
+    }
+    const resolvedRequest = resolvedModel ? { ...request, model: resolvedModel } : request;
+    const actor = await this.#createActor(resolvedRequest);
+    this.participants.scheduleRefresh();
+    return { def, actor };
+  }
+
   #resolveActorTarget(id: string): {
     actor?: FabricActorInfo;
     participant?: FabricParticipantInfo;
   } {
     return this.#router.resolveActorTarget(id);
+  }
+
+  #residentActorTarget(): ResidencyClient | ResidentActorClient {
+    return this.residency ?? this.#residentActorClient();
+  }
+
+  async #withDaemonClient<T>(
+    ensureStart: boolean,
+    fn: (client: import("../daemon/client.js").FabricDaemonClient) => Promise<T>,
+  ): Promise<T | undefined> {
+    const { FabricDaemonClient } = await import("../daemon/client.js");
+    const opts = this.manager.getSharedDaemonClientOptions();
+    const client = ensureStart
+      ? await FabricDaemonClient.ensureConnected(opts)
+      : await FabricDaemonClient.connectExisting(opts);
+    if (!client) return undefined;
+    try {
+      return await fn(client);
+    } finally {
+      client.close();
+    }
+  }
+
+  #toFabricActorInfo(actor: import("../daemon/protocol.js").DaemonFactoryActor): FabricActorInfo {
+    const def = actor.definition;
+    return {
+      id: actor.id,
+      scope: "project",
+      name: actor.name,
+      status: actor.status === "running" ? "running" : actor.status === "stopped" ? "stopped" : "idle",
+      runner: "pi-durable",
+      events: [],
+      topics: def.topics ? [...def.topics] : [],
+      delivery: def.delivery ?? "followUp",
+      responseMode: def.responseMode ?? "text",
+      triggerTurn: def.triggerTurn ?? true,
+      coalesce: def.coalesce ?? false,
+      residency: "durable",
+      ...(def.model ? { model: def.model } : {}),
+      ...(def.thinking ? { thinking: def.thinking } : {}),
+      ...(def.tools ? { tools: [...def.tools] } : {}),
+      ...(def.timeoutMs !== undefined ? { timeoutMs: def.timeoutMs } : {}),
+      ...(def.extensions !== undefined ? { extensions: def.extensions } : {}),
+      queued: 0,
+      messages: 0,
+      createdAt: actor.createdAt,
+      updatedAt: actor.updatedAt,
+      ...(actor.lastError ? { lastError: actor.lastError } : {}),
+    };
+  }
+
+  async #readDaemonEntries(
+    conversationId: string,
+    lines: number,
+    before?: number,
+  ): Promise<{ items: unknown[]; next?: unknown } | undefined> {
+    try {
+      const { FabricDaemonClient } = await import("../daemon/client.js");
+      const client = await FabricDaemonClient.connectExisting(
+        this.manager.getSharedDaemonClientOptions(),
+      );
+      if (!client) return undefined;
+      try {
+        return await client.entries({
+          conversationId,
+          limit: lines,
+          ...(before !== undefined ? { before } : {}),
+        });
+      } finally {
+        client.close();
+      }
+    } catch {
+      return undefined;
+    }
   }
 
   async #createActor(request: FabricActorRequest): Promise<FabricActorInfo> {
@@ -1445,14 +1845,56 @@ export class AgentsProvider implements FabricProvider {
       ...(kernel ? { kernel, pythonRuntime: this.manager.resolvePythonRuntime(request.pythonRuntime) } : {}),
       ...(principalScope ? { principalScope } : {}),
     };
-    if (request.residency !== "durable") return this.actorManager.create(request);
+    if (request.residency !== "durable") {
+      try {
+        return await this.actorManager.create(request);
+      } catch (error) {
+        if (request.scope === undefined && error instanceof ActorRegistryOwnershipError) {
+          return await this.actorManager.create({ ...request, scope: "session" });
+        }
+        throw error;
+      }
+    }
+    if (request.requires?.length) {
+      throw new Error("Durable actors do not support requires capability bindings");
+    }
     this.#assertUnconfinedDurable();
+    const effectiveRunner = request.runner ?? this.manager.config.runner;
+    if (
+      effectiveRunner === "pi-durable" &&
+      this.manager.config.sharedDaemon?.mode === "always" &&
+      !request.validWhile &&
+      !request.events?.length &&
+      !this.manager.config.launchWrapper &&
+      !process.env.PI_FABRIC_WRITE_POLICY
+    ) {
+      const created = await this.#withDaemonClient(true, (client) =>
+        client.factoryUpsertActor({
+          name: request.name,
+          cwd: this.manager.cwd,
+          definition: {
+            instructions: request.instructions,
+            ...(request.model ? { model: request.model } : {}),
+            ...(request.thinking ? { thinking: request.thinking } : {}),
+            ...(request.tools ? { tools: [...request.tools] } : {}),
+            ...(request.topics ? { topics: [...request.topics] } : {}),
+            ...(request.delivery ? { delivery: request.delivery } : {}),
+            ...(request.responseMode ? { responseMode: request.responseMode } : {}),
+            ...(request.triggerTurn !== undefined ? { triggerTurn: request.triggerTurn } : {}),
+            ...(request.coalesce !== undefined ? { coalesce: request.coalesce } : {}),
+            ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+            ...(request.extensions !== undefined ? { extensions: request.extensions } : {}),
+          },
+        }),
+      );
+      if (created) return this.#toFabricActorInfo(created);
+    }
     if (!this.residency) return this.#residentActorClient().createActor(request);
 
     await this.residency.ensureHost();
     // Custom durable runners must go through ResidentHost.createActor so the
     // host imports and records their residentModule under residencyRoot/actors.
-    if (request.runner && !BUILT_IN_RUNNER_IDS.has(request.runner) && !request.requires?.length) {
+    if (request.runner && !BUILT_IN_RUNNER_IDS.has(request.runner)) {
       return this.residency.createActor(request);
     }
     let actor: FabricActorInfo;

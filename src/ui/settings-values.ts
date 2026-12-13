@@ -21,6 +21,7 @@ export const WIDGET_MODES = ["auto", "always", "hidden"] as const;
 export const TOOL_DISPLAY_MODES = ["full", "compact"] as const;
 export const RESULT_FORMATS = ["auto", "yaml", "json", "text"] as const;
 export const EXECUTOR_KERNELS = ["typescript", "python"] as const;
+export const EXECUTOR_TYPE_CHECK_MODES = ["full", "fast"] as const;
 export const PYTHON_RUNTIMES = ["monty", "cpython"] as const;
 export const EXECUTOR_RUNTIMES = ["quickjs", "node-process", "bun-process"] as const;
 export const SCHEMA_MODES = ["off", "audit", "enforce"] as const;
@@ -223,11 +224,23 @@ export const coerceValue = (id: string, value: string, config: FabricConfig): un
     const current = getPath(config, id);
     return typeof current === "number" ? current : 160;
   }
+  if (id === "prewalk.compactOnReturnMinTokens") {
+    return value === "off" ? 0 : parseFormattedNumericValue(value);
+  }
   const current = getPath(config, id);
   // prewalk.enabled is enabled by default and omitted from normalized
   // configs unless false, and ui.sessionLabel stays raw until first use, so
   // their controls still need an explicit boolean type.
-  if (typeof current === "boolean" || id === "prewalk.enabled" || id === "ui.sessionLabel.footer" || id === "agents.recursive") {
+  if (
+    typeof current === "boolean" ||
+    id === "prewalk.enabled" ||
+    id === "ui.sessionLabel.footer" ||
+    id === "agents.recursive" ||
+    id === "approvals.taintEscalation" ||
+    id === "executor.hashline" ||
+    id === "memory.fts" ||
+    id === "memory.pageHistory"
+  ) {
     return value === "true";
   }
   if (typeof current === "number") return parseFormattedNumericValue(value);

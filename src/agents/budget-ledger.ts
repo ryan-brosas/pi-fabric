@@ -113,19 +113,45 @@ export function clearOwnedBudgetEnv(): void {
   delete process.env[ENV_BUDGET_ID];
 }
 
-/**
- * Sum the append-only ledger. Malformed lines are tolerated, matching ypi's
- * rlm_cost parser: a single bad entry must not abort the whole read.
- */
-export function readBudgetLedger(file: string): BudgetLedgerSummary {
-  let cost = 0;
-  let tokens = 0;
+const MAX_LEDGER_CACHE_ENTRIES = 32;
+const ledgerCache = new Map<string, { mtimeMs: number; size: number; summary: BudgetLedgerSummary }>();
+const unpersistedSpend = new Map<string, BudgetLedgerSummary>();
+
+const addSummary = (base: BudgetLedgerSummary, extra: BudgetLedgerSummary | undefined): BudgetLedgerSummary =>
+  extra
+    ? { cost: base.cost + extra.cost, tokens: base.tokens + extra.tokens }
+    : base;
+
+const readLedgerInternal = (file: string, strict: boolean): BudgetLedgerSummary => {
+  const fallback = unpersistedSpend.get(file);
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(file);
+  } catch (error) {
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code === "ENOENT" || !strict) {
+      return addSummary({ cost: 0, tokens: 0 }, fallback);
+    }
+    throw new Error(`Failed to stat active Fabric budget ledger at ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const cached = ledgerCache.get(file);
+  if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+    ledgerCache.delete(file);
+    ledgerCache.set(file, cached);
+    return addSummary(cached.summary, fallback);
+  }
   let raw: string;
   try {
     raw = fs.readFileSync(file, "utf8");
-  } catch {
-    return { cost, tokens };
+  } catch (error) {
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code === "ENOENT" || !strict) {
+      return addSummary({ cost: 0, tokens: 0 }, fallback);
+    }
+    throw new Error(`Failed to read active Fabric budget ledger at ${file}: ${error instanceof Error ? error.message : String(error)}`);
   }
+  let cost = 0;
+  let tokens = 0;
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
@@ -136,7 +162,32 @@ export function readBudgetLedger(file: string): BudgetLedgerSummary {
       // Ignore malformed cost lines; the ledger is best-effort.
     }
   }
-  return { cost, tokens };
+  const summary = { cost, tokens };
+  ledgerCache.delete(file);
+  ledgerCache.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, summary });
+  while (ledgerCache.size > MAX_LEDGER_CACHE_ENTRIES) {
+    const oldest = ledgerCache.keys().next().value;
+    if (oldest === undefined) break;
+    ledgerCache.delete(oldest);
+  }
+  return addSummary(summary, fallback);
+};
+
+/**
+ * Sum the append-only ledger using a stat-validated cache. Missing or unreadable
+ * files degrade to zero plus any locally tracked unpersisted fallback spend.
+ */
+export function readBudgetLedger(file: string): BudgetLedgerSummary {
+  return readLedgerInternal(file, false);
+}
+
+/**
+ * Strict ledger read for active budget enforcement: treats ENOENT as zero
+ * (plus any local unpersisted fallback), and throws on non-ENOENT I/O errors
+ * so permission or corruption failures fail closed rather than bypassing spend caps.
+ */
+export function readBudgetLedgerStrict(file: string): BudgetLedgerSummary {
+  return readLedgerInternal(file, true);
 }
 
 /**
@@ -147,9 +198,16 @@ export function readBudgetLedger(file: string): BudgetLedgerSummary {
 export function appendBudgetLedger(file: string, entry: BudgetLedgerEntry): void {
   try {
     fs.appendFileSync(file, `${JSON.stringify(entry)}\n`);
+    ledgerCache.delete(file);
   } catch {
-    // A ledger write failure must not break the agent run; the next check
-    // still guards against runaway spend via the per-execution call ceiling.
+    // A ledger write failure must not break the agent run, but record spend in
+    // process memory so subsequent checks still account for it, and cap growth
+    // via the per-execution call ceiling.
+    const prev = unpersistedSpend.get(file) ?? { cost: 0, tokens: 0 };
+    unpersistedSpend.set(file, {
+      cost: prev.cost + (Number(entry.cost) || 0),
+      tokens: prev.tokens + (Number(entry.tokens) || 0),
+    });
   }
 }
 

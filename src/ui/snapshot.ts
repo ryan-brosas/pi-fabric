@@ -346,9 +346,16 @@ export const createDashboardSnapshot = (
     })
     .slice(0, 120);
 
+  const pendingPermissions = state.sessionApprovals
+    ?.peekPermissions?.()
+    ?.list()
+    .filter((record) => record.status === "pending")
+    .map(({ id, ref, risk, preview, reason, cwd }) => ({ id, ref, risk, preview, reason, cwd }));
+
   const snapshot: FabricDashboardSnapshot = {
     now: Date.now(),
     shells,
+    ...(pendingPermissions && pendingPermissions.length > 0 ? { pendingPermissions } : {}),
     runs: orderedRuns,
     main,
     peers,

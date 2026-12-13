@@ -184,6 +184,7 @@ export class FabricSpeculationStore implements FabricSpeculationRuntime {
   #inFlightCount(): number {
     let count = 0;
     for (const entry of this.#entries.values()) if (!entry.failed) count += 1;
+    for (const entry of this.#serving) if (!entry.failed) count += 1;
     return count;
   }
 

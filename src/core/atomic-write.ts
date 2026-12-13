@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export interface AtomicWriteOptions {
+export interface RenameAtomicOptions {
+  renameRetries?: number;
+  renameRetryDelayMs?: number;
+}
+
+export interface AtomicWriteOptions extends RenameAtomicOptions {
   // File mode for the committed file (default 0o600) and for mkdir -p of its
   // parent directory (default 0o700).
   mode?: number;
@@ -53,7 +58,7 @@ const syncSleep = (ms: number): void => blockingSleep?.(ms);
 export const renameAtomic = (
   source: string,
   target: string,
-  options?: AtomicWriteOptions,
+  options?: RenameAtomicOptions,
 ): void => {
   const attempts = Math.max(1, options?.renameRetries ?? 8);
   const delay = options?.renameRetryDelayMs ?? 25;

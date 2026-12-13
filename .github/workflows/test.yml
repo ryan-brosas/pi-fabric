@@ -174,3 +174,34 @@ jobs:
         # binaries, spawn, process and watcher fallbacks) so a Linux or Windows
         # break surfaces even when the affected selection is empty.
         run: bun run test:smoke
+
+  smoke-arch:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch Linux prerequisites
+        run: |
+          pacman -Syu --noconfirm --needed git curl unzip xz zstd clang ripgrep bubblewrap python ca-certificates
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-arch-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/pi-recall/bun.lock') }}
+          restore-keys: bun-arch-${{ runner.os }}-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build
+        run: bun run build
+      - name: Check bundled verified-kernel behavior
+        run: bun run proof:dist
+      - name: Arch Linux smoke floor
+        run: bun run test:smoke
+      - name: Test Linux and Omarchy integration
+        run: bunx vitest run tests/linux-omarchy.test.ts
