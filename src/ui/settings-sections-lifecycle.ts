@@ -59,6 +59,10 @@ export const buildCompactionSection = (
             values: COMPACTION_TARGET_RATIOS,
           },
         ),
+        setting("compaction.repairOrphans", "Repair orphans", String(config.compaction.repairOrphans), {
+          description: "Synthesize missing tool results for orphaned tool calls before compaction or context submission.",
+          values: BOOLEANS,
+        }),
       ],
       persist,
     ),
@@ -90,6 +94,14 @@ export const buildExtractiveSection = (
       ] as const).map(([key, label, values]) => setting(`memory.extractive.${key}`, label, String(extractive[key]), {
         submenu: numericSubmenu(theme, values, String, label, "Whole bundles or omission with source addresses; never clipped evidence."),
       })),
+      setting("memory.fts", "SQLite FTS5 recall", String(config.memory.fts === true), {
+        description: "Enable lazy SQLite FTS5 hybrid RRF recall alongside deterministic digest search.",
+        values: BOOLEANS,
+      }),
+      setting("memory.pageHistory", "Page history", String(config.memory.pageHistory !== false), {
+        description: "Enable paged history windows for long sessions.",
+        values: BOOLEANS,
+      }),
     ], persist, { refreshOnChange: false }),
   });
 };

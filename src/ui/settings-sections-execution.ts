@@ -16,6 +16,7 @@ import {
   summaryFor,
   formatBlockedCount,
   EXECUTOR_KERNELS,
+  EXECUTOR_TYPE_CHECK_MODES,
   PYTHON_RUNTIMES,
   EXECUTOR_RUNTIMES,
   formatMs,
@@ -198,6 +199,22 @@ export const buildExecutorSection = (
             ),
           },
         ),
+        setting("executor.typeCheck", "Type check", config.executor.typeCheck, {
+          description: "Full runs TypeScript diagnostics before execution; fast transpiles without full typechecking.",
+          values: EXECUTOR_TYPE_CHECK_MODES,
+        }),
+        setting("executor.zeroVmBypass", "Zero-VM bypass", String(config.executor.zeroVmBypass), {
+          description: "Run simple read-only single-call or sequential fabric_exec scripts directly on host without VM startup.",
+          values: BOOLEANS,
+        }),
+        setting("executor.nativeExecForwarder", "Native exec forwarder", String(config.executor.nativeExecForwarder), {
+          description: "Forward simple native-profile single-tool scripts directly without VM overhead.",
+          values: BOOLEANS,
+        }),
+        setting("executor.hashline", "Hashline edits", String(config.executor.hashline === true), {
+          description: "Opt-in content-hashed line anchors for pi.read/pi.edit to reject stale line edits.",
+          values: BOOLEANS,
+        }),
       ],
       persist,
     ),
