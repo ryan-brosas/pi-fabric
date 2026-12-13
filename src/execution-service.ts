@@ -1836,7 +1836,8 @@ export class FabricExecutionService {
                 args,
                 runtimeSignal,
                 async (setStage) => {
-                  const targetRef = String(args.ref ?? "");
+                  const targetRef =
+                    typeof args === "string" ? args : String(args.ref ?? "");
                   setStage("guard");
                   guardFullCodeRef(targetRef);
                   setStage("resolve");

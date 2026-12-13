@@ -966,6 +966,22 @@ export class FabricRuntimeState {
       extensionContext: context,
       update() {},
     });
+    const deleteActorDaemonConversation = (actorId: string): Promise<void> =>
+      import("./daemon/client.js")
+        .then(async ({ FabricDaemonClient }) => {
+          const client = await FabricDaemonClient.connectExisting({
+            agentDir: resolveAgentDir(),
+            ...(this.#agents?.getSharedDaemonClientOptions() ?? {}),
+          });
+          if (!client) return;
+          try {
+            await client.deleteConversation(`actor:${actorId}`);
+          } finally {
+            client.close();
+          }
+        })
+        .catch(() => undefined);
+    const mainMeshCursorPath = path.join(meshRoot, "actors", "main-mesh-cursor.json");
     this.#actors = new ActorDirectory([
       fabricSessionId,
       identity,
@@ -981,7 +997,9 @@ export class FabricRuntimeState {
             lineageAlive,
             claimResidency: "session",
             rootId: mainAgentId,
+            meshCursorPath: mainMeshCursorPath,
             retention: this.#config.retention,
+            onDeleteActorConversation: deleteActorDaemonConversation,
             resolvePiModel: (model) => resolveParticipantPiModel(model).key,
             acquireCapabilityView: acquireActorCapabilityView,
           }
@@ -993,6 +1011,7 @@ export class FabricRuntimeState {
             claimResidency: "session",
             rootId: mainAgentId,
             retention: this.#config.retention,
+            onDeleteActorConversation: deleteActorDaemonConversation,
             resolvePiModel: (model) => resolveParticipantPiModel(model).key,
             acquireCapabilityView: acquireActorCapabilityView,
           },
@@ -1115,6 +1134,7 @@ export class FabricRuntimeState {
       this.#residency,
       false,
       () => this.#config?.models ?? DEFAULT_FABRIC_CONFIG.models,
+      (model) => resolveParticipantPiModel(model).key,
     );
     if (!this.#managedHost && (this.#config.fullCodeMode || enforceSchema)) {
       this.#observations = new AttachedMonitors(this.shellJobs, localMonitorParticipants(this.#agents, providerParticipants));
@@ -1697,6 +1717,11 @@ export class FabricRuntimeState {
       occurredAt: lifecycleObservedAt(payload),
       ...(metadata !== undefined ? { data: metadata } : {}),
     });
+  }
+
+  async importGlobalActor(key: string, as?: string) {
+    if (!this.#agentsProvider) throw new Error("Fabric agents provider is unavailable");
+    return this.#agentsProvider.importGlobalActor(key, as);
   }
 
   registerExternal(provider: FabricProvider, options: { overwrite?: boolean } = {}): void {

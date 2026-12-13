@@ -209,9 +209,9 @@ export class ActorRegistryOwnershipError extends Error {
 
 export class ActorManager {
   readonly #actors = new Map<string, ManagedActor>();
-  readonly #actorRoot: string;
+  #actorRoot: string | undefined;
   readonly #actorScope: import("./types.js").FabricActorStorageScope;
-  readonly #registry: ActorRegistryStore;
+  #registry: ActorRegistryStore | undefined;
   readonly #persistent: boolean;
   readonly #bindings: ActorBindingStore;
   readonly #mainAgent: FabricMainAgentTarget | undefined;
@@ -221,7 +221,9 @@ export class ActorManager {
   readonly #claimResidency: FabricParticipantResidency | undefined;
   readonly #rootId: string;
   readonly #meshMonitor: ActorMeshMonitor;
+  #meshMonitorStarted = false;
   readonly #relayParticipantSteering: boolean;
+  readonly #onDeleteActorConversation: ((actorId: string) => Promise<void> | void) | undefined;
   readonly #logs: ActorLogStore;
   readonly #acquireCapabilityView:
     | ((
@@ -278,14 +280,14 @@ export class ActorManager {
       meshCursorPath?: string;
       relayParticipantSteering?: boolean;
       retention?: FabricRetentionConfig;
+      onDeleteActorConversation?: (actorId: string) => Promise<void> | void;
       acquireCapabilityView?(
         requirements: readonly FabricCapabilityRequirement[],
         signal: AbortSignal,
       ): Promise<FabricCapabilityViewLease>;
     } = {},
   ) {
-    this.#actorRoot =
-      options.actorRoot ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-actors-"));
+    this.#actorRoot = options.actorRoot;
     this.#actorScope = options.actorScope ?? meshConfig.actorScope;
     this.#persistent = options.persistent ?? false;
     this.#mainAgent = options.mainAgent;
@@ -296,18 +298,21 @@ export class ActorManager {
     this.#claimResidency = options.claimResidency;
     this.#rootId = options.rootId ?? identity.id;
     this.#relayParticipantSteering = options.relayParticipantSteering ?? true;
+    this.#onDeleteActorConversation = options.onDeleteActorConversation;
     this.#logs = new ActorLogStore(
       mesh,
       meshConfig,
       options.retention ?? DEFAULT_FABRIC_CONFIG.retention,
     );
-    this.#registry = new ActorRegistryStore(this.#actorRoot);
+    this.#registry = this.#actorRoot ? new ActorRegistryStore(this.#actorRoot) : undefined;
     this.#bindings = new ActorBindingStore(
       sessionId,
-      this.#persistent && meshConfig.enabled ? this.#actorRoot : undefined,
+      this.#persistent && meshConfig.enabled ? this.#ensureActorRoot() : undefined,
     );
-    if (this.#persistent && meshConfig.enabled) this.#loadActors();
-    this.#registryFingerprint = this.#registry.fingerprint();
+    if (this.#persistent && meshConfig.enabled) {
+      this.#loadActors();
+      this.#registryFingerprint = this.#ensureRegistry().fingerprint();
+    }
     for (const actor of this.#actors.values()) {
       this.#ownership.set(actor.id, this.#ownershipDecision(actor.id));
     }
@@ -329,7 +334,9 @@ export class ActorManager {
         else if (!event.topic.startsWith("fabric.control.")) this.#dispatchMeshEvent(event);
       },
     });
-    this.#meshMonitor.start();
+    if (this.#persistent || this.#relayParticipantSteering) {
+      this.#ensureMeshMonitorStarted();
+    }
   }
 
   subscribe(listener: () => void): () => void {
@@ -435,7 +442,8 @@ export class ActorManager {
     // Forwarded by the creating session (validated, fail closed) or this session's own.
     const principalScope = launchScope(undefined, request.principalScope);
     const id = randomUUID().replaceAll("-", "");
-    const actorDirectory = path.join(this.#actorRoot, id);
+    const actorDirectory = path.join(this.#ensureActorRoot(), id);
+    this.#ensureMeshMonitorStarted();
     const actor: ManagedActor = {
       id,
       name,
@@ -483,6 +491,12 @@ export class ActorManager {
       })
       .catch(() => undefined);
     return this.#publicInfo(actor);
+  }
+
+  hasLocalActor(id: string): boolean {
+    this.#syncActorsFromRegistry();
+    if (this.#actors.has(id)) return true;
+    return [...this.#actors.values()].some((actor) => actor.id.startsWith(id) || actor.name === id);
   }
 
   list(): FabricActorInfo[] {
@@ -1170,6 +1184,7 @@ export class ActorManager {
     await this.#saveActors(new Set([actor.id]));
     await this.mesh.delete({ key: this.#presenceKey(actor.id) }).catch(() => ({ deleted: false }));
     if (retainedRunId) await this.agents.cleanup(retainedRunId).catch(() => ({ cleaned: false }));
+    await Promise.resolve(this.#onDeleteActorConversation?.(actor.id)).catch(() => undefined);
     return { removed: true };
   }
 
@@ -1209,7 +1224,25 @@ export class ActorManager {
     await Promise.allSettled(
       [...this.#actors.values()].map((actor) => actor.drain ?? Promise.resolve()),
     );
-    fs.rmSync(this.#actorRoot, { recursive: true, force: true });
+    if (this.#actorRoot) fs.rmSync(this.#actorRoot, { recursive: true, force: true });
+  }
+
+  #ensureActorRoot(): string {
+    if (!this.#actorRoot) {
+      this.#actorRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-actors-"));
+    }
+    return this.#actorRoot;
+  }
+
+  #ensureRegistry(): ActorRegistryStore {
+    this.#registry ??= new ActorRegistryStore(this.#ensureActorRoot());
+    return this.#registry;
+  }
+
+  #ensureMeshMonitorStarted(): void {
+    if (this.#meshMonitorStarted || this.#closing) return;
+    this.#meshMonitorStarted = true;
+    this.#meshMonitor.start();
   }
 
   #enqueue(
@@ -1366,7 +1399,10 @@ export class ActorManager {
         let committedRefs: string[] | undefined;
         try {
           if (actor.requirements.length > 0) {
-            capabilityLease = await this.#acquireCapabilityView!(
+            if (!this.#acquireCapabilityView) {
+              throw new Error(`Fabric actor ${actor.name} (${actor.id}) requires capabilities without a host view`);
+            }
+            capabilityLease = await this.#acquireCapabilityView(
               actor.requirements,
               abortController.signal,
             );
@@ -1547,6 +1583,7 @@ export class ActorManager {
         }, null, 2),
       ].join("\n\n"),
       name: actor.name,
+      residency: actor.residency,
       runner: actor.runner,
       ...(actor.kernel ? { kernel: actor.kernel } : {}),
       ...(actor.pythonRuntime ? { pythonRuntime: actor.pythonRuntime } : {}),
@@ -1876,7 +1913,8 @@ export class ActorManager {
 
   async #saveActors(removedIds: ReadonlySet<string> = new Set()): Promise<void> {
     if (!this.#persistent || !this.meshConfig.enabled) return;
-    await this.#registry.withLock(() => {
+    const registry = this.#ensureRegistry();
+    await registry.withLock(() => {
       const owned = [...this.#actors.values()].filter((actor) =>
         this.#ownershipDecision(actor.id),
       );
@@ -1884,12 +1922,12 @@ export class ActorManager {
       // entries() throws on any failure but a missing file, so a failed read
       // never rewrites the registry with only this host's actors. Entries
       // that fail validation are kept as written.
-      const preserved = this.#registry
+      const preserved = registry
         .entries()
         .filter((entry) => !isActorRegistryRecord(entry) || !replaced.has(entry.id));
       const actors = [...preserved, ...owned.map((actor) => this.#serializedActor(actor))];
-      this.#registry.write(actors);
-      this.#registryFingerprint = this.#registry.fingerprint();
+      registry.write(actors);
+      this.#registryFingerprint = registry.fingerprint();
       for (const id of removedIds) this.#persistedRoots.delete(id);
       for (const actor of owned) this.#persistedRoots.set(actor.id, actor.rootId);
       for (const record of preserved) {
@@ -1906,11 +1944,13 @@ export class ActorManager {
 
   #syncActorsFromRegistry(): void {
     if (!this.#persistent || this.#closing || this.#reloadingOwnership) return;
-    const fingerprint = this.#registry.fingerprint();
+    const registry = this.#registry;
+    if (!registry) return;
+    const fingerprint = registry.fingerprint();
     if (!fingerprint || fingerprint === this.#registryFingerprint) return;
     let parsed: unknown;
     try {
-      parsed = this.#registry.read();
+      parsed = registry.read();
       if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { actors?: unknown }).actors)) return;
     } catch {
       return; // Keep both the current actors and the fingerprint retryable.
@@ -1942,7 +1982,7 @@ export class ActorManager {
     let parsed: unknown = snapshot;
     if (snapshot === undefined) {
       try {
-        parsed = this.#registry.read();
+        parsed = this.#ensureRegistry().read();
       } catch {
         return false;
       }
@@ -2052,7 +2092,7 @@ export class ActorManager {
           : {}),
         ...(principalScope ? { principalScope } : {}),
         latestActivationSequence: 0,
-        sessionFile: path.join(this.#actorRoot, record.id, "session.jsonl"),
+        sessionFile: path.join(this.#ensureActorRoot(), record.id, "session.jsonl"),
         queue: [],
         draining: false,
         messages: [],
@@ -2266,9 +2306,10 @@ export class ActorManager {
     let adopted = false;
     try {
       const expectedRootId = actor.rootId;
-      adopted = await this.#registry.withLock(() => {
+      adopted = await this.#ensureRegistry().withLock(() => {
         if (this.#closing || this.#actors.get(actor.id) !== actor || actor.drain) return false;
-        const entries = this.#registry.entries();
+        const registry = this.#ensureRegistry();
+        const entries = registry.entries();
         const records = entries.filter(isActorRegistryRecord);
         const current = records.find((record) => record.id === actor.id);
         // A racing adopter rewrote the lineage since we loaded it; they win.
@@ -2291,7 +2332,7 @@ export class ActorManager {
         );
         const hydrated = this.#loadActors(false, { actors: [candidate] }, {
           target: actor,
-          commit: () => this.#registry.write([...preserved, candidate]),
+          commit: () => this.#ensureRegistry().write([...preserved, candidate]),
         });
         if (!hydrated) return false;
         for (const record of records) {
@@ -2303,7 +2344,7 @@ export class ActorManager {
       if (adopted) {
         this.#persistedRoots.set(actor.id, this.#rootId);
       } else {
-        const current = this.#registry.records().find((record) => record.id === actor.id);
+        const current = this.#ensureRegistry().records().find((record) => record.id === actor.id);
         if (!current) {
           this.#persistedRoots.delete(actor.id);
         } else if (typeof current.rootId === "string" && current.rootId !== this.#rootId) {
@@ -2380,7 +2421,7 @@ export class ActorManager {
     // failed read leaves false-to-true transitions retryable on the next call.
     let snapshot: unknown;
     try {
-      snapshot = this.#registry.read();
+      snapshot = this.#ensureRegistry().read();
       if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot) ||
           !Array.isArray((snapshot as { actors?: unknown }).actors)) return;
     } catch {

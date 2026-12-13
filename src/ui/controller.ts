@@ -694,6 +694,18 @@ export class FabricUiController {
     };
     const onImportActor = (globalActorId: string): void => {
       try {
+        if (typeof this.state.importGlobalActor === "function") {
+          this.state
+            .importGlobalActor(globalActorId)
+            .then(({ def, actor }) => {
+              context.ui.notify(`Imported global actor "${def.name}" as ${actor.name}`, "info");
+              this.#refresh();
+            })
+            .catch((error) =>
+              context.ui.notify(error instanceof Error ? error.message : String(error), "error"),
+            );
+          return;
+        }
         // resolve() rereads the template library and throws while it cannot be read.
         const def = this.state.globalActors.resolve(globalActorId);
         if (!def) return;

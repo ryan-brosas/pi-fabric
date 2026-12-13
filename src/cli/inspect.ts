@@ -35,6 +35,7 @@ interface ConfigInspectResult {
   ok: boolean;
   error?: string;
   memoryIndexDir?: string;
+  legacyPiRunner?: boolean;
 }
 
 interface ParsedFlagsResult {
@@ -111,11 +112,17 @@ const inspectConfigFile = (filePath: string): ConfigInspectResult => {
         ? (memory as { indexDir?: unknown }).indexDir
         : undefined;
     const memoryIndexDir = typeof rawIndexDir === "string" && rawIndexDir.trim() ? rawIndexDir.trim() : undefined;
+    const agents = (parsed as { agents?: unknown }).agents;
+    const legacyPiRunner =
+      typeof agents === "object" && agents !== null && !Array.isArray(agents)
+        ? (agents as { runner?: unknown }).runner === "pi"
+        : false;
     return {
       path: filePath,
       status: "ok",
       ok: true,
       ...(memoryIndexDir ? { memoryIndexDir } : {}),
+      ...(legacyPiRunner ? { legacyPiRunner: true } : {}),
     };
   } catch (error) {
     return {
@@ -319,8 +326,32 @@ export async function runDoctorCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
       },
     ];
 
+    const warnings: string[] = [];
+    if (globalConfig.legacyPiRunner) {
+      warnings.push(`Global config (${globalConfig.path}) sets agents.runner: "pi"; consider migrating to "pi-durable"`);
+    }
+    if (projectConfig.legacyPiRunner) {
+      warnings.push(`Project config (${projectConfig.path}) sets agents.runner: "pi"; consider migrating to "pi-durable"`);
+    }
+    const daemonBaseDir = path.dirname(daemonInfo.stateDir);
+    const activeStateName = path.basename(daemonInfo.stateDir);
+    try {
+      const legacyDaemonDirs = fs
+        .readdirSync(daemonBaseDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && entry.name !== activeStateName && !entry.name.startsWith("."))
+        .map((entry) => entry.name)
+        .sort();
+      if (legacyDaemonDirs.length > 0) {
+        warnings.push(
+          `Legacy daemon state directories in ${daemonBaseDir}: ${legacyDaemonDirs.join(", ")} (run "pi-fabric daemon gc --prune-legacy-dirs")`,
+        );
+      }
+    } catch {
+      // Missing daemon base directory is normal before first daemon start.
+    }
+
     const ok = checks.every((check) => check.ok);
-    const report = { ok, cwd, agentDir, checks };
+    const report = { ok, cwd, agentDir, checks, ...(warnings.length > 0 ? { warnings } : {}) };
     if (json) {
       io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     } else {
@@ -335,6 +366,9 @@ export async function runDoctorCli(argv: string[], io: CliIo = DEFAULT_IO()): Pr
           : `  daemon:        stopped (${daemonInfo.socketPath})\n`,
       );
       io.stdout.write(`  memory:        observations=${observationsTotal} fts=${fts.exists ? `${fts.bytes}B` : "none"}\n`);
+      for (const warning of warnings) {
+        io.stdout.write(`  warning:       ${warning}\n`);
+      }
     }
     return ok ? 0 : 1;
   } catch (error) {

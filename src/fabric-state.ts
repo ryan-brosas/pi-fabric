@@ -194,6 +194,10 @@ export class FabricState {
   get repairs(): FabricRuntimeState["repairs"] { return this.#required().repairs; }
   get components(): FabricRuntimeState["components"] { return this.#required().components; }
 
+  importGlobalActor(key: string, as?: string) {
+    return this.#required().importGlobalActor(key, as);
+  }
+
   setActivationHook(hook: ActivationHook, onFailure?: ActivationFailureHook): void {
     this.#activationHook = hook;
     this.#activationFailureHook = onFailure;

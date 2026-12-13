@@ -923,6 +923,10 @@ export class AgentManager {
     }
   }
 
+  getSharedDaemonClientOptions(): import("../daemon/client.js").DaemonClientOptions {
+    return { ...(this.#sharedDaemonOptions ?? {}) };
+  }
+
   async #prepareModel(model: string | undefined, modelMatch?: FabricModelMatch): Promise<string | undefined> {
     if (!this.#preparePiModel) return model;
     // Exact and default resolution of one selector can differ, so they never share an in-flight preparation.

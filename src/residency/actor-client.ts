@@ -122,6 +122,24 @@ export class ResidentActorClient {
     return { removed: true };
   }
 
+  async updateActor(
+    id: string,
+    patch: import("./protocol.js").ResidentActorPatch,
+    signal?: AbortSignal,
+  ): Promise<FabricActorInfo> {
+    const response = await this.#send({
+      format: RESIDENT_HOST_FORMAT,
+      operation: "updateActor",
+      requestId: randomUUID(),
+      rootId: this.#rootId,
+      id,
+      patch,
+      createdAt: Date.now(),
+    }, signal);
+    if (!response.actor) throw new Error("Resident host returned no actor from updateActor");
+    return response.actor;
+  }
+
   async #send(command: ResidentCommand, signal?: AbortSignal): Promise<ResidentCommandResponse> {
     fs.mkdirSync(this.#requestsPath, { recursive: true });
     writeJsonAtomic(path.join(this.#requestsPath, `${command.requestId}.json`), command);
