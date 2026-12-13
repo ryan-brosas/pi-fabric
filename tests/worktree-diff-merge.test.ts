@@ -193,4 +193,16 @@ describe("WorktreeManager diff and merge", () => {
     expect(fs.readFileSync(path.join(root, "extra1.txt"), "utf8")).toBe("added-one\n");
     expect(fs.readFileSync(path.join(root, "b.txt"), "utf8")).toBe("beta-two\n");
   });
+
+  it("executes quoted setup commands cleanly in leased worktrees", async () => {
+    const root = createRepo();
+    const manager = new WorktreeManager();
+    const id = "setup000111122223333444455556666";
+    const lease = await manager.create(id, root, "quoted-setup");
+
+    await manager.setup(id, 'node -e "require(\'fs\').writeFileSync(\'quoted-setup.txt\',\'ok\')"');
+    expect(fs.readFileSync(path.join(lease.path, "quoted-setup.txt"), "utf8")).toBe("ok");
+
+    await manager.cleanup(id, true);
+  });
 });

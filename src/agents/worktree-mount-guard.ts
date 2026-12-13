@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { executeFile } from "./transports/process-utils.js";
 
-const DOCKER_PROBE_TIMEOUT_MS = 3_000;
+const DOCKER_PROBE_TIMEOUT_MS = process.platform === "win32" ? 10_000 : 3_000;
 const DOCKER_INSPECT_CHUNK_SIZE = 200;
 const CONTAINER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const DOCKER_PERMISSION_ERROR_RE = /permission denied|operation not permitted|access is denied/i;
@@ -223,6 +223,7 @@ export const probeDockerBindMounts = async (): Promise<string[]> => {
   try {
     const listed = await executeFile("docker", ["ps", "-aq"], {
       timeoutMs: DOCKER_PROBE_TIMEOUT_MS,
+      ...(process.platform === "win32" ? { windowsHide: true } : {}),
     });
     idsOutput = listed.stdout;
   } catch (error) {
@@ -253,7 +254,10 @@ export const probeDockerBindMounts = async (): Promise<string[]> => {
       const inspected = await executeFile(
         "docker",
         ["inspect", "--type", "container", "--format", "{{json .Mounts}}", "--", ...chunk],
-        { timeoutMs: DOCKER_PROBE_TIMEOUT_MS },
+        {
+          timeoutMs: DOCKER_PROBE_TIMEOUT_MS,
+          ...(process.platform === "win32" ? { windowsHide: true } : {}),
+        },
       );
       inspectOutput = inspected.stdout;
     } catch (error) {

@@ -321,11 +321,19 @@ export class WorktreeManager {
   async setup(id: string, command: string): Promise<void> {
     const lease = this.#leases.get(id);
     if (!lease) throw new Error(`Unknown Fabric worktree: ${id}`);
-    const [file, args] = process.platform === "win32"
-      ? [process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", command]]
+    const isWin = process.platform === "win32";
+    const comspec = isWin ? process.env.ComSpec || "cmd.exe" : undefined;
+    const isCmd = isWin && /^(?:.*\\)?cmd(?:\.exe)?$/i.test(comspec!);
+    const [file, args] = isWin
+      ? [comspec!, isCmd ? ["/d", "/s", "/c", `"${command}"`] : ["-c", command]]
       : ["/bin/sh", ["-c", command]];
     try {
-      await executeFile(file, args, { cwd: lease.path, timeoutMs: SETUP_TIMEOUT_MS });
+      await executeFile(file, args, {
+        cwd: lease.path,
+        timeoutMs: SETUP_TIMEOUT_MS,
+        ...(isCmd ? { windowsVerbatimArguments: true } : {}),
+        ...(isWin ? { windowsHide: true } : {}),
+      });
     } catch (error) {
       const failure = error as Error & { stdout?: string; stderr?: string; code?: unknown; killed?: boolean };
       const output = `${failure.stdout ?? ""}${failure.stderr ?? ""}`.trim();

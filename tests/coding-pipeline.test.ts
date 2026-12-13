@@ -19,7 +19,7 @@ const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 
 function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -58,7 +58,7 @@ function lastMessageText(messages: Array<{ role?: string; content?: unknown }>):
   return "";
 }
 
-async function waitFor<T>(fn: () => Promise<T | undefined> | T | undefined, timeoutMs = 15_000): Promise<T> {
+async function waitFor<T>(fn: () => Promise<T | undefined> | T | undefined, timeoutMs = 30_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = await fn();
@@ -75,7 +75,7 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -196,11 +196,17 @@ describe("FabricDaemonServer coding pipeline E2E", () => {
 
     const findWorktreeDir = (): string | undefined => {
       const out = git(repoDir, "worktree", "list", "--porcelain");
+      const canonicalRepo = fs.realpathSync.native(repoDir);
       for (const line of out.split(/\r?\n/)) {
         if (!line.startsWith("worktree ")) continue;
         const candidate = line.slice("worktree ".length).trim();
-        if (path.resolve(candidate) !== path.resolve(repoDir) && fs.existsSync(path.join(candidate, ".setup-ran"))) {
-          return candidate;
+        try {
+          const canonicalCandidate = fs.realpathSync.native(candidate);
+          if (canonicalCandidate !== canonicalRepo && fs.existsSync(path.join(canonicalCandidate, ".setup-ran"))) {
+            return canonicalCandidate;
+          }
+        } catch {
+          // Ignore removed or inaccessible worktrees while polling.
         }
       }
       return undefined;
@@ -297,7 +303,7 @@ describe("FabricDaemonServer coding pipeline E2E", () => {
         ? current
         : undefined;
     });
-    expect(settledJob.status).toBe("Completed");
+    expect(settledJob.status, settledJob.error ?? undefined).toBe("Completed");
     const convId = settledJob.conversationId!;
     const jobResult = settledJob.result as {
       pipeline?: { verify?: { passed?: boolean; fixRoundsUsed?: number }; commit?: { committed?: boolean } };
@@ -423,8 +429,8 @@ describe("FabricDaemonServer coding pipeline E2E", () => {
       return job && (job.status === "Completed" || job.status === "DeadLetter") ? job : undefined;
     });
 
-    expect(settledA.status).toBe("Completed");
-    expect(settledB.status).toBe("Completed");
+    expect(settledA.status, settledA.error ?? undefined).toBe("Completed");
+    expect(settledB.status, settledB.error ?? undefined).toBe("Completed");
 
     const diffA = await client!.factoryDiffJob(jobA.id);
     const diffB = await client!.factoryDiffJob(jobB.id);
