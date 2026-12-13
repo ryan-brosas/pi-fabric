@@ -126,9 +126,19 @@ describe("memory cache V6", () => {
       "recall",
       { scope: "project", query: "^rarelexeme_[0-9]{3}$", queryMode: "regex" },
       invocationContext(cwd),
-    ) as { hits: Array<{ sessionId: string }>; coverage: { complete: boolean } };
+    ) as { hits: Array<{ sessionId: string }>; coverage: { complete: boolean; reasons: string[] } };
     expect(regexResult.hits.map((hit) => hit.sessionId)).toEqual(["session-0"]);
-    expect(regexResult.coverage.complete).toBe(true);
+    expect(regexResult.coverage.complete).toBe(false);
+    expect(regexResult.coverage.reasons).toEqual(["cold_regex_requires_hydration"]);
+
+    const hydratedRegexResult = await provider().invoke(
+      "recall",
+      { scope: `session:${oldest}`, query: "rarelexeme_[0-9]{3}", queryMode: "regex" },
+      invocationContext(cwd),
+    ) as { hits: Array<{ sessionId: string }>; coverage: { complete: boolean; reasons: string[] } };
+    expect(hydratedRegexResult.hits.map((hit) => hit.sessionId)).toEqual(["session-0"]);
+    expect(hydratedRegexResult.coverage.complete).toBe(true);
+    expect(hydratedRegexResult.coverage.reasons).toEqual([]);
 
     const unicodeResult = await provider().invoke(
       "recall",

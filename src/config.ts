@@ -86,6 +86,8 @@ interface FabricExecutorConfig {
   zeroVmBypass: boolean;
   /** Use the zero-heap C11 posix_spawn forwarder for simple direct non-shell pi.bash commands on POSIX. */
   nativeExecForwarder: boolean;
+  /** Opt into line-hash prefixes on pi.read and anchor-verified pi.edit batches. */
+  hashline?: boolean;
   timeoutMs: number;
   /** Policy maximum for any executor deadline, including per-invocation
    * requests and per-ref floors. Values above this are visibly normalized. */
@@ -564,6 +566,8 @@ export interface FabricMemoryConfig {
   regexMaxHaystackTerms?: number;
   regexMaxHaystackBytes?: number;
   regexTimeoutMs?: number;
+  /** Enable lazy SQLite FTS5 + Reciprocal Rank Fusion hybrid search sidecar. */
+  fts?: boolean;
   /** Configured portable sources; present enables source-qualified calls. */
   sources?: FabricMemorySourceConfig[];
 }
@@ -1260,6 +1264,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         executor.nativeExecForwarder,
         DEFAULT_FABRIC_CONFIG.executor.nativeExecForwarder,
       ),
+      ...(typeof executor.hashline === "boolean" ? { hashline: executor.hashline } : {}),
       maxTimeoutMs: boundedInteger(
         executor.maxTimeoutMs,
         DEFAULT_FABRIC_CONFIG.executor.maxTimeoutMs,
@@ -1823,6 +1828,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         10,
         10_000,
       ),
+      ...(typeof memory.fts === "boolean" ? { fts: memory.fts } : {}),
     },
     entropy: {
       compile: booleanValue(entropy.compile, DEFAULT_FABRIC_CONFIG.entropy.compile),

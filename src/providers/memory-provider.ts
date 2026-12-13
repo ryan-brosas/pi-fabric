@@ -6,6 +6,15 @@ import type {
 } from "../protocol.js";
 import { AmbiguousSessionError } from "../memory/discovery.js";
 import {
+  appendObservation,
+  listObservations,
+  MAX_OBSERVATION_CHARS,
+  MAX_OBSERVATION_TAG_CHARS,
+  MAX_OBSERVATION_TAGS,
+  type MemoryObservationKind,
+  type MemoryObservationScope,
+} from "../memory/observations.js";
+import {
   RECALL_DEFAULT_PAGE_SIZE,
   RECALL_DEFAULT_SNIPPET_CHARS,
   RECALL_MAX_PAGE_SIZE,
@@ -576,6 +585,81 @@ export const memoryActionDescriptors: FabricActionDescriptor[] = [
     risk: "read",
     namespace: "memory",
   },
+  {
+    name: "observe",
+    description: "Record a persistent cross-session correction, preference, fact, or pattern observation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["correction", "preference", "fact", "pattern"],
+          description: "Observation category (default: correction).",
+        },
+        scope: {
+          type: "string",
+          enum: ["project", "global"],
+          description: "Store in project .pi/fabric/observations.jsonl (default) or global agentDir.",
+        },
+        content: {
+          type: "string",
+          minLength: 1,
+          maxLength: MAX_OBSERVATION_CHARS,
+          description: "Concise observation text.",
+        },
+        tags: {
+          type: "array",
+          maxItems: MAX_OBSERVATION_TAGS,
+          items: { type: "string", minLength: 1, maxLength: MAX_OBSERVATION_TAG_CHARS },
+          description: "Optional short lookup tags.",
+        },
+        supersedes: {
+          type: "string",
+          minLength: 1,
+          description: "Optional prior observation ID replaced by this observation.",
+        },
+      },
+      required: ["content"],
+      additionalProperties: false,
+    },
+    risk: "write",
+    namespace: "memory",
+  },
+  {
+    name: "observations",
+    description: "List or search persisted cross-session observations and corrections.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["project", "global", "all"],
+          description: "Filter store scope (default: all).",
+        },
+        kind: {
+          type: "string",
+          enum: ["correction", "preference", "fact", "pattern"],
+        },
+        query: {
+          type: "string",
+          maxLength: 512,
+          description: "Optional keyword filter across observation content and tags.",
+        },
+        includeSuperseded: {
+          type: "boolean",
+          description: "Include observations superseded by newer entries (default: false).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+        },
+      },
+      additionalProperties: false,
+    },
+    risk: "read",
+    namespace: "memory",
+  },
 ];
 
 const descriptors = memoryActionDescriptors;
@@ -679,6 +763,29 @@ export class MemoryProvider implements FabricProvider {
           return await processMemoryOutline(args, context, this.cache, invocationContext.signal);
         case "sessions":
           return await processMemorySessions(args, context, invocationContext.signal);
+        case "observe": {
+          const observation = appendObservation({
+            agentDir: context.agentDir,
+            cwd: context.cwd,
+            ...(args.kind !== undefined ? { kind: args.kind as MemoryObservationKind } : {}),
+            ...(args.scope !== undefined ? { scope: args.scope as MemoryObservationScope } : {}),
+            content: String(args.content ?? ""),
+            ...(Array.isArray(args.tags) ? { tags: args.tags as string[] } : {}),
+            ...(context.sessionId ? { sourceSessionId: context.sessionId } : {}),
+            ...(typeof args.supersedes === "string" ? { supersedes: args.supersedes } : {}),
+          });
+          return { observation };
+        }
+        case "observations":
+          return listObservations({
+            agentDir: context.agentDir,
+            cwd: context.cwd,
+            ...(args.scope !== undefined ? { scope: args.scope as MemoryObservationScope | "all" } : {}),
+            ...(args.kind !== undefined ? { kind: args.kind as MemoryObservationKind } : {}),
+            ...(typeof args.query === "string" ? { query: args.query } : {}),
+            ...(args.includeSuperseded === true ? { includeSuperseded: true } : {}),
+            ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+          });
         default:
           throw new Error(`Unknown memory action: ${actionName}`);
       }

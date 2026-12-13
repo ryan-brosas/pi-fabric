@@ -1240,6 +1240,45 @@ interface FabricMemoryApi {
     sessions?: FabricMemorySessionInfo[];
     error?: FabricMemoryError;
   }>;
+  observe(args: {
+    kind?: "correction" | "preference" | "fact" | "pattern";
+    scope?: "project" | "global";
+    content: string;
+    tags?: string[];
+    supersedes?: string;
+  }): Promise<{
+    observation: {
+      id: string;
+      timestamp: number;
+      kind: "correction" | "preference" | "fact" | "pattern";
+      scope: "project" | "global";
+      projectRoot?: string;
+      content: string;
+      tags?: string[];
+      sourceSessionId?: string;
+      supersedes?: string;
+    };
+  }>;
+  observations(args?: {
+    scope?: "project" | "global" | "all";
+    kind?: "correction" | "preference" | "fact" | "pattern";
+    query?: string;
+    includeSuperseded?: boolean;
+    limit?: number;
+  }): Promise<{
+    total: number;
+    observations: Array<{
+      id: string;
+      timestamp: number;
+      kind: "correction" | "preference" | "fact" | "pattern";
+      scope: "project" | "global";
+      projectRoot?: string;
+      content: string;
+      tags?: string[];
+      sourceSessionId?: string;
+      supersedes?: string;
+    }>;
+  }>;
 }
 interface FabricStateTransitionArgs {
   label: string;
@@ -1586,14 +1625,22 @@ interface FabricProgramRecord extends FabricProgramSummary {
 }
 interface FabricProgramsApi {
   /** Always saved as a candidate; identical content returns the same ref. */
-  save(args: { name: string; kind?: "fabric" | "jev"; kernel?: "typescript" | "python"; code?: string; jevProgram?: Record<string, unknown>; description?: string; inputSchema?: Record<string, unknown> }): Promise<{ ref: string; digest: string }>;
-  list(args?: { name?: string; status?: FabricProgramStatus }): Promise<FabricProgramSummary[]>;
+  save(args: { name: string; kind?: "fabric" | "jev"; kernel?: "typescript" | "python"; code?: string; jevProgram?: Record<string, unknown>; description?: string; inputSchema?: Record<string, unknown>; scope?: "project" | "global" }): Promise<{ ref: string; digest: string }>;
+  list(args?: { name?: string; status?: FabricProgramStatus; scope?: "project" | "global" }): Promise<FabricProgramSummary[]>;
   /** ref: name (latest promoted, else latest candidate), name@<digest prefix >= 12>, or a full digest. */
   get(args: { ref: string }): Promise<FabricProgramRecord>;
   /** Runs nested with this program's capabilities; args.input becomes the saved program's input global. */
   run<T = unknown>(args: { ref: string; input?: unknown; requirePromoted?: boolean }): Promise<T>;
 }
 
+interface FabricCompactionFoldRecord {
+  id: string;
+  start: number;
+  end: number;
+  summary: string;
+  createdAt: number;
+  active: boolean;
+}
 interface FabricCompactApi {
   request(args?: {
     reason?: string;
@@ -1637,6 +1684,13 @@ interface FabricCompactApi {
   }>;
   /** Persistent carry-forward focus rendered in every Fabric summary until cleared; no args reads. Under a claim the owner keeps it. */
   carry(args?: { items?: string[]; add?: string[]; remove?: string[]; clear?: boolean }): Promise<{ items: string[]; claim?: FabricCompactionClaimRef }>;
+  /** Reversible message-range folding persisted on the branch; no args lists active/inactive folds. */
+  fold(args?: { start?: number; end?: number; summary?: string; restore?: string; clear?: boolean }): Promise<{
+    folds: FabricCompactionFoldRecord[];
+    fold?: FabricCompactionFoldRecord;
+    restored?: FabricCompactionFoldRecord;
+    cleared?: number;
+  }>;
   /** Under a claim, says which was cancelled: Fabric's own pending request, the owner's, or both. */
   cancel(): Promise<{
     cancelled: true;
