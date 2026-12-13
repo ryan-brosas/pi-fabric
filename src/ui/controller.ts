@@ -504,6 +504,37 @@ export class FabricUiController {
             if (epoch === this.#epoch) this.#refresh();
             return result;
           },
+          setModel: async (id, model) => {
+            const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
+            if (!actor) {
+              throw new Error("Runtime model switching is supported for persistent actors; spawn a new agent to change one-shot model.");
+            }
+            await this.state.actors.setModel(id, model, "session");
+            if (epoch === this.#epoch) this.#refresh();
+            return `Switched ${actor.name} model to ${model}`;
+          },
+          worktreeDiff: async (id) => {
+            const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
+            const agentId = actor?.worker?.id ?? id;
+            const diff = await this.state.agents.diffWorktree(agentId, { maxChars: 4000 });
+            const totalChanged = diff.changedFiles.length + diff.untrackedFiles.length;
+            const summary =
+              totalChanged === 0
+                ? `Worktree clean${diff.branch ? ` (${diff.branch})` : ""}`
+                : `${diff.changedFiles.length} changed, ${diff.untrackedFiles.length} untracked${diff.branch ? ` on ${diff.branch}` : ""}${diff.stat.trim() ? `\n${diff.stat.trim()}` : ""}`;
+            return { summary, ...(diff.patch ? { diff: diff.patch } : {}) };
+          },
+          worktreeMerge: async (id) => {
+            const actor = this.#snapshot.actors.find((candidate) => candidate.id === id);
+            const agentId = actor?.worker?.id ?? id;
+            const result = await this.state.agents.mergeWorktree(agentId);
+            if (epoch === this.#epoch) this.#refresh();
+            if (!result.merged) {
+              const conflicts = result.conflicts?.length ? ` · conflicts: ${result.conflicts.join(", ")}` : "";
+              return { summary: `Merge not completed for ${result.branch} → ${result.targetBranch}${conflicts}` };
+            }
+            return { summary: `Merged ${result.branch} into ${result.targetBranch} (${result.strategy})` };
+          },
           close: () => done(undefined),
         });
         this.#conversationView = view;

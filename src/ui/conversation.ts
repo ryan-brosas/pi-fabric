@@ -195,6 +195,9 @@ export interface FabricConversationOptions {
   loadLatest: (id: string) => boolean;
   send: (id: string, message: string, delivery: FabricConversationDelivery) => Promise<unknown>;
   stop: (id: string) => Promise<unknown>;
+  setModel?: (id: string, model: string) => Promise<string | void>;
+  worktreeDiff?: (id: string) => Promise<{ summary: string; diff?: string }>;
+  worktreeMerge?: (id: string) => Promise<{ summary: string }>;
   close: () => void;
   copyToClipboard?: (text: string) => Promise<void>;
   onTargetChange?: (id: string) => void;
@@ -267,6 +270,7 @@ export class FabricConversationView implements Component, Focusable {
   private commandNotification: { component: Text; epoch: number; pendingResult?: Text } | undefined;
   private notificationScope = 0;
   private stopConfirmId: string | undefined;
+  private mergeConfirmId: string | undefined;
   private disposed = false;
   private lastBodyLength = 0;
   private lastBody: readonly string[] = [];
@@ -842,6 +846,7 @@ export class FabricConversationView implements Component, Focusable {
     const entry = this.state.view(id);
     entry.lastSeenUpdatedAt = target.updatedAt ?? Date.now();
     this.stopConfirmId = undefined;
+    this.mergeConfirmId = undefined;
     this.feedback = undefined;
     this.editor?.setText(entry.draft);
     if (requestRender) this.tui.requestRender();
@@ -911,25 +916,26 @@ export class FabricConversationView implements Component, Focusable {
     const editor = this.editor;
     if (!editor) return;
     this.feedback = undefined;
-    if (this.stopConfirmId === undefined && this.bindingMatches(data, "app.message.copy", ["ctrl+shift+c"])) {
+    const awaitingConfirm = this.stopConfirmId !== undefined || this.mergeConfirmId !== undefined;
+    if (!awaitingConfirm && this.bindingMatches(data, "app.message.copy", ["ctrl+shift+c"])) {
       this.copyResponse(undefined, true);
       return;
     }
-    if (this.stopConfirmId === undefined && this.textSelection.active && matchesKey(data, Key.ctrl("c"))) {
+    if (!awaitingConfirm && this.textSelection.active && matchesKey(data, Key.ctrl("c"))) {
       this.copySelection();
       return;
     }
-    if (this.stopConfirmId === undefined && this.textSelection.source && matchesKey(data, Key.escape)) {
+    if (!awaitingConfirm && this.textSelection.source && matchesKey(data, Key.escape)) {
       this.textSelection.clear();
       return;
     }
     const queue = this.currentQueue();
-    if (this.stopConfirmId === undefined && !queue?.editingActive && editor.isShowingAutocomplete() &&
+    if (!awaitingConfirm && !queue?.editingActive && editor.isShowingAutocomplete() &&
         [Key.enter, Key.tab, Key.up, Key.down, Key.escape].some((key) => matchesKey(data, key))) {
       editor.handleInput(data);
       return;
     }
-    if (this.stopConfirmId === undefined && queue?.handleInput(data)) return;
+    if (!awaitingConfirm && queue?.handleInput(data)) return;
 
     if (this.stopConfirmId !== undefined) {
       if (matchesKey(data, Key.enter)) {
@@ -945,6 +951,22 @@ export class FabricConversationView implements Component, Focusable {
       }
       this.stopConfirmId = undefined;
       this.notifyCommand("Stop cancelled");
+    }
+
+    if (this.mergeConfirmId !== undefined) {
+      if (matchesKey(data, Key.enter)) {
+        const target = this.targetById(this.mergeConfirmId);
+        this.mergeConfirmId = undefined;
+        if (target) this.dispatchWorktreeMerge(target);
+        return;
+      }
+      if (matchesKey(data, Key.escape)) {
+        this.mergeConfirmId = undefined;
+        this.notifyCommand("Merge cancelled");
+        return;
+      }
+      this.mergeConfirmId = undefined;
+      this.notifyCommand("Merge cancelled");
     }
 
     if (this.bindingMatches(data, "app.message.followUp", FOLLOW_UP_FALLBACK)) {
@@ -1130,6 +1152,65 @@ export class FabricConversationView implements Component, Focusable {
       this.notifyCommand(`Press enter again to stop ${target.name} · esc cancels`);
       return;
     }
+    if (command === "/model" || command.startsWith("/model ")) {
+      editor.setText("");
+      const spec = command.slice("/model".length).trim();
+      if (!spec) {
+        this.notifyCommand(
+          target.model
+            ? `Current model for ${target.name}: ${target.model} · use /model <provider/id> to switch`
+            : `No model set for ${target.name} · use /model <provider/id> to switch`,
+        );
+        return;
+      }
+      if (!this.options.setModel) {
+        this.notifyCommand(`Model switching unavailable for ${target.name}.`, "error");
+        return;
+      }
+      const epoch = this.state.epoch;
+      const scope = this.notificationScope;
+      const current = (): boolean =>
+        !this.disposed && epoch === this.state.epoch && scope === this.notificationScope && this.currentId === target.id;
+      this.notifyCommand(`Switching model for ${target.name}…`, "info", { reveal: false });
+      void Promise.resolve()
+        .then(() => this.options.setModel!(target.id, spec))
+        .then((message) => {
+          if (current()) this.notifyCommand(message || `Updated model for ${target.name} to ${spec}`);
+        }, (error: unknown) => {
+          if (current()) this.notifyCommand(`Model switch failed: ${errorText(error)}`, "error");
+        });
+      return;
+    }
+    if (command === "/diff") {
+      editor.setText("");
+      if (!this.options.worktreeDiff) {
+        this.notifyCommand(`Worktree diff unavailable for ${target.name}.`, "error");
+        return;
+      }
+      const epoch = this.state.epoch;
+      const scope = this.notificationScope;
+      const current = (): boolean =>
+        !this.disposed && epoch === this.state.epoch && scope === this.notificationScope && this.currentId === target.id;
+      this.notifyCommand(`Inspecting worktree diff for ${target.name}…`, "info", { reveal: false });
+      void Promise.resolve()
+        .then(() => this.options.worktreeDiff!(target.id))
+        .then((result) => {
+          if (current()) this.notifyCommand(result.summary || "Worktree is clean.");
+        }, (error: unknown) => {
+          if (current()) this.notifyCommand(`Worktree diff failed: ${errorText(error)}`, "error");
+        });
+      return;
+    }
+    if (command === "/merge") {
+      editor.setText("");
+      if (!this.options.worktreeMerge) {
+        this.notifyCommand(`Worktree merge unavailable for ${target.name}.`, "error");
+        return;
+      }
+      this.mergeConfirmId = target.id;
+      this.notifyCommand(`Press enter again to merge ${target.name}'s worktree · esc cancels`);
+      return;
+    }
     if (message.trim().startsWith("/") || message.trim().startsWith("!")) {
       this.notifyCommand(`Unsupported command "${message.trim()}" is not forwarded from this view. Use /help for preview commands.`, "error");
       return;
@@ -1226,6 +1307,24 @@ export class FabricConversationView implements Component, Focusable {
       })
       .catch((error: unknown) => {
         if (current()) this.notifyCommand(`Stop failed for ${target.name}: ${errorText(error)}`, "error");
+      });
+  }
+
+  private dispatchWorktreeMerge(target: FabricConversationTarget): void {
+    const worktreeMerge = this.options.worktreeMerge;
+    if (!worktreeMerge) return;
+    const epoch = this.state.epoch;
+    const scope = this.notificationScope;
+    const current = (): boolean => !this.disposed && epoch === this.state.epoch &&
+      scope === this.notificationScope && this.currentId === target.id;
+    this.notifyCommand(`Merging worktree for ${target.name}…`);
+    void Promise.resolve()
+      .then(() => worktreeMerge(target.id))
+      .then((result) => {
+        if (current()) this.notifyCommand(result.summary || `Merged worktree for ${target.name}`);
+      })
+      .catch((error: unknown) => {
+        if (current()) this.notifyCommand(`Worktree merge failed: ${errorText(error)}`, "error");
       });
   }
 

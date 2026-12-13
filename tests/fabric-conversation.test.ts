@@ -862,7 +862,7 @@ describe("FabricConversationView", () => {
 
   it("never sends unsupported slash or shell commands to the target", async () => {
     const h = makeHarness({ initialTargetId: "a" });
-    for (const command of ["/model", "!rm -rf /"]) {
+    for (const command of ["/unknown", "!rm -rf /"]) {
       type(h.view, command);
       h.view.handleInput("\r");
       await flush();

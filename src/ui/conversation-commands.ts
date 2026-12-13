@@ -4,13 +4,16 @@ import type { NativeConversationTranscript } from "./conversation-native-reader.
 export const CONVERSATION_COMMANDS = [
   { value: "/copy", label: "/copy", description: "Copy the last assistant response" },
   { value: "/copy selection", label: "/copy selection", description: "Copy selected transcript text" },
+  { value: "/model", label: "/model", description: "Show or switch this participant's model" },
+  { value: "/diff", label: "/diff", description: "Show this participant's worktree diff summary" },
+  { value: "/merge", label: "/merge", description: "Confirm merging this participant's worktree" },
   { value: "/latest", label: "/latest", description: "Clear selection and follow latest output" },
   { value: "/back", label: "/back", description: "Return to Main" },
   { value: "/stop", label: "/stop", description: "Confirm stopping this participant" },
   { value: "/help", label: "/help", description: "Show preview commands" },
 ] satisfies AutocompleteItem[];
 
-export const CONVERSATION_COMMAND_HELP = "Commands: /copy [selection] · /latest · /back · /stop · /help";
+export const CONVERSATION_COMMAND_HELP = "Commands: /copy [selection] · /model [id] · /diff · /merge · /latest · /back · /stop · /help";
 
 export function conversationCommandCompletion(enabled: () => boolean): AutocompleteProvider {
   return {
