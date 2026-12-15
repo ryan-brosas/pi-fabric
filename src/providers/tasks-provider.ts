@@ -4,8 +4,10 @@ import { validationMessage } from "../core/action-arguments.js";
 import { observationAction, observeExisting, type ObservationSource } from "../core/observation-actions.js";
 
 const idSchema = { type: "object", properties: { id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false };
+/** Longest single wait or watch. Agents often ask for more; cap and say so instead of failing the program. */
+const MAX_OBSERVATION_MS = 300000;
 const waitSchema = { ...idSchema, properties: { ...idSchema.properties,
-  timeoutMs: { type: "integer", minimum: 1, maximum: 300000, description: "Observation ceiling in milliseconds, not a delay or process deadline. Timeout never cancels the task." },
+  timeoutMs: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Observation ceiling in milliseconds, not a delay or process deadline. Values above 300000 wait 300000 and return timeoutCappedTo; call again to keep waiting. Timeout never cancels the task." },
 } };
 const watchSchema = { ...waitSchema, properties: { ...waitSchema.properties,
   after: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Previously returned nextCursor; default 0. With match it is a byte offset; otherwise a monitor line cursor. Lost positions are disclosed." },
@@ -67,25 +69,28 @@ export class TasksProvider implements FabricProvider {
       if (args.waitMs !== undefined) await job.whenOutput(offset, args.waitMs as number, context.signal);
       return job.read(offset, (args.max as number | undefined) ?? SHELL_READ_MAX_BYTES, (args.encoding as "text" | "base64" | undefined) ?? "text");
     }
+    const requested = args.timeoutMs as number | undefined;
+    const capped = requested !== undefined && requested > MAX_OBSERVATION_MS ? { timeoutCappedTo: MAX_OBSERVATION_MS } : {};
+    const observeMs = (fallback: number): number => Math.min(requested ?? fallback, MAX_OBSERVATION_MS);
     if (name === "watch" && typeof args.match === "string") {
-      return this.#watchOutput(job, args.match, (args.after as number | undefined) ?? 0, (args.timeoutMs as number | undefined) ?? 5000, context.signal);
+      return { ...await this.#watchOutput(job, args.match, (args.after as number | undefined) ?? 0, observeMs(5000), context.signal), ...capped };
     }
     if (name === "watch") {
       if (!job.options.monitor) throw new Error("tasks.watch needs a match literal, or a task started with monitor");
       const after = (args.after as number | undefined) ?? 0;
-      const { task, timedOut } = await this.jobs.waitFor(id, { after, timeoutMs: (args.timeoutMs as number | undefined) ?? 5000, signal: context.signal });
+      const { task, timedOut } = await this.jobs.waitFor(id, { after, timeoutMs: observeMs(5000), signal: context.signal });
       const page = job.replay(after);
-      return { task, reason: page.nextCursor > after ? "event" : timedOut ? "timeout" : "finished", ...page };
+      return { task, reason: page.nextCursor > after ? "event" : timedOut ? "timeout" : "finished", ...page, ...capped };
     }
     const waited = name === "wait"
-      ? await this.jobs.waitFor(id, { timeoutMs: (args.timeoutMs as number | undefined) ?? 30000, signal: context.signal })
+      ? await this.jobs.waitFor(id, { timeoutMs: observeMs(30000), signal: context.signal })
       : undefined;
     const before = job.info();
     const output = await job.outputText();
     const after = job.info();
     // A new event during the async read was not necessarily consumed.
     if (!waited?.timedOut && before.eventCount === after.eventCount && before.finishedAt === after.finishedAt) this.jobs.acknowledge(id);
-    return { task: job.info(), output, ...(waited ? { timedOut: waited.timedOut } : {}) };
+    return { task: job.info(), output, ...(waited ? { timedOut: waited.timedOut, ...capped } : {}) };
   }
 
   /** Literal line filter over the byte stream, like jev-fabric watch; the cursor stops at line boundaries. */

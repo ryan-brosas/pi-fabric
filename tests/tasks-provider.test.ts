@@ -133,9 +133,28 @@ describe("tasks provider", () => {
     job.append(Buffer.from("last event\n")); await job.finish(0);
     expect(await provider.invoke("watch", { id: job.id }, context)).toMatchObject({ reason: "event", lines: ["last event"], nextCursor: 1 });
   });
+  it("caps an oversized timeout at 300000 and says so instead of failing the call", async () => {
+    vi.useFakeTimers();
+    try {
+      const { store, provider } = setup(); const job = store.begin("bash", "work");
+      const waitFor = vi.spyOn(store, "waitFor");
+      const wait = provider.invoke("wait", { id: job.id, timeoutMs: 600000 }, context);
+      await vi.advanceTimersByTimeAsync(300000);
+      expect(await wait).toMatchObject({ timedOut: true, timeoutCappedTo: 300000, task: { status: "running" } });
+      expect(waitFor.mock.calls[0]?.[1]).toMatchObject({ timeoutMs: 300000 });
+      const watch = provider.invoke("watch", { id: job.id, match: "READY", timeoutMs: 86400000 }, context);
+      await vi.advanceTimersByTimeAsync(300000);
+      expect(await watch).toMatchObject({ timeoutCappedTo: 300000, lines: [] });
+      expect(job.abort.signal.aborted).toBe(false);
+      await job.finish(0);
+      const done = await provider.invoke("wait", { id: job.id, timeoutMs: 300000 }, context);
+      expect(done).toMatchObject({ timedOut: false, task: { status: "exited" } });
+      expect(done).not.toHaveProperty("timeoutCappedTo");
+    } finally { vi.useRealTimers(); }
+  });
   it("rejects invalid controls, future cursors and watches without an opt-in monitor", async () => {
     const { store, provider } = setup(); const job = store.begin("bash", "work");
-    for (const args of [{ timeoutMs: 0 }, { timeoutMs: 300001 }, { timeoutMs: 1.5 }, { extra: true }])
+    for (const args of [{ timeoutMs: 0 }, { timeoutMs: 1.5 }, { extra: true }])
       await expect(provider.invoke("wait", { id: job.id, ...args }, context)).rejects.toThrow("Invalid tasks.wait");
     await expect(provider.invoke("watch", { id: job.id }, context)).rejects.toThrow("needs a match literal");
     const monitor = store.begin("bash", "watch", { monitor: { delivery: "ui", intervalMs: 1000, timeoutMs: 300000 } });

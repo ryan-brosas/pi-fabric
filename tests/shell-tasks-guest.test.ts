@@ -35,3 +35,22 @@ return {"taskId": task_id, "tasks": items, "stopped": stopped}`;
     } finally { await registry.close(); await jobs.close(); }
   }, 15000);
 });
+
+describe("tasks.wait through the sandbox", () => {
+  it("accepts a timeout above the 300000 cap and reports the cap instead of failing the program", async () => {
+    const jobs = new FabricShellJobStore(); const registry = new ActionRegistry();
+    registry.register(new PiToolsProvider(process.cwd(), undefined, undefined, { shellJobs: jobs, powerShellToolDefinitionFactory: undefined }));
+    registry.register(new TasksProvider(jobs));
+    const config = normalizeFabricConfig({ fullCodeMode: true, approvals: { read: "allow", execute: "allow" }, executor: { kernel: "typescript" } });
+    const service = new FabricExecutionService(registry, config);
+    const context = { cwd: process.cwd(), sessionManager: { getSessionId: () => "guest-test", getSessionFile: () => undefined } } as unknown as ExtensionContext;
+    try {
+      const code = `
+const started = await pi.bash({cmd: "printf done", description: "Quick", background: true});
+return await tools.call({ref: "tasks.wait", args: {id: started.details.taskId, timeoutMs: 600000}});`;
+      const result = await service.execute({ code, context, signal: undefined, parentToolCallId: "wait-cap", onPartial() {} });
+      expect(result.success, JSON.stringify(result)).toBe(true);
+      expect(result.value).toMatchObject({ timedOut: false, timeoutCappedTo: 300000, task: { status: "exited" } });
+    } finally { await registry.close(); await jobs.close(); }
+  }, 15000);
+});
