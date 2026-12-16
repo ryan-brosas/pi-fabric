@@ -381,6 +381,8 @@ export interface DaemonConversationMergeParams {
   deleteBranch?: boolean;
   autoCommit?: boolean;
   parkOnDirtyParent?: boolean;
+  verify?: CodingPipelineVerifyInput;
+  onlyWhenBaseMoved?: boolean;
 }
 
 export interface DaemonConversationCleanupWorktreeParams {
@@ -403,6 +405,8 @@ export interface DaemonFactoryJobMergeParams {
   deleteBranch?: boolean;
   autoCommit?: boolean;
   parkOnDirtyParent?: boolean;
+  verify?: CodingPipelineVerifyInput;
+  onlyWhenBaseMoved?: boolean;
 }
 
 export interface DaemonDeleteConversationResult {

@@ -28,6 +28,36 @@ function formatDuration(ms: number): string {
   return `${hr}h ${min % 60}m`;
 }
 
+interface PostMergeVerifySummary {
+  command?: string;
+  passed?: boolean;
+  exitCode?: number;
+  outputTail?: string;
+}
+
+function readPostMergeVerify(result: object): PostMergeVerifySummary | undefined {
+  const raw: unknown = Reflect.get(result, "postMergeVerify");
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const command = Reflect.get(raw, "command");
+  const passed = Reflect.get(raw, "passed");
+  let exitCode = Reflect.get(raw, "exitCode");
+  let outputTail = Reflect.get(raw, "outputTail");
+  const attempts = Reflect.get(raw, "attempts");
+  if (Array.isArray(attempts) && attempts.length > 0) {
+    const last: unknown = attempts[attempts.length - 1];
+    if (typeof last === "object" && last !== null) {
+      if (typeof exitCode !== "number") exitCode = Reflect.get(last, "exitCode");
+      if (typeof outputTail !== "string") outputTail = Reflect.get(last, "outputTail");
+    }
+  }
+  return {
+    ...(typeof command === "string" ? { command } : {}),
+    ...(typeof passed === "boolean" ? { passed } : {}),
+    ...(typeof exitCode === "number" ? { exitCode } : {}),
+    ...(typeof outputTail === "string" ? { outputTail } : {}),
+  };
+}
+
 function daemonUsage(): string {
   return [
     "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|schedules|actors|service|omarchy|widget> [options]",
@@ -75,6 +105,7 @@ function daemonUsage(): string {
     "  --cleanup                     Remove worktree after successful job-merge",
     "  --max-chars <n>               Max diff patch chars for job-diff",
     "  --commit-message <msg>        Commit message override for job-merge",
+    "  --verify <cmd>                Run post-merge verification command (job-merge)",
     "  --limit <n>                   Max rows to list (ls, jobs, default 50)",
     "  --lines <n>                   Log lines to print (logs, default 50)",
     "  --agent-dir <dir>             Override Pi agent directory",
@@ -110,6 +141,7 @@ interface DaemonSubOptions {
   cleanup: boolean;
   maxChars?: number;
   commitMessage?: string;
+  verify?: string;
   limit: number;
   lines: number;
   agentDir?: string;
@@ -237,6 +269,12 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
       case "--commit-message":
         opts.commitMessage = take();
         break;
+      case "--verify": {
+        const cmd = take().trim();
+        if (!cmd) throw new Error("--verify must be a non-empty command");
+        opts.verify = cmd;
+        break;
+      }
       case "--limit":
         opts.limit = Number.parseInt(take(), 10);
         break;
@@ -634,18 +672,32 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         ...(opts.cleanup ? { cleanup: true } : {}),
         ...(opts.dryRun ? { dryRun: true } : {}),
         ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
+        ...(opts.verify ? { verify: opts.verify } : {}),
       });
       if (opts.json) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         return result.merged ? 0 : 1;
       }
+      const postVerify = readPostMergeVerify(result);
       if (result.merged) {
-        process.stdout.write(`Merged ${result.branch} -> ${result.targetBranch} (${result.strategy})\n`);
+        const verifyNote = postVerify?.passed === true
+          ? ` [verified: ${postVerify.command ?? "ok"}]`
+          : "";
+        process.stdout.write(`Merged ${result.branch} -> ${result.targetBranch} (${result.strategy})${verifyNote}\n`);
         return 0;
       }
-      const reason = result.parked ? `parked (${result.parkReason ?? "blocked"})` : "not merged";
+      const parkReason: string | undefined = result.parkReason;
+      const reason = result.parked ? `parked (${parkReason ?? "blocked"})` : "not merged";
       const conflicts = result.conflicts?.length ? `: ${result.conflicts.join(", ")}` : "";
       process.stdout.write(`${result.branch} -> ${result.targetBranch} ${reason}${conflicts}\n`);
+      if (parkReason === "post_merge_verify_failed" || postVerify?.passed === false) {
+        const cmd = postVerify?.command ?? opts.verify ?? "(unknown)";
+        const exitPart = postVerify?.exitCode !== undefined ? ` (exit ${postVerify.exitCode})` : "";
+        process.stdout.write(`post-merge verify failed: ${cmd}${exitPart}\n`);
+        if (postVerify?.outputTail) {
+          process.stdout.write(`${postVerify.outputTail.trimEnd()}\n`);
+        }
+      }
       return 1;
     } finally {
       client.close();
