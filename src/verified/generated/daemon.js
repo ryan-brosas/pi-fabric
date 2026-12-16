@@ -193,12 +193,12 @@ function init(params) {
   return {scalars: {"phase": 0, "fixRounds": 0, "action": 0}, maps: {}};
 }
 function step(params, state, input) {
-  const env = {"maxFixRounds": $n(params["maxFixRounds"], "param maxFixRounds"), "event": $n(input["event"], "input event"), "passed": $n(input["passed"], "input passed"), "hasVerify": $n(input["hasVerify"], "input hasVerify")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const env = {"maxFixRounds": $n(params["maxFixRounds"], "param maxFixRounds"), "event": $n(input["event"], "input event"), "passed": $n(input["passed"], "input passed"), "hasVerify": $n(input["hasVerify"], "input hasVerify"), "oracleTampered": $n(input["oracleTampered"], "input oracleTampered")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
   const flag0 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && (!(env["hasVerify"] === 1)));
   const flag1 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && (env["hasVerify"] === 1));
-  const flag2 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && (env["passed"] === 1));
-  const flag3 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && ((!(env["passed"] === 1)) && (s["fixRounds"] < env["maxFixRounds"])));
-  const flag4 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && ((!(env["passed"] === 1)) && (env["maxFixRounds"] <= s["fixRounds"])));
+  const flag2 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && ((env["passed"] === 1) && (!(env["oracleTampered"] === 1))));
+  const flag3 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && ((!((env["passed"] === 1) && (!(env["oracleTampered"] === 1)))) && (s["fixRounds"] < env["maxFixRounds"])));
+  const flag4 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && ((!((env["passed"] === 1) && (!(env["oracleTampered"] === 1)))) && (env["maxFixRounds"] <= s["fixRounds"])));
   const flag5 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 2));
   const flag6 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] <= 2));
   const flag7 = flag0;
@@ -208,7 +208,7 @@ function step(params, state, input) {
   const flag11 = (flag4 && (!flag2) && (!flag3));
   const flag12 = flag5;
   const flag13 = flag6;
-  if (!((env["event"] < 3) && (env["passed"] <= 1) && (env["hasVerify"] <= 1))) throw new RangeError("daemon verify gate: the request fails the rule's assumption, so no proof covers the step it would take");
+  if (!((env["event"] < 3) && (env["passed"] <= 1) && (env["hasVerify"] <= 1) && (env["oracleTampered"] <= 1))) throw new RangeError("daemon verify gate: the request fails the rule's assumption, so no proof covers the step it would take");
   const scalars = {...s, "fixRounds": (flag10 ? $x(s["fixRounds"] + 1) : s["fixRounds"]), "phase": ((flag7 || flag9) ? 3 : ((flag8 || flag12) ? 1 : (flag10 ? 2 : ((flag11 || flag13) ? 4 : s["phase"])))), "action": ((flag7 || flag9) ? 1 : ((flag8 || flag12) ? 0 : (flag10 ? 2 : ((flag11 || flag13) ? 3 : 0))))};
   return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
 }
@@ -222,9 +222,9 @@ function init(params) {
   return {scalars: {"out.action": 0}, maps: {}};
 }
 function step(params, state, input) {
-  const env = {"hasLease": $n(input["hasLease"], "input hasLease"), "worktreeDirty": $n(input["worktreeDirty"], "input worktreeDirty"), "autoCommit": $n(input["autoCommit"], "input autoCommit"), "parentTrackedDirty": $n(input["parentTrackedDirty"], "input parentTrackedDirty"), "dryRun": $n(input["dryRun"], "input dryRun"), "hasConflicts": $n(input["hasConflicts"], "input hasConflicts"), "ffOnlyDiverged": $n(input["ffOnlyDiverged"], "input ffOnlyDiverged")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
-  if (!((env["hasLease"] <= 1) && (env["worktreeDirty"] <= 1) && (env["autoCommit"] <= 1) && (env["parentTrackedDirty"] <= 1) && (env["dryRun"] <= 1) && (env["hasConflicts"] <= 1) && (env["ffOnlyDiverged"] <= 1))) throw new RangeError("daemon merge queue: the request fails the rule's assumption, so no proof covers the step it would take");
-  const scalars = {...s, "out.action": ((!(env["hasLease"] === 1)) ? 0 : (((env["worktreeDirty"] === 1) && (!(env["autoCommit"] === 1))) ? 1 : ((env["ffOnlyDiverged"] === 1) ? 5 : ((env["hasConflicts"] === 1) ? 4 : ((env["dryRun"] === 1) ? 7 : ((env["parentTrackedDirty"] === 1) ? 3 : (((env["worktreeDirty"] === 1) && (env["autoCommit"] === 1)) ? 2 : 6)))))))};
+  const env = {"hasLease": $n(input["hasLease"], "input hasLease"), "worktreeDirty": $n(input["worktreeDirty"], "input worktreeDirty"), "autoCommit": $n(input["autoCommit"], "input autoCommit"), "parentTrackedDirty": $n(input["parentTrackedDirty"], "input parentTrackedDirty"), "dryRun": $n(input["dryRun"], "input dryRun"), "hasConflicts": $n(input["hasConflicts"], "input hasConflicts"), "ffOnlyDiverged": $n(input["ffOnlyDiverged"], "input ffOnlyDiverged"), "requiresPostMergeVerify": $n(input["requiresPostMergeVerify"], "input requiresPostMergeVerify"), "postMergeVerifyPassed": $n(input["postMergeVerifyPassed"], "input postMergeVerifyPassed")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!((env["hasLease"] <= 1) && (env["worktreeDirty"] <= 1) && (env["autoCommit"] <= 1) && (env["parentTrackedDirty"] <= 1) && (env["dryRun"] <= 1) && (env["hasConflicts"] <= 1) && (env["ffOnlyDiverged"] <= 1) && (env["requiresPostMergeVerify"] <= 1) && (env["postMergeVerifyPassed"] <= 1))) throw new RangeError("daemon merge queue: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.action": ((!(env["hasLease"] === 1)) ? 0 : (((env["worktreeDirty"] === 1) && (!(env["autoCommit"] === 1))) ? 1 : ((env["ffOnlyDiverged"] === 1) ? 5 : ((env["hasConflicts"] === 1) ? 4 : (((env["requiresPostMergeVerify"] === 1) && (!(env["postMergeVerifyPassed"] === 1))) ? 8 : ((env["dryRun"] === 1) ? 7 : ((env["parentTrackedDirty"] === 1) ? 3 : (((env["worktreeDirty"] === 1) && (env["autoCommit"] === 1)) ? 2 : 6))))))))};
   return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
 }
 return { init, step };

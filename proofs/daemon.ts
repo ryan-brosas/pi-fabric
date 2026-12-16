@@ -44,6 +44,7 @@ export const MERGE_QUEUE_ACTIONS = [
   "ParkDiverged",
   "MergeReady",
   "DryRunOk",
+  "ParkPostMergeVerifyFailed",
 ] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
@@ -67,7 +68,8 @@ const [
   MQ_PARK_DIVERGED,
   MQ_MERGE_READY,
   MQ_DRY_RUN_OK,
-] = [0, 1, 2, 3, 4, 5, 6, 7];
+  MQ_PARK_POST_MERGE_VERIFY_FAILED,
+] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 export type DaemonBug =
   // Eligibility
@@ -131,10 +133,12 @@ export type DaemonBug =
   | "verify skips fix increment"
   | "verify pass ignored"
   | "verify abort reopens passed"
+  | "verify accepts tampered oracle"
   // Merge queue decision
   | "merge ignores dirty parent"
   | "merge ignores conflicts"
-  | "merge commits without autoCommit";
+  | "merge commits without autoCommit"
+  | "merge ignores failed post-merge verify";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -487,11 +491,13 @@ export const verifyGateChart = (bug?: DaemonBug) => {
     bug === "verify abort reopens passed"
       ? (["Idle", "Verifying", "Repairing", "Passed"] as const)
       : (["Idle", "Verifying", "Repairing"] as const);
+  const effectivelyPassed = (passed: any, oracleTampered: any) =>
+    bug === "verify accepts tampered oracle" ? passed : passed.and(oracleTampered.not());
 
   return chart("daemon verify gate")
     .params({ maxFixRounds: nat })
     .events(...VERIFY_GATE_EVENTS)
-    .inputs({ passed: bool, hasVerify: bool })
+    .inputs({ passed: bool, hasVerify: bool, oracleTampered: bool })
     .context({ fixRounds: 0 })
     .outputs({ action: oneOf(...VERIFY_GATE_ACTIONS).from("Noop") })
     .states(
@@ -519,18 +525,19 @@ export const verifyGateChart = (bug?: DaemonBug) => {
     .on("Evaluate", {
       from: "Verifying",
       to: "Passed",
-      when: ({ passed }) => (bug === "verify pass ignored" ? passed.and(passed.not()) : passed),
+      when: ({ passed, oracleTampered }) =>
+        bug === "verify pass ignored" ? passed.and(passed.not()) : effectivelyPassed(passed, oracleTampered),
       set: () => ({ action: "SettlePass" as const }),
     })
     .on("Evaluate", {
       from: "Verifying",
       to: "Repairing",
-      when: ({ passed, fixRounds, maxFixRounds }) =>
+      when: ({ passed, oracleTampered, fixRounds, maxFixRounds }) =>
         bug === "verify pass ignored"
           ? fixRounds.lt(maxFixRounds)
           : bug === "verify ignores maxFixRounds"
-            ? passed.not().and(fixRounds.atMost(maxFixRounds))
-            : passed.not().and(fixRounds.lt(maxFixRounds)),
+            ? effectivelyPassed(passed, oracleTampered).not().and(fixRounds.atMost(maxFixRounds))
+            : effectivelyPassed(passed, oracleTampered).not().and(fixRounds.lt(maxFixRounds)),
       set: ({ fixRounds }) => ({
         fixRounds: bug === "verify skips fix increment" ? fixRounds : fixRounds.plus(1),
         action: "DispatchFix" as const,
@@ -539,12 +546,12 @@ export const verifyGateChart = (bug?: DaemonBug) => {
     .on("Evaluate", {
       from: "Verifying",
       to: "Failed",
-      when: ({ passed, fixRounds, maxFixRounds }) =>
+      when: ({ passed, oracleTampered, fixRounds, maxFixRounds }) =>
         bug === "verify pass ignored"
           ? fixRounds.atLeast(maxFixRounds)
           : bug === "verify ignores maxFixRounds"
-            ? passed.not().and(fixRounds.gt(maxFixRounds))
-            : passed.not().and(fixRounds.atLeast(maxFixRounds)),
+            ? effectivelyPassed(passed, oracleTampered).not().and(fixRounds.gt(maxFixRounds))
+            : effectivelyPassed(passed, oracleTampered).not().and(fixRounds.atLeast(maxFixRounds)),
       set: () => ({ action: "SettleFail" as const }),
     })
     .on("RepairDone", {
@@ -737,6 +744,8 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
       dryRun: bool,
       hasConflicts: bool,
       ffOnlyDiverged: bool,
+      requiresPostMergeVerify: bool,
+      postMergeVerifyPassed: bool,
     })
     .returns((e) => {
       const rejectDirty =
@@ -747,6 +756,10 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         bug === "merge ignores conflicts"
           ? e.hasLease.and(e.hasLease.not())
           : e.hasConflicts;
+      const parkPostMergeVerifyFailed =
+        bug === "merge ignores failed post-merge verify"
+          ? e.hasLease.and(e.hasLease.not())
+          : e.requiresPostMergeVerify.and(e.postMergeVerifyPassed.not());
       const parkParentDirty =
         bug === "merge ignores dirty parent"
           ? e.hasLease.and(e.hasLease.not())
@@ -765,15 +778,19 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
               parkConflicts,
               MQ_PARK_CONFLICTS,
               when(
-                e.dryRun,
-                MQ_DRY_RUN_OK,
+                parkPostMergeVerifyFailed,
+                MQ_PARK_POST_MERGE_VERIFY_FAILED,
                 when(
-                  parkParentDirty,
-                  MQ_PARK_PARENT_DIRTY,
+                  e.dryRun,
+                  MQ_DRY_RUN_OK,
                   when(
-                    e.worktreeDirty.and(e.autoCommit),
-                    MQ_AUTO_COMMIT_THEN_MERGE,
-                    MQ_MERGE_READY,
+                    parkParentDirty,
+                    MQ_PARK_PARENT_DIRTY,
+                    when(
+                      e.worktreeDirty.and(e.autoCommit),
+                      MQ_AUTO_COMMIT_THEN_MERGE,
+                      MQ_MERGE_READY,
+                    ),
                   ),
                 ),
               ),
@@ -1542,12 +1559,28 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           onVerify("Evaluate"),
         ),
         verifyGateRule.stepLaw(
-          "verify_pass_settles_pass: Verifying with passed moves to Passed with SettlePass",
+          "verify_pass_settles_pass: Verifying with passed and untampered oracle moves to Passed with SettlePass",
           (b, a) =>
             b.phase
               .eq(VG_VERIFYING)
-              .and(b.passed)
+              .and(b.passed, b.oracleTampered.not())
               .implies(all(a.phase.eq(VG_PASSED), a.fixRounds.eq(b.fixRounds), a.action.eq(VGA_SETTLE_PASS))),
+          onVerify("Evaluate"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_tampered_never_passes: Verifying with tampered oracle never settles as Passed or SettlePass",
+          (b, a) =>
+            all(b.phase.eq(VG_VERIFYING), b.oracleTampered).implies(
+              a.phase.ne(VG_PASSED).and(a.action.ne(VGA_SETTLE_PASS)),
+            ),
+          onVerify("Evaluate"),
+        ),
+        verifyGateRule.stepLaw(
+          "verify_tampered_within_cap_dispatches_fix: tampered oracle with remaining fixRounds enters Repairing, increments fixRounds, and emits DispatchFix",
+          (b, a) =>
+            all(b.phase.eq(VG_VERIFYING), b.oracleTampered, b.fixRounds.lt(b.maxFixRounds)).implies(
+              all(a.phase.eq(VG_REPAIRING), a.fixRounds.eq(b.fixRounds.plus(1)), a.action.eq(VGA_DISPATCH_FIX)),
+            ),
           onVerify("Evaluate"),
         ),
         verifyGateRule.stepLaw(
@@ -1609,13 +1642,36 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
           (o) => o.action.eq(MQ_PARK_CONFLICTS),
         ),
         mergeQueue.law(
-          "merge_dry_run_safe: clean or autoCommit dryRun without divergence/conflicts returns DryRunOk even on dirty parent",
+          "merge_post_verify_failure_parks: failed post-merge verify always yields ParkPostMergeVerifyFailed when admitted past conflict checks",
           (e) =>
             all(
               e.hasLease,
               e.worktreeDirty.not().or(e.autoCommit),
               e.ffOnlyDiverged.not(),
               e.hasConflicts.not(),
+              e.requiresPostMergeVerify,
+              e.postMergeVerifyPassed.not(),
+            ),
+          (o) => o.action.eq(MQ_PARK_POST_MERGE_VERIFY_FAILED),
+        ),
+        mergeQueue.law(
+          "merge_ready_requires_post_verify: MergeReady, AutoCommitThenMerge, and DryRunOk require post-merge verify to be unrequired or passed",
+          () => [],
+          (o, e) =>
+            o.action
+              .eq(MQ_MERGE_READY)
+              .or(o.action.eq(MQ_AUTO_COMMIT_THEN_MERGE), o.action.eq(MQ_DRY_RUN_OK))
+              .implies(e.requiresPostMergeVerify.not().or(e.postMergeVerifyPassed)),
+        ),
+        mergeQueue.law(
+          "merge_dry_run_safe: clean or autoCommit dryRun without divergence/conflicts/post-verify failure returns DryRunOk even on dirty parent",
+          (e) =>
+            all(
+              e.hasLease,
+              e.worktreeDirty.not().or(e.autoCommit),
+              e.ffOnlyDiverged.not(),
+              e.hasConflicts.not(),
+              e.requiresPostMergeVerify.not().or(e.postMergeVerifyPassed),
               e.dryRun,
             ),
           (o) => o.action.eq(MQ_DRY_RUN_OK),
@@ -1628,6 +1684,7 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
               e.worktreeDirty.not().or(e.autoCommit),
               e.ffOnlyDiverged.not(),
               e.hasConflicts.not(),
+              e.requiresPostMergeVerify.not().or(e.postMergeVerifyPassed),
               e.dryRun.not(),
               e.parentTrackedDirty,
             ),
@@ -1641,6 +1698,7 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
               e.worktreeDirty.not().or(e.autoCommit),
               e.ffOnlyDiverged.not(),
               e.hasConflicts.not(),
+              e.requiresPostMergeVerify.not().or(e.postMergeVerifyPassed),
               e.dryRun.not(),
               e.parentTrackedDirty.not(),
             ),
@@ -1705,7 +1763,9 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "verify skips fix increment",
   "verify pass ignored",
   "verify abort reopens passed",
+  "verify accepts tampered oracle",
   "merge ignores dirty parent",
   "merge ignores conflicts",
   "merge commits without autoCommit",
+  "merge ignores failed post-merge verify",
 ];
