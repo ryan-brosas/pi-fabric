@@ -143,6 +143,69 @@ describe("daemon edit tool", () => {
     expect(fs.readFileSync(file, "utf8")).toBe("ONE\nTWO\nTHREE\nFOUR\n");
   });
 
+  it("serializes write and oldText edits behind an in-flight hashline edit of the same file", async () => {
+    const dir = makeTempDir("fabric-hl-write-lock-");
+    const file = path.join(dir, "a.txt");
+    fs.writeFileSync(file, "one\ntwo\n");
+    const link = path.join(dir, "link.txt");
+    fs.symlinkSync(file, link);
+    const env = new NodeExecutionEnv({ cwd: dir });
+    const read = env.readTextFile.bind(env);
+    let entered!: () => void;
+    const hashlineReading = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    env.readTextFile = (async (...args: Parameters<typeof read>) => {
+      entered();
+      await gate;
+      return read(...args);
+    }) as typeof env.readTextFile;
+    const api = { env } as never;
+    const tools = toolsOf({ defaultHashline: true });
+    const hashline = tools.get("edit")!.execute(
+      { path: "a.txt", edits: [{ op: "replace", anchor: `2:${lineHash("two")}`, content: "TWO" }] },
+      api,
+      ctx,
+    );
+    await hashlineReading;
+    // The write targets the same file through a symlink: it must wait for the hashline edit.
+    const write = tools.get("write")!.execute({ path: "link.txt", content: "overwritten\n" }, api, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fs.readFileSync(file, "utf8")).toBe("one\ntwo\n");
+    release();
+    await Promise.all([hashline, write]);
+    // Hashline edit lands first, then the write replaces the file: no lost, interleaved update.
+    expect(fs.readFileSync(file, "utf8")).toBe("overwritten\n");
+
+    fs.writeFileSync(file, "one\ntwo\n");
+    let release2!: () => void;
+    const gate2 = new Promise<void>((resolve) => (release2 = resolve));
+    const read2Entered = new Promise<void>((resolve) => {
+      env.readTextFile = (async (...args: Parameters<typeof read>) => {
+        resolve();
+        await gate2;
+        return read(...args);
+      }) as typeof env.readTextFile;
+    });
+    const hashline2 = tools.get("edit")!.execute(
+      { path: "a.txt", edits: [{ op: "replace", anchor: `2:${lineHash("two")}`, content: "TWO" }] },
+      api,
+      ctx,
+    );
+    await read2Entered;
+    env.readTextFile = read;
+    const oldText = tools.get("edit")!.execute(
+      { path: "link.txt", edits: [{ oldText: "one", newText: "ONE" }] },
+      api,
+      ctx,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fs.readFileSync(file, "utf8")).toBe("one\ntwo\n");
+    release2();
+    await Promise.all([hashline2, oldText]);
+    expect(fs.readFileSync(file, "utf8")).toBe("ONE\nTWO\n");
+  });
+
   it("resolves file:// URLs and ~/ paths for hashline edits", async () => {
     const dir = makeTempDir("fabric-hl-path-");
     const file = path.join(dir, "a.txt");

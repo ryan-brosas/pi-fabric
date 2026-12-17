@@ -56,7 +56,8 @@ export interface SandboxedNodeExecutionEnvOptions {
 
 const isUnderTmp = (target: string): boolean => {
   const resolved = path.resolve(target);
-  return resolved === "/tmp" || resolved.startsWith("/tmp/");
+  // Strictly below /tmp: binding /tmp itself would mount the host /tmp over bwrap's private tmpfs.
+  return resolved.startsWith("/tmp/");
 };
 
 const pickShell = (): string => (fs.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh");
@@ -105,11 +106,20 @@ export class SandboxedNodeExecutionEnv extends NodeExecutionEnv {
 
     const readOnly = this.#writePolicy.readOnly === true;
     // Default to the exec cwd only when the policy names no roots; an explicit list is exact.
+    const resolvedExec = path.resolve(execCwd);
     const writableRoots = readOnly
       ? []
       : this.#writePolicy.writableRoots === undefined
-        ? [execCwd]
-        : [...new Set(this.#writePolicy.writableRoots.map((root) => path.resolve(root)).filter((root) => fs.existsSync(root)))];
+        ? resolvedExec === "/tmp"
+          ? []
+          : [execCwd]
+        : [
+            ...new Set(
+              this.#writePolicy.writableRoots
+                .map((root) => path.resolve(execCwd, root))
+                .filter((root) => fs.existsSync(root)),
+            ),
+          ];
     const readOnlyBinds = [...resolveWorktreeGitRoBinds(execCwd)];
     // `--tmpfs /tmp` hides a /tmp-resident cwd; keep it visible read-only unless a writable root covers it.
     const cwdCovered = writableRoots.some((root) => execCwd === root || execCwd.startsWith(`${root}${path.sep}`));

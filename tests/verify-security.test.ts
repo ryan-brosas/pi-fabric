@@ -207,6 +207,27 @@ describe("buildVerifyEnv", () => {
 });
 
 describe("buildOsSandboxPrefix extensions and sandbox resolution", () => {
+  it("orders bwrap mounts by normalized depth so an unnormalized writable root cannot cover a read-only .git", () => {
+    const repo = makeTempDir("pi-fabric-norm-");
+    const gitDir = path.join(repo, ".git");
+    fs.mkdirSync(gitDir);
+    fs.mkdirSync(path.join(repo, "sub"));
+    const unnormalized = `${repo}/sub/..`;
+    const argv = buildOsSandboxPrefix({
+      backend: "bwrap",
+      binary: "/usr/bin/bwrap",
+      cwd: unnormalized,
+      writePolicy: { readOnly: false, writableRoots: [unnormalized], shell: "unconfined", deniedReadRoots: [] },
+      readOnlyBinds: [gitDir],
+    });
+    const writeIdx = argv.findIndex((v, i) => v === "--bind" && argv[i + 1] === repo && argv[i + 2] === repo);
+    const roIdx = argv.findIndex((v, i) => v === "--ro-bind" && argv[i + 1] === gitDir);
+    expect(writeIdx).toBeGreaterThan(-1);
+    expect(roIdx).toBeGreaterThan(writeIdx);
+    const chdirIdx = argv.indexOf("--chdir");
+    expect(argv.slice(0, chdirIdx).join(" ")).not.toContain("..");
+  });
+
   it("supports optional runDirectory, unshareNet, and readOnlyBinds on bwrap and sandbox-exec", () => {
     const dir = makeTempDir("pi-fabric-prefix-");
     const roFile = path.join(dir, "ro-file.txt");

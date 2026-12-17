@@ -56,6 +56,42 @@ const withHashlineLock = async <T>(resolvedPath: string, run: () => Promise<T>):
   }
 };
 
+/**
+ * Canonical lock key: realpath of the file, or of its nearest existing ancestor plus the remaining
+ * segments, so symlinked and not-yet-created paths of one file share one lock.
+ */
+const canonicalLockKey = async (resolvedPath: string): Promise<string> => {
+  const pending: string[] = [];
+  let current = path.resolve(resolvedPath);
+  for (;;) {
+    try {
+      return path.join(await fsp.realpath(current), ...pending.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(resolvedPath);
+      pending.push(path.basename(current));
+      current = parent;
+    }
+  }
+};
+
+/** Serialize every mutator (write, oldText edit, hashline edit) of one file on a shared lock. */
+const withFileMutationLock = async <T>(resolvedPath: string, run: () => Promise<T>): Promise<T> =>
+  withHashlineLock(await canonicalLockKey(resolvedPath), run);
+
+/** `write` tool whose execution shares the per-file lock with edit mutators. */
+const createDaemonWriteTool = (): ToolRegistration<any, any, any> => {
+  const base = createWriteTool();
+  return {
+    ...base,
+    execute: async (args: { path?: string }, api: any, context: any) => {
+      if (typeof args?.path !== "string") return base.execute(args as never, api, context);
+      const resolved = resolveInCwd(api?.env?.cwd ?? process.cwd(), args.path);
+      return withFileMutationLock(resolved, () => base.execute(args as never, api, context));
+    },
+  } as ToolRegistration<any, any, any>;
+};
+
 const globToRegExp = (pattern: string): RegExp => {
   let out = "^";
   for (let i = 0; i < pattern.length; i++) {
@@ -478,7 +514,11 @@ export const createDaemonEditTool = (
     execute: async (args: { path: string; edits: any[] }, api: any, context: any) => {
       const edits = Array.isArray(args.edits) ? args.edits : [];
       const anchored = edits.filter(hasAnchor).length;
-      if (anchored === 0) return base.execute(args, api, context);
+      if (anchored === 0) {
+        if (typeof args?.path !== "string") return base.execute(args, api, context);
+        const target = resolveInCwd(api.env?.cwd ?? process.cwd(), args.path);
+        return withFileMutationLock(target, () => base.execute(args, api, context));
+      }
       if (anchored !== edits.length) {
         throw new Error("Cannot mix hashline (anchor) edits with oldText/newText edits in one edit call.");
       }
@@ -487,7 +527,7 @@ export const createDaemonEditTool = (
       }
       const cwd = api.env?.cwd ?? process.cwd();
       const resolved = resolveInCwd(cwd, args.path);
-      const { applied } = await withHashlineLock(resolved, async () => {
+      const { applied } = await withFileMutationLock(resolved, async () => {
         const env = api.env;
         if (typeof env?.readTextFile === "function" && typeof env?.writeFile === "function") {
           const read = await env.readTextFile(resolved, context);
@@ -523,7 +563,7 @@ export function createDaemonCodingExtensions(options: DaemonCodingToolsOptions =
     name: "coding-tools",
     tools: [
       createDaemonReadTool(cache, options.defaultHashline),
-      createWriteTool(),
+      createDaemonWriteTool(),
       createDaemonEditTool({
         ...(cache ? { workspaceCache: cache } : {}),
         ...(options.defaultHashline !== undefined ? { defaultHashline: options.defaultHashline } : {}),

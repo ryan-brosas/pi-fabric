@@ -183,6 +183,30 @@ describe("SandboxedNodeExecutionEnv argv and env", () => {
     expect(roIdx).toBeGreaterThan(tmpIdx);
   });
 
+  it("never binds the host /tmp over the private tmpfs when cwd is /tmp", async () => {
+    detectOverride = BWRAP;
+    for (const writePolicy of [undefined, { readOnly: true }] as const) {
+      const env = createDaemonExecutionEnv({ cwd: "/tmp", mode: "bwrap", probe: okProbe, ...(writePolicy ? { writePolicy } : {}) });
+      const spy = spyExec();
+      await env.exec("ls", undefined, BACKGROUND_CONTEXT);
+      const argv = lastCall(spy).command as string[];
+      expect(argv.some((arg, i) => (arg === "--bind" || arg === "--ro-bind") && argv[i + 1] === "/tmp")).toBe(false);
+      expect(argv.some((arg, i) => arg === "--tmpfs" && argv[i + 1] === "/tmp")).toBe(true);
+    }
+  });
+
+  it("resolves relative writable roots against the exec cwd", async () => {
+    detectOverride = BWRAP;
+    const cwd = mkTmp(os.tmpdir(), "daemon-sbx-rel-");
+    fs.mkdirSync(path.join(cwd, "sub"));
+    const env = createDaemonExecutionEnv({ cwd, mode: "bwrap", probe: okProbe, writePolicy: { writableRoots: ["sub"] } });
+    const spy = spyExec();
+    await env.exec("ls", undefined, BACKGROUND_CONTEXT);
+    const argv = lastCall(spy).command as string[];
+    const sub = path.join(cwd, "sub");
+    expect(argv.some((arg, i) => arg === "--bind" && argv[i + 1] === sub && argv[i + 2] === sub)).toBe(true);
+  });
+
   it("honors per-exec cwd, extra writable roots and extra denied read roots", async () => {
     detectOverride = BWRAP;
     const cwd = mkTmp(os.tmpdir(), "daemon-sbx-");
