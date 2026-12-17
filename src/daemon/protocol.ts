@@ -159,6 +159,8 @@ export interface DaemonFactoryJob {
   idempotencyKey?: string;
   rootId?: string;
   cwd: string;
+  costUsd?: number;
+  triggerSource?: string;
 }
 
 export interface DaemonFactoryEnqueueParams {
@@ -201,6 +203,30 @@ export interface DaemonFactoryJobsFilter {
 
 export type DaemonFactoryScheduleKind = "cron" | "interval" | "once";
 
+export interface DaemonFactoryBreakerLimits {
+  maxConsecutiveFailures?: number;
+  maxWindowSpendUsd?: number;
+  spendWindowMs?: number;
+  maxTriggersPerWindow?: number;
+  triggerWindowMs?: number;
+  cooldownMs?: number;
+}
+
+export interface DaemonFactoryBreakerState {
+  scopeKey: string;
+  state: "closed" | "open" | "half_open";
+  consecutiveFailures: number;
+  tripCount: number;
+  trippedReason?: string;
+  openedAt?: number;
+  openUntil?: number;
+  lastFailureAt?: number;
+  lastSuccessAt?: number;
+  windowSpendUsd: number;
+  windowTriggers: number;
+  updatedAt: number;
+}
+
 export interface DaemonFactorySchedule {
   id: string;
   name: string;
@@ -214,6 +240,7 @@ export interface DaemonFactorySchedule {
   priority: number;
   maxAttempts: number;
   enabled: boolean;
+  limits?: DaemonFactoryBreakerLimits;
   nextRunAt?: number;
   lastRunAt?: number;
   createdAt: number;
@@ -234,6 +261,7 @@ export interface DaemonFactoryScheduleUpsertParams {
   priority?: number;
   maxAttempts?: number;
   enabled?: boolean;
+  limits?: DaemonFactoryBreakerLimits;
   cwd?: string;
 }
 
@@ -250,6 +278,7 @@ export interface DaemonFactoryActorDefinition {
   timeoutMs?: number;
   extensions?: boolean;
   maxTurns?: number;
+  limits?: DaemonFactoryBreakerLimits;
 }
 
 export interface DaemonFactoryActor {
@@ -287,6 +316,8 @@ export interface DaemonFactoryStatusSnapshot {
   enabledActors: number;
   pins: number;
   maxConcurrent: number;
+  openBreakers?: number;
+  rollingSpendUsd?: number;
 }
 
 export interface DaemonGcParams {

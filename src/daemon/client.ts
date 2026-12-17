@@ -36,6 +36,7 @@ import {
   type DaemonEntriesParams,
   type DaemonFactoryActor,
   type DaemonFactoryActorUpsertParams,
+  type DaemonFactoryBreakerState,
   type DaemonFactoryEnqueueParams,
   type DaemonFactoryJob,
   type DaemonFactoryJobDiffParams,
@@ -705,6 +706,14 @@ export class FabricDaemonClient {
       ...(data !== undefined ? { data } : {}),
       ...(cwd ? { cwd } : {}),
     });
+  }
+
+  factoryListBreakers(): Promise<DaemonFactoryBreakerState[]> {
+    return this.call("factory.breakers.list");
+  }
+
+  factoryResetBreaker(scopeKey: string): Promise<{ reset: boolean }> {
+    return this.call("factory.breakers.reset", { scopeKey });
   }
 
   gc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
