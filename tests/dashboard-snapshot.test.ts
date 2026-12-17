@@ -745,6 +745,35 @@ describe("FabricUiController factory ops and agent alert enrichment", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       expect(controller.snapshot().daemonFactory).toBeUndefined();
       expect(fetch).toHaveBeenCalledTimes(5);
+
+      // Close-then-reopen while an earlier poll is still in flight starts a fresh poll cleanly
+      // and ignores the stale resolution.
+      const freshContext = { ...context };
+      controller.start(freshContext);
+      const reopenA = controller.openDashboard(freshContext);
+      expect(fetch).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(0);
+      closeOverlay!();
+      dashboardComponent?.dispose?.();
+      await reopenA;
+
+      const reopenB = controller.openDashboard(freshContext);
+      expect(fetch).toHaveBeenCalledTimes(7);
+      await vi.advanceTimersByTimeAsync(0);
+      requests[5]!.resolve({ openBreakers: 99, rollingSpendUsd: 99, parkedWorktrees: 99, waitingDepsJobs: 99 });
+      await Promise.resolve();
+      expect(controller.snapshot().daemonFactory).toBeUndefined();
+      requests[6]!.resolve({ openBreakers: 2, rollingSpendUsd: 4.5, parkedWorktrees: 1, waitingDepsJobs: 3 });
+      await Promise.resolve();
+      expect(controller.snapshot().daemonFactory).toEqual({
+        openBreakers: 2,
+        rollingSpendUsd: 4.5,
+        parkedWorktrees: 1,
+        waitingDepsJobs: 3,
+      });
+      closeOverlay!();
+      dashboardComponent?.dispose?.();
+      await reopenB;
     } finally {
       dashboardComponent?.dispose?.();
       controller.stop();

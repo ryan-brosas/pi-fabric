@@ -727,19 +727,6 @@ const parseNonNegInt = (raw: unknown): number | undefined => {
   return undefined;
 };
 
-const withNormalizedEnqueuePayload = (params: DaemonFactoryEnqueueParams): DaemonFactoryEnqueueParams => {
-  if (params.injectUpstream === undefined || params.payload?.injectUpstream !== undefined) {
-    return params;
-  }
-  return {
-    ...params,
-    payload: {
-      ...params.payload,
-      injectUpstream: params.injectUpstream,
-    },
-  };
-};
-
 /**
  * Shared sharded `pi-durable` daemon coordinator server.
  *
@@ -908,12 +895,14 @@ export class FabricDaemonServer {
       },
       autoGcIntervalMs,
       runAutoGc: async () => {
+        if (this.#closing) return;
         if (autoGcIntervalMs > 0 && Date.now() - this.startedAt < autoGcIntervalMs) {
           const maxRssBytes = maxRssMb > 0 ? maxRssMb * 1024 * 1024 : 0;
           if (maxRssBytes <= 0 || (await this.#measureTotalRssBytes()) < maxRssBytes) {
             return;
           }
         }
+        if (this.#closing) return;
         await this.runGc({
           olderThanDays: autoGcOlderThanDays,
           pruneClosedBreakers: true,
@@ -1265,7 +1254,7 @@ export class FabricDaemonServer {
       mergeAgent: async (id, options) => this.mergeConversation(id, options),
       cleanupAgentWorktree: async (id, deleteBranch) => this.cleanupConversationWorktree(id, deleteBranch),
       factoryStatus: async () => this.#factoryEngine.status(),
-      factoryEnqueueJob: async (params) => this.#factoryEngine.enqueueJob(withNormalizedEnqueuePayload(params)),
+      factoryEnqueueJob: async (params) => this.#factoryEngine.enqueueJob(params),
       factoryGetJob: async (id) => this.#factoryEngine.getJob(id) ?? null,
       factoryListJobs: async (filter) => this.#factoryEngine.listJobs(filter),
       factoryRetryJob: async (id, options) => this.#factoryEngine.retryJob(id, options),
@@ -2465,23 +2454,37 @@ export class FabricDaemonServer {
   }
 
   async runGc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
+    if (this.#closing) {
+      return {
+        dryRun: params.dryRun === true,
+        prunedConversations: 0,
+        prunedFactoryJobs: 0,
+        prunedLegacyDirs: [],
+        prunedParkedWorktrees: 0,
+        prunedClosedBreakers: 0,
+        freedBytes: 0,
+      };
+    }
     const dryRun = params.dryRun === true;
     const olderThanDays = typeof params.olderThanDays === "number" && Number.isFinite(params.olderThanDays)
       ? Math.max(0, params.olderThanDays)
       : 30;
     const maxAgeMs = olderThanDays * 24 * 60 * 60 * 1000;
     const prunedLegacyDirs: string[] = [];
+    const dryRunClearedWorktreeIds = new Set<string>();
     let prunedParkedWorktrees = 0;
     let freedBytes = 0;
 
     if (params.pruneParkedWorktrees === true) {
-      for (const summary of this.#indexDb.listTerminalWithWorktrees({ maxAgeMs })) {
+      for (const summary of this.#indexDb.listWorktreesForGc({ maxAgeMs })) {
+        if (this.#closing) break;
         if (!summary.worktree) continue;
         if (fs.existsSync(summary.worktree.path)) {
           const wtBytes = measurePathBytes(summary.worktree.path);
           if (dryRun) {
             prunedParkedWorktrees += 1;
             freedBytes += wtBytes;
+            dryRunClearedWorktreeIds.add(summary.id);
           } else {
             this.#worktrees.rehydrateLease(summary.id, summary.worktree);
             const cleaned = await this.#worktrees.cleanup(summary.id, true).catch(() => false);
@@ -2491,14 +2494,19 @@ export class FabricDaemonServer {
               freedBytes += wtBytes;
             }
           }
-        } else if (!dryRun) {
+        } else if (dryRun) {
+          dryRunClearedWorktreeIds.add(summary.id);
+        } else {
           this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
         }
       }
     }
 
     const prunedConversations = dryRun
-      ? this.#indexDb.countPrunableTerminal({ maxAgeMs })
+      ? this.#indexDb.countPrunableTerminal({
+          maxAgeMs,
+          clearedWorktreeIds: dryRunClearedWorktreeIds,
+        })
       : this.#indexDb.pruneTerminal({ maxAgeMs });
     const prunedFactoryJobs = this.#factoryStore.pruneTerminalJobs(maxAgeMs, dryRun);
 
@@ -3250,9 +3258,7 @@ export class FabricDaemonServer {
       case "factory.jobs.enqueue":
         return {
           handled: true,
-          result: this.#factoryEngine.enqueueJob(
-            withNormalizedEnqueuePayload(params as unknown as DaemonFactoryEnqueueParams),
-          ),
+          result: this.#factoryEngine.enqueueJob(params as unknown as DaemonFactoryEnqueueParams),
         };
       case "factory.jobs.get":
         return { handled: true, result: this.#factoryEngine.getJob(String(params.id ?? "")) ?? null };

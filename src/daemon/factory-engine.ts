@@ -150,8 +150,9 @@ export class DaemonFactoryEngine {
   #closed = false;
   #lastRssBytes: number | undefined;
   #rssBackpressureActive = false;
-  #lastAutoGcAt = Number.NEGATIVE_INFINITY;
-  #autoGcInFlight = false;
+  #lastPeriodicGcAt = Number.NEGATIVE_INFINITY;
+  #lastPressureGcAt = Number.NEGATIVE_INFINITY;
+  #autoGcPromise: Promise<void> | undefined;
 
   constructor(options: DaemonFactoryEngineOptions) {
     this.#store = options.store;
@@ -379,7 +380,10 @@ export class DaemonFactoryEngine {
       }
     }
     this.#jobWaiters.clear();
-    await Promise.allSettled([...this.#activeJobs.values()]);
+    await Promise.allSettled([
+      ...this.#activeJobs.values(),
+      ...(this.#autoGcPromise ? [this.#autoGcPromise] : []),
+    ]);
   }
 
   #emitPins(): void {
@@ -483,21 +487,25 @@ export class DaemonFactoryEngine {
   }
 
   #maybeRunAutoGc(now: number, forceOnPressure: boolean): void {
-    if (this.#closed || !this.#options.runAutoGc || this.#autoGcInFlight) return;
-    const periodicDue = this.#autoGcIntervalMs > 0 && now - this.#lastAutoGcAt >= this.#autoGcIntervalMs;
-    const pressureDue = forceOnPressure && now - this.#lastAutoGcAt >= AUTO_GC_PRESSURE_COOLDOWN_MS;
+    if (this.#closed || !this.#options.runAutoGc || this.#autoGcPromise) return;
+    const periodicDue = this.#autoGcIntervalMs > 0 && now - this.#lastPeriodicGcAt >= this.#autoGcIntervalMs;
+    const pressureDue = forceOnPressure && now - this.#lastPressureGcAt >= AUTO_GC_PRESSURE_COOLDOWN_MS;
     if (!periodicDue && !pressureDue) return;
-    this.#autoGcInFlight = true;
-    this.#lastAutoGcAt = now;
-    void (async () => {
+    if (periodicDue) this.#lastPeriodicGcAt = now;
+    if (pressureDue) this.#lastPressureGcAt = now;
+    let gcTask: Promise<void> | undefined;
+    gcTask = (async () => {
       try {
         await this.#options.runAutoGc?.();
       } catch {
         // Keep engine tick resilient if auto-GC fails.
       } finally {
-        this.#autoGcInFlight = false;
+        if (this.#autoGcPromise === gcTask) {
+          this.#autoGcPromise = undefined;
+        }
       }
     })();
+    this.#autoGcPromise = gcTask;
   }
 
   async #checkRssBackpressure(_now: number): Promise<boolean> {

@@ -320,6 +320,28 @@ export class DaemonIndexDb {
     return rows.map(rowToSummary);
   }
 
+  listWorktreesForGc(options: { maxAgeMs?: number; now?: number } = {}): DaemonConversationSummary[] {
+    const maxAgeMs = options.maxAgeMs;
+    const now = options.now ?? Date.now();
+    const hasMaxAge = maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0;
+    const rows = hasMaxAge
+      ? (this.#db
+          .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND updated_at < ? ORDER BY updated_at ASC")
+          .all(now - maxAgeMs) as unknown as ConversationRow[])
+      : (this.#db
+          .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL ORDER BY updated_at ASC")
+          .all() as unknown as ConversationRow[]);
+    return rows
+      .map(rowToSummary)
+      .filter(
+        (item) =>
+          item.status === "completed" ||
+          item.status === "failed" ||
+          item.status === "stopped" ||
+          item.worktree?.parkReason !== undefined,
+      );
+  }
+
   listWithWorktrees(): DaemonConversationSummary[] {
     const rows = this.#db
       .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL ORDER BY updated_at DESC")
@@ -420,14 +442,16 @@ export class DaemonIndexDb {
       let removed = 0;
       if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
         const res = this.#db
-          .prepare(`DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
+          .prepare(
+            `DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL AND updated_at < ?`,
+          )
           .run(now - maxAgeMs);
         removed += Number(res.changes ?? 0);
       }
       const res = this.#db
         .prepare(
           `DELETE FROM conversations WHERE id IN (
-            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
+            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL
             ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
           )`,
         )
@@ -437,23 +461,32 @@ export class DaemonIndexDb {
     });
   }
 
-  countPrunableTerminal(options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number } = {}): number {
+  countPrunableTerminal(
+    options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number; clearedWorktreeIds?: ReadonlySet<string> } = {},
+  ): number {
     const maxTerminalRows = Math.max(0, Math.floor(options.maxTerminalRows ?? DEFAULT_MAX_TERMINAL_ROWS));
     const maxAgeMs = options.maxAgeMs;
     const now = options.now ?? Date.now();
+    const clearedIds = options.clearedWorktreeIds ? [...options.clearedWorktreeIds] : [];
+    const worktreeClearedSql =
+      clearedIds.length > 0
+        ? `(worktree_json IS NULL OR id IN (${clearedIds.map(() => "?").join(", ")}))`
+        : "worktree_json IS NULL";
     const ids = new Set<string>();
     if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
       const aged = this.#db
-        .prepare(`SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
-        .all(now - maxAgeMs) as unknown as Array<{ id: string }>;
+        .prepare(
+          `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql} AND updated_at < ?`,
+        )
+        .all(...clearedIds, now - maxAgeMs) as unknown as Array<{ id: string }>;
       for (const row of aged) ids.add(row.id);
     }
     const overflow = this.#db
       .prepare(
-        `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
+        `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql}
          ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?`,
       )
-      .all(maxTerminalRows) as unknown as Array<{ id: string }>;
+      .all(...clearedIds, maxTerminalRows) as unknown as Array<{ id: string }>;
     for (const row of overflow) ids.add(row.id);
     return ids.size;
   }

@@ -1903,7 +1903,15 @@ describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed br
 
     const retriedIds = result.retriedDescendants.map((j) => j.id);
     expect(retriedIds).toEqual([childA.id, childB.id, diamondOk.id, skipWithExternal.id]);
-    expect(result.retriedDescendants.every((j) => j.status === "WaitingDeps" && j.attempts === 0)).toBe(true);
+    expect(
+      result.retriedDescendants.every(
+        (j) =>
+          j.status === "WaitingDeps" &&
+          j.attempts === 0 &&
+          j.error === undefined &&
+          j.finishedAt === undefined,
+      ),
+    ).toBe(true);
     expect(store.getJob(skipChild.id)?.status).toBe("Completed");
     expect(store.getJob(blockedByExternal.id)?.status).toBe("DeadLetter");
     expect(store.getJob(downstreamOfBlocked.id)?.status).toBe("DeadLetter");
@@ -1925,5 +1933,15 @@ describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed br
     expect(store.claimNextDueJobs(1, t0 + 71).map((j) => j.id)).toEqual([root2.id]);
     store.markJobRunning(root2.id, undefined, t0 + 72);
     expect(() => store.retryJobWithDag(root2.id, { cascade: true }, t0 + 73)).toThrow(/active factory job/);
+  });
+
+  it("preserves top-level injectUpstream in normalizePayload when enqueueing directly", async () => {
+    const dir = makeTempDir("pf-factory-inject-optout-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const job = store.enqueueJob({ prompt: "no upstream", injectUpstream: false, cwd: dir }, 1_700_000_000_000);
+    expect(job.payload.injectUpstream).toBe(false);
+    expect(store.getJob(job.id)?.payload.injectUpstream).toBe(false);
   });
 });

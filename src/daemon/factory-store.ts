@@ -354,6 +354,9 @@ const normalizePayload = (params: DaemonFactoryEnqueueParams): Record<string, un
   if (params.autoMerge !== undefined && payload.autoMerge === undefined) payload.autoMerge = params.autoMerge;
   if (params.commitMessage !== undefined && payload.commitMessage === undefined) payload.commitMessage = params.commitMessage;
   if (params.seed !== undefined && payload.seed === undefined) payload.seed = params.seed;
+  if (params.injectUpstream !== undefined && payload.injectUpstream === undefined) {
+    payload.injectUpstream = params.injectUpstream;
+  }
   return payload;
 };
 

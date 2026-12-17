@@ -187,6 +187,35 @@ describe("DaemonIndexDb worktree park metadata", () => {
 
     const terminalWithWt = db.listTerminalWithWorktrees();
     expect(terminalWithWt.map((row) => row.id)).toEqual(["terminal-wt"]);
+
+    db.upsert(
+      makeSummary("idle-parked-wt", dir, {
+        kind: "session",
+        status: "idle",
+        updatedAt: 1_700_000_000_050,
+        worktree: makeWorktree(dir, "idle-parked-wt", {
+          parkReason: "conflicts",
+          parkedAt: 1_700_000_000_060,
+        }),
+      }),
+    );
+    const gcTargets = db.listWorktreesForGc({ maxAgeMs: 1_000, now: 1_700_000_002_000 });
+    expect(gcTargets.map((row) => row.id)).toEqual(["idle-parked-wt", "terminal-wt"]);
+
+    db.upsert(
+      makeSummary("old-agent-with-wt", dir, {
+        kind: "agent",
+        status: "completed",
+        updatedAt: 1_700_000_000_010,
+        worktree: makeWorktree(dir, "old-agent-with-wt"),
+      }),
+    );
+    expect(db.countPrunableTerminal({ maxAgeMs: 1_000, now: 1_700_000_002_000 })).toBe(1);
+    expect(db.pruneTerminal({ maxAgeMs: 1_000, now: 1_700_000_002_000 })).toBe(1);
+    expect(db.get("old-agent-with-wt")).toBeDefined();
+    db.setWorktree("old-agent-with-wt", null, { preserveUpdatedAt: true });
+    expect(db.pruneTerminal({ maxAgeMs: 1_000, now: 1_700_000_002_000 })).toBe(1);
+    expect(db.get("old-agent-with-wt")).toBeUndefined();
   });
 });
 
@@ -354,5 +383,49 @@ describe("DaemonFactoryEngine RSS backpressure and auto-GC", () => {
     clock += 1;
     await engine.stepOnce();
     expect(gcCalls).toBe(3);
+
+    // stop() waits for any still-in-flight auto-GC task before resolving.
+    let stopResolved = false;
+    const stopPromise = engine.stop().then(() => {
+      stopResolved = true;
+    });
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+    releaseGc?.();
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+  });
+
+  it("does not let startup periodic GC cooldown block immediate RSS pressure GC", async () => {
+    const dir = makeTempDir("pf-engine-gc-sep-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const clock = 1_700_000_000_000;
+    let currentRss = 500;
+    let gcCalls = 0;
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      maxRssBytes: 1_000,
+      autoGcIntervalMs: 3_600_000,
+      measureRssBytes: () => currentRss,
+      runAutoGc: async () => {
+        gcCalls += 1;
+      },
+      runPromptJob: async () => ({ result: { ok: true } }),
+      runActorTurn: async () => ({ result: { ok: true } }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    await engine.stepOnce();
+    expect(gcCalls).toBe(1);
+
+    currentRss = 1_200;
+    await engine.stepOnce();
+    expect(gcCalls).toBe(2);
   });
 });

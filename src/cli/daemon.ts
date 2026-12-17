@@ -216,6 +216,22 @@ function parsePositiveMs(raw: string, flag: string): number {
   return Math.trunc(parsed);
 }
 
+function parseFiniteInt(raw: string, flag: string, min: number): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
+    throw new Error(`Invalid ${flag} value: ${raw} (expected integer >= ${min})`);
+  }
+  return parsed;
+}
+
+function parseNonNegNumber(raw: string, flag: string): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`Invalid ${flag} value: ${raw} (expected non-negative finite number)`);
+  }
+  return parsed;
+}
+
 function parseTimestampOrMs(raw: string): number {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("Invalid --at value: must be non-empty");
@@ -256,7 +272,7 @@ const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = 
 };
 
 const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) => void> = {
-  "--older-than-days": (opts, val) => { opts.olderThanDays = Number.parseFloat(val); },
+  "--older-than-days": (opts, val) => { opts.olderThanDays = parseNonNegNumber(val, "--older-than-days"); },
   "--depends-on": (opts, val) => pushCsvItems(opts.dependsOn, val),
   "--on-dep-failure": (opts, val) => {
     if (val !== "fail" && val !== "block" && val !== "skip") {
@@ -304,10 +320,10 @@ const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) 
       throw new Error(`Invalid --data JSON: ${error instanceof Error ? error.message : String(error)}`);
     }
   },
-  "--max-shards": (opts, val) => { opts.maxShards = Number.parseInt(val, 10); },
-  "--idle-exit-ms": (opts, val) => { opts.idleExitMs = Number.parseInt(val, 10); },
-  "--context-retention-ms": (opts, val) => { opts.contextRetentionMs = Number.parseInt(val, 10); },
-  "--document-retention-ms": (opts, val) => { opts.documentRetentionMs = Number.parseInt(val, 10); },
+  "--max-shards": (opts, val) => { opts.maxShards = parseFiniteInt(val, "--max-shards", 1); },
+  "--idle-exit-ms": (opts, val) => { opts.idleExitMs = parseFiniteInt(val, "--idle-exit-ms", 0); },
+  "--context-retention-ms": (opts, val) => { opts.contextRetentionMs = parseFiniteInt(val, "--context-retention-ms", 0); },
+  "--document-retention-ms": (opts, val) => { opts.documentRetentionMs = parseFiniteInt(val, "--document-retention-ms", 0); },
   "--bridge-pi-extensions": (opts, val) => {
     if (val !== "true" && val !== "false") {
       throw new Error(`Invalid --bridge-pi-extensions value: ${val} (expected true or false)`);
@@ -332,15 +348,15 @@ const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) 
     }
     opts.strategy = val;
   },
-  "--max-chars": (opts, val) => { opts.maxChars = Number.parseInt(val, 10); },
+  "--max-chars": (opts, val) => { opts.maxChars = parseFiniteInt(val, "--max-chars", 1); },
   "--commit-message": (opts, val) => { opts.commitMessage = val; },
   "--verify": (opts, val) => {
     const cmd = val.trim();
     if (!cmd) throw new Error("--verify must be a non-empty command");
     opts.verify = cmd;
   },
-  "--limit": (opts, val) => { opts.limit = Number.parseInt(val, 10); },
-  "--lines": (opts, val) => { opts.lines = Number.parseInt(val, 10); },
+  "--limit": (opts, val) => { opts.limit = parseFiniteInt(val, "--limit", 1); },
+  "--lines": (opts, val) => { opts.lines = parseFiniteInt(val, "--lines", 1); },
   "--agent-dir": (opts, val) => { opts.agentDir = path.resolve(val); },
   "--state-dir": (opts, val) => { opts.stateDir = path.resolve(val); },
   "--runtime-dir": (opts, val) => { opts.runtimeDir = path.resolve(val); },
@@ -576,7 +592,7 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
     const job = await client.factoryEnqueueJob({
       kind: "prompt",
       prompt,
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      cwd: opts.cwd ?? process.cwd(),
       ...(opts.pool ? { pool: opts.pool } : {}),
       ...(opts.dependsOn.length > 0 ? { dependsOn: opts.dependsOn } : {}),
       ...(opts.onDepFailure ? { onDependencyFailure: opts.onDepFailure } : {}),

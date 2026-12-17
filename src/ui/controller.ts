@@ -155,6 +155,7 @@ export class FabricUiController {
     | undefined;
   #daemonFactoryTimer: NodeJS.Timeout | undefined;
   #daemonFactoryPollInFlight = false;
+  #daemonFactoryPollEpoch = 0;
 
   constructor(
     readonly state: FabricState,
@@ -924,6 +925,8 @@ export class FabricUiController {
   }
 
   #stopDaemonFactoryPolling(): void {
+    this.#daemonFactoryPollEpoch++;
+    this.#daemonFactoryPollInFlight = false;
     if (this.#daemonFactoryTimer) {
       clearTimeout(this.#daemonFactoryTimer);
       this.#daemonFactoryTimer = undefined;
@@ -935,19 +938,25 @@ export class FabricUiController {
     if (!poller || !this.#dashboardOpen || this.#daemonFactoryPollInFlight) return;
     this.#daemonFactoryPollInFlight = true;
     const epoch = this.#epoch;
+    const pollEpoch = this.#daemonFactoryPollEpoch;
     try {
       const summary = await poller.fetch();
-      if (epoch === this.#epoch && this.#dashboardOpen) {
+      if (epoch === this.#epoch && pollEpoch === this.#daemonFactoryPollEpoch && this.#dashboardOpen) {
         this.setDaemonFactorySummary(summary);
       }
     } catch {
       // Keep last known summary silently if daemon polling fails.
     } finally {
-      if (epoch === this.#epoch) {
+      if (epoch === this.#epoch && pollEpoch === this.#daemonFactoryPollEpoch) {
         this.#daemonFactoryPollInFlight = false;
       }
     }
-    if (epoch === this.#epoch && this.#dashboardOpen && !this.#daemonFactoryTimer) {
+    if (
+      epoch === this.#epoch &&
+      pollEpoch === this.#daemonFactoryPollEpoch &&
+      this.#dashboardOpen &&
+      !this.#daemonFactoryTimer
+    ) {
       const delayMs = Math.max(250, poller.intervalMs ?? 10_000);
       this.#daemonFactoryTimer = setTimeout(() => {
         this.#daemonFactoryTimer = undefined;
