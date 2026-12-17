@@ -267,6 +267,36 @@ describe("Wave 5 daemon integration", () => {
     expect(seen.at(-1)).toBe("backup");
   }, 60_000);
 
+  it("runs a job without a model on the configured factory defaultModel alias chain", async () => {
+    const seen: string[] = [];
+    const fixture = createModelsFixture({
+      fast: () => {
+        seen.push("offline");
+        return fauxAssistantMessage("ran-on-second-target");
+      },
+      alt: () => {
+        seen.push("backup");
+        throw new Error("first configured target exploded");
+      },
+    });
+    const h = await startHarness(fixture, {
+      config: {
+        models: { aliases: { flash: ["backup/alt", "offline/fast"] } },
+        agents: { factory: { defaultModel: "flash" } },
+      },
+    });
+    const job = await h.client.factoryEnqueueJob({
+      prompt: "NO_MODEL",
+      cwd: h.repoDir,
+      worktree: false,
+      maxAttempts: 2,
+    });
+    const done = await settled(h, job.id);
+    expect((done.result as { text?: string }).text).toContain("ran-on-second-target");
+    expect(seen[0]).toBe("backup");
+    expect(seen.at(-1)).toBe("offline");
+  }, 60_000);
+
   it("fails a modelMatch exact job without a provider/modelId model instead of using the default model", async () => {
     const seen: string[] = [];
     const h = await startHarness(

@@ -1135,6 +1135,7 @@ export class FabricDaemonServer {
   readonly #factoryHealer: DaemonFactoryHealer;
   readonly #autoGcLogMaxBytes: number;
   readonly #autoReloadOnBuildChange: boolean;
+  readonly #factoryDefaultModel: string | undefined;
   readonly #buildWatchIntervalMs: number;
   readonly #buildWatchPaths: readonly string[] | undefined;
   readonly #reloadDrainTimeoutMs: number;
@@ -1228,6 +1229,7 @@ export class FabricDaemonServer {
       parseNonNegInt(factoryConfig?.decisionSweepIntervalMs) ??
       parseNonNegInt(factoryDefaults.decisionSweepIntervalMs) ??
       30_000;
+    this.#factoryDefaultModel = factoryConfig?.defaultModel?.trim() || undefined;
     this.#autoReloadOnBuildChange =
       options.factoryAutoReloadOnBuildChange ??
       factoryConfig?.autoReloadOnBuildChange ??
@@ -3601,7 +3603,7 @@ export class FabricDaemonServer {
           ? payload.commitMessage.trim()
           : undefined;
 
-      const selection = await this.#resolveModelSelection(payload);
+      const selection = await this.#resolveModelSelection(payload, this.#factoryDefaultModel);
       const attemptModel = selection.model
         ? pickAttemptModel(selection.model, selection.fallbackModels, job.attempts)
         : job.attempts > 0 && selection.fallbackModels.length > 0
@@ -3770,15 +3772,16 @@ export class FabricDaemonServer {
     modelMatch?: unknown;
     thinking?: unknown;
     fallbackModels?: unknown;
-  }): Promise<{ model?: string; thinking?: DaemonCreateConversationParams["thinking"]; fallbackModels: string[] }> {
+  }, defaultSelector?: string): Promise<{ model?: string; thinking?: DaemonCreateConversationParams["thinking"]; fallbackModels: string[] }> {
     const explicitFallbacks = Array.isArray(input.fallbackModels)
       ? input.fallbackModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
       : undefined;
-    const selector = typeof input.model === "string" ? input.model.trim() : "";
+    const explicitSelector = typeof input.model === "string" ? input.model.trim() : "";
     const thinking = typeof input.thinking === "string" ? (input.thinking as DaemonCreateConversationParams["thinking"]) : undefined;
-    if (input.modelMatch === "exact" && !selector) {
+    if (input.modelMatch === "exact" && !explicitSelector) {
       throw new Error("modelMatch 'exact' requires an explicit provider/modelId model");
     }
+    const selector = explicitSelector || defaultSelector || "";
     if (!selector) return { ...(thinking ? { thinking } : {}), fallbackModels: explicitFallbacks ?? [] };
     try {
       const available = (await (await this.#ensureShard(0)).listModels()).map((m) => ({
