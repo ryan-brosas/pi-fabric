@@ -1338,3 +1338,70 @@ describe("pi-fabric CLI regressions", () => {
     expect(cascadeJson.retriedDescendants).toEqual(expect.arrayContaining([childFail.id, childBlock.id]));
   });
 });
+
+describe("daemon CLI chaining, rebase, failover and skill flags", () => {
+  const mockClient = () => {
+    const client = {
+      factoryEnqueueJob: vi.fn(async () => ({ id: "job-1", status: "Queued", pool: "default" })),
+      mergeConversation: vi.fn(async () => ({ merged: true })),
+      factoryMergeJob: vi.fn(async () => ({ merged: true })),
+      close: vi.fn(),
+    };
+    vi.spyOn(FabricDaemonClient, "connectExisting").mockResolvedValue(client as unknown as FabricDaemonClient);
+    vi.spyOn(process.stdout, "write").mockImplementation((() => true) as typeof process.stdout.write);
+    vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+    return client;
+  };
+
+  it("forwards enqueue chaining, worktree, auto-merge, failover and skill flags", async () => {
+    const client = mockClient();
+    const code = await runDaemonCli([
+      "jobs", "enqueue", "do it",
+      "--base-ref", "origin/main", "--base-job", "job-0", "--no-chain-worktree",
+      "--worktree", "--auto-merge", "--no-auto-rebase",
+      "--fallback-model", "a/b", "--fallback-model", "c/d",
+      "--skill", "s1", "--skill", "s2", "--json",
+    ]);
+    expect(code).toBe(0);
+    expect(client.factoryEnqueueJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: "do it",
+        baseRef: "origin/main",
+        baseJobId: "job-0",
+        chainWorktree: false,
+        worktree: true,
+        autoMerge: { autoRebase: false },
+        fallbackModels: ["a/b", "c/d"],
+        skills: ["s1", "s2"],
+      }),
+    );
+  });
+
+  it("omits new enqueue params by default and maps bare --auto-merge to true", async () => {
+    const client = mockClient();
+    await runDaemonCli(["jobs", "enqueue", "plain", "--json"]);
+    const plain = (client.factoryEnqueueJob.mock.calls[0] as unknown[])[0] as Record<string, unknown>;
+    for (const key of ["baseRef", "baseJobId", "chainWorktree", "worktree", "autoMerge", "fallbackModels", "skills"]) {
+      expect(plain).not.toHaveProperty(key);
+    }
+    await runDaemonCli(["jobs", "enqueue", "x", "--auto-merge", "--no-worktree", "--json"]);
+    expect(client.factoryEnqueueJob).toHaveBeenLastCalledWith(
+      expect.objectContaining({ autoMerge: true, worktree: false }),
+    );
+  });
+
+  it("forwards autoRebase to worktree merge and job-merge", async () => {
+    const client = mockClient();
+    await runDaemonCli(["worktree", "merge", "conv-1", "--no-auto-rebase", "--json"]);
+    expect(client.mergeConversation).toHaveBeenCalledWith("conv-1", expect.objectContaining({ autoRebase: false }));
+    await runDaemonCli(["job-merge", "job-9", "--auto-rebase", "--json"]);
+    expect(client.factoryMergeJob).toHaveBeenCalledWith("job-9", expect.objectContaining({ autoRebase: true }));
+    await runDaemonCli(["job-merge", "job-9", "--json"]);
+    expect((client.factoryMergeJob.mock.calls[1] as unknown[])[1]).not.toHaveProperty("autoRebase");
+  });
+
+  it("rejects empty values for the new value flags", async () => {
+    await expect(runDaemonCli(["jobs", "enqueue", "x", "--skill", " "])).rejects.toThrow("--skill must be non-empty");
+    await expect(runDaemonCli(["jobs", "enqueue", "x", "--base-ref", ""])).rejects.toThrow("--base-ref must be non-empty");
+  });
+});
