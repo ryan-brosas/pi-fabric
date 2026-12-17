@@ -14,4 +14,5 @@ export interface CodingPipelineVerifyAttempt {
   sandboxDowngradeReason?: string;
   oracleTampered?: boolean;
   tamperedFiles?: string[];
+  diagnostics?: readonly string[];
 }

@@ -327,12 +327,15 @@ export interface FabricSharedDaemonConfig {
   bridgePiExtensions?: boolean;
   /** Opt-in: dispatch desktop notifications on Linux (Omarchy / libnotify) when factory jobs settle. */
   desktopNotifications?: boolean;
+  /** Global-only OS sandbox for daemon shard bash execution. Falls back to agents.osSandbox when unset. */
+  bashSandbox?: "off" | "auto" | "bwrap" | "sandbox-exec";
 }
 
 interface FabricCodingPipelineConfig {
   defaultWorktree?: boolean;
   defaultAutoCommit?: boolean;
   defaultAutoMerge?: boolean;
+  defaultAutoRebase?: boolean;
   defaultVerifyCommand?: string;
   maxFixRounds?: number;
   verifyTimeoutMs?: number;
@@ -1612,6 +1615,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           ...(raw.desktopNotifications !== undefined
             ? { desktopNotifications: booleanValue(raw.desktopNotifications, false) }
             : {}),
+          ...(raw.bashSandbox === "off" ||
+          raw.bashSandbox === "auto" ||
+          raw.bashSandbox === "bwrap" ||
+          raw.bashSandbox === "sandbox-exec"
+            ? { bashSandbox: raw.bashSandbox }
+            : {}),
         };
       })(),
       notifyOnComplete: booleanValue(
@@ -1673,6 +1682,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           ...(typeof cpRaw.defaultWorktree === "boolean" ? { defaultWorktree: cpRaw.defaultWorktree } : {}),
           ...(typeof cpRaw.defaultAutoCommit === "boolean" ? { defaultAutoCommit: cpRaw.defaultAutoCommit } : {}),
           ...(typeof cpRaw.defaultAutoMerge === "boolean" ? { defaultAutoMerge: cpRaw.defaultAutoMerge } : {}),
+          ...(typeof cpRaw.defaultAutoRebase === "boolean" ? { defaultAutoRebase: cpRaw.defaultAutoRebase } : {}),
           ...(stringValue(cpRaw.defaultVerifyCommand)?.trim() ? { defaultVerifyCommand: stringValue(cpRaw.defaultVerifyCommand)!.trim() } : {}),
           ...(cpRaw.maxFixRounds !== undefined ? { maxFixRounds: boundedInteger(cpRaw.maxFixRounds, 2, 0, 5) } : {}),
           ...(cpRaw.verifyTimeoutMs !== undefined ? { verifyTimeoutMs: boundedInteger(cpRaw.verifyTimeoutMs, 120_000, 1_000, 600_000) } : {}),
@@ -2265,6 +2275,12 @@ const resolveFabricConfig = (
         nextAgents = { ...(nextAgents ?? agents), codingPipeline: projectCp };
       }
 
+      const projectSharedDaemon = objectValue((nextAgents ?? agents).sharedDaemon);
+      if (Object.hasOwn(projectSharedDaemon, "bashSandbox")) {
+        const { bashSandbox: _ignoredBashSandbox, ...restSharedDaemon } = projectSharedDaemon;
+        nextAgents = { ...(nextAgents ?? agents), sharedDaemon: restSharedDaemon };
+      }
+
       if (nextAgents) {
         document = { ...document, agents: nextAgents };
       }
@@ -2353,6 +2369,9 @@ export const saveFabricConfig = (
   }
   if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "osSandbox")) {
     throw new Error("agents.osSandbox can only be set in global Fabric configuration");
+  }
+  if (scope === "project" && Object.hasOwn(objectValue(objectValue(partial.agents).sharedDaemon), "bashSandbox")) {
+    throw new Error("agents.sharedDaemon.bashSandbox can only be set in global Fabric configuration");
   }
   if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "factory")) {
     throw new Error("agents.factory can only be set in global Fabric configuration");

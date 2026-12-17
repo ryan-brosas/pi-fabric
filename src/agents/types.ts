@@ -550,6 +550,7 @@ export interface CodingPipelineAutoMergeConfig {
   parkOnDirtyParent?: boolean;
   commitMessage?: string;
   verifyAfterMerge?: boolean;
+  autoRebase?: boolean;
 }
 
 export type CodingPipelineAutoMergeInput = boolean | Omit<CodingPipelineAutoMergeConfig, "enabled">;

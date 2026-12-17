@@ -17,7 +17,7 @@ import { writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard
 import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
 import { stepDaemonApproval } from "../verified/daemon.js";
-import type { DaemonConversationKind, DaemonPendingApproval } from "./protocol.js";
+import type { DaemonBashSandboxMode, DaemonConversationKind, DaemonPendingApproval } from "./protocol.js";
 import type { DaemonWorkspaceCache } from "./repo-index.js";
 
 const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -71,6 +71,8 @@ export interface DaemonConversationMeta {
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
   childSkills?: { catalog: string[]; noSkills?: boolean };
+  hashline?: boolean;
+  bashSandbox?: DaemonBashSandboxMode;
   systemPrompt?: string;
   appendSystemPrompt?: string;
   schema?: Record<string, unknown>;

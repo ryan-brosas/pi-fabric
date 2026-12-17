@@ -875,6 +875,11 @@ interface FabricAgentsApi {
     dryRun?: boolean;
     cleanup?: boolean;
     deleteBranch?: boolean;
+    autoRebase?: boolean;
+    autoCommit?: boolean;
+    parkOnDirtyParent?: boolean;
+    verify?: unknown;
+    onlyWhenBaseMoved?: boolean;
   }): Promise<FabricAgentWorktreeMergeResult>;
   /** Park an idle hosted run of this session; the runner must declare the sleep capability. */
   sleep(args: { id: string }): Promise<{ id: string; requested: "sleep" }>;
@@ -955,7 +960,14 @@ interface FabricAgentsApi {
     autoMerge?: unknown;
     commitMessage?: string;
     seed?: "context-pack";
+    seed?: "context-pack";
     injectUpstream?: boolean;
+    baseRef?: string;
+    baseJobId?: string;
+    chainWorktree?: boolean;
+    fallbackModels?: string[];
+    modelMatch?: "exact" | "fallback";
+    skills?: unknown;
   }): Promise<Record<string, unknown>>;
   jobs(args?: {
     status?: "WaitingDeps" | "Queued" | "Claimed" | "Running" | "Completed" | "RetryWait" | "DeadLetter" | "Cancelled";

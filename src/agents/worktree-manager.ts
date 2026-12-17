@@ -95,6 +95,8 @@ export interface AgentWorktreeMergeResult {
   committed?: boolean;
   commitSha?: string;
   postMergeVerify?: CodingPipelineVerifyAttempt;
+  rebased?: boolean;
+  rebasedOnto?: string;
 }
 
 export interface AgentWorktreeCommitResult {
