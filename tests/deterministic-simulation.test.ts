@@ -679,8 +679,17 @@ describe("Deterministic simulation harness", () => {
 
   it("verifies worktree merges speculatively across 3 seeds without advancing main to invalid states or leaking dirs", async () => {
     const seeds = [1337, 4242, 9001];
-
-    for (const seed of seeds) {
+    const isolatedTmp = makeTempDir("pf-sim-tmpdir-");
+    const prevTmpEnv = {
+      TMPDIR: process.env.TMPDIR,
+      TMP: process.env.TMP,
+      TEMP: process.env.TEMP,
+    };
+    process.env.TMPDIR = isolatedTmp;
+    process.env.TMP = isolatedTmp;
+    process.env.TEMP = isolatedTmp;
+    try {
+      for (const seed of seeds) {
       const rng = mulberry32(seed);
       const root = makeTempDir(`pf-sim-wt-${seed}-`);
       git(root, "init", "-b", "main", "-q");
@@ -955,12 +964,18 @@ describe("Deterministic simulation harness", () => {
       for (const id of createdIds) {
         await manager.cleanup(id, true).catch(() => undefined);
       }
-      assertInvariant(
-        parseGitWorktreePaths(root).length === 1,
-        seed,
-        3,
-        `Expected only root worktree remaining after cleanup, got ${parseGitWorktreePaths(root).join(", ")}`,
-      );
+        assertInvariant(
+          parseGitWorktreePaths(root).length === 1,
+          seed,
+          3,
+          `Expected only root worktree remaining after cleanup, got ${parseGitWorktreePaths(root).join(", ")}`,
+        );
+      }
+    } finally {
+      for (const [key, val] of Object.entries(prevTmpEnv)) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
     }
   });
 });

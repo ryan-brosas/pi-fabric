@@ -307,6 +307,77 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
   return opts;
 }
 
+async function runDaemonBreakersCli(
+  opts: { json: boolean; positionalArgs: string[] },
+  pathOpts: { agentDir?: string; stateDir?: string; runtimeDir?: string },
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "reset") {
+    const scopeKey = opts.positionalArgs[1]?.trim();
+    if (!scopeKey || opts.positionalArgs.length > 2) {
+      process.stderr.write("Usage: pi-fabric daemon breakers reset <scopeKey>\n");
+      return 2;
+    }
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ reset: false, running: false })}\n`);
+      } else {
+        process.stderr.write("pi-fabric daemon is not running.\n");
+      }
+      return 1;
+    }
+    try {
+      const result = await client.factoryResetBreaker(scopeKey);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else if (result.reset) {
+        process.stdout.write(`Circuit breaker ${scopeKey} reset.\n`);
+      } else {
+        process.stdout.write(`No circuit breaker found for ${scopeKey}.\n`);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (action !== undefined) {
+    process.stderr.write(`pi-fabric daemon breakers: unknown action ${JSON.stringify(action)} (expected reset <scopeKey>)\n`);
+    return 2;
+  }
+
+  const client = await FabricDaemonClient.connectExisting(pathOpts);
+  if (!client) {
+    if (opts.json) process.stdout.write("[]\n");
+    else process.stdout.write("pi-fabric daemon is not running.\n");
+    return 0;
+  }
+  try {
+    const breakers = await client.factoryListBreakers();
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(breakers, null, 2)}\n`);
+      return 0;
+    }
+    if (breakers.length === 0) {
+      process.stdout.write("No factory circuit breakers found.\n");
+      return 0;
+    }
+    const header = `${"SCOPE".padEnd(28)} ${"STATE".padEnd(10)} ${"FAILS".padEnd(6)} ${"SPEND_USD".padEnd(10)} ${"TRIGGERS".padEnd(9)} ${"OPEN_UNTIL".padEnd(24)} REASON`;
+    process.stdout.write(`${header}\n${"-".repeat(header.length + 12)}\n`);
+    for (const breaker of breakers) {
+      const openUntil = breaker.openUntil !== undefined ? new Date(breaker.openUntil).toISOString() : "-";
+      const spend = `$${breaker.windowSpendUsd.toFixed(4)}`;
+      const reason = breaker.trippedReason ?? "-";
+      process.stdout.write(
+        `${breaker.scopeKey.padEnd(28)} ${breaker.state.padEnd(10)} ${String(breaker.consecutiveFailures).padEnd(6)} ${spend.padEnd(10)} ${String(breaker.windowTriggers).padEnd(9)} ${openUntil.padEnd(24)} ${reason}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
 export async function runDaemonCli(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
   if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
@@ -770,71 +841,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
   }
 
   if (sub === "breakers") {
-    const action = opts.positionalArgs[0];
-    if (action === "reset") {
-      const scopeKey = opts.positionalArgs[1]?.trim();
-      if (!scopeKey || opts.positionalArgs.length > 2) {
-        process.stderr.write("Usage: pi-fabric daemon breakers reset <scopeKey>\n");
-        return 2;
-      }
-      const client = await FabricDaemonClient.connectExisting(pathOpts);
-      if (!client) {
-        if (opts.json) {
-          process.stdout.write(`${JSON.stringify({ reset: false, running: false })}\n`);
-        } else {
-          process.stderr.write("pi-fabric daemon is not running.\n");
-        }
-        return 1;
-      }
-      try {
-        const result = await client.factoryResetBreaker(scopeKey);
-        if (opts.json) {
-          process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-        } else if (result.reset) {
-          process.stdout.write(`Circuit breaker ${scopeKey} reset.\n`);
-        } else {
-          process.stdout.write(`No circuit breaker found for ${scopeKey}.\n`);
-        }
-        return 0;
-      } finally {
-        client.close();
-      }
-    }
-    if (action !== undefined) {
-      process.stderr.write(`pi-fabric daemon breakers: unknown action ${JSON.stringify(action)} (expected reset <scopeKey>)\n`);
-      return 2;
-    }
-
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      if (opts.json) process.stdout.write("[]\n");
-      else process.stdout.write("pi-fabric daemon is not running.\n");
-      return 0;
-    }
-    try {
-      const breakers = await client.factoryListBreakers();
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(breakers, null, 2)}\n`);
-        return 0;
-      }
-      if (breakers.length === 0) {
-        process.stdout.write("No factory circuit breakers found.\n");
-        return 0;
-      }
-      const header = `${"SCOPE".padEnd(28)} ${"STATE".padEnd(10)} ${"FAILS".padEnd(6)} ${"SPEND_USD".padEnd(10)} ${"TRIGGERS".padEnd(9)} ${"OPEN_UNTIL".padEnd(24)} REASON`;
-      process.stdout.write(`${header}\n${"-".repeat(header.length + 12)}\n`);
-      for (const breaker of breakers) {
-        const openUntil = breaker.openUntil !== undefined ? new Date(breaker.openUntil).toISOString() : "-";
-        const spend = `$${breaker.windowSpendUsd.toFixed(4)}`;
-        const reason = breaker.trippedReason ?? "-";
-        process.stdout.write(
-          `${breaker.scopeKey.padEnd(28)} ${breaker.state.padEnd(10)} ${String(breaker.consecutiveFailures).padEnd(6)} ${spend.padEnd(10)} ${String(breaker.windowTriggers).padEnd(9)} ${openUntil.padEnd(24)} ${reason}\n`,
-        );
-      }
-      return 0;
-    } finally {
-      client.close();
-    }
+    return runDaemonBreakersCli(opts, pathOpts);
   }
 
   if (sub === "service") {
