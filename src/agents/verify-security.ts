@@ -15,7 +15,7 @@ import type {
   VerifyAppliedSandbox,
   VerifyOraclePolicy,
   VerifySandboxMode,
-} from "./types.js";
+} from "../core/verify-types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -321,7 +321,7 @@ export interface VerifyProcessOptions {
   baseEnv?: NodeJS.ProcessEnv;
 }
 
-const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
+export const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(value)));
 };
@@ -783,6 +783,80 @@ const collectUntrackedDirFiles = (rootDir: string, relDir: string): string[] => 
   return results;
 };
 
+function compareNonGitOracleBaseline(
+  cwd: string,
+  policy: VerifyOraclePolicy,
+  strict: boolean,
+  extraPatterns: readonly string[],
+  baseline: OracleBaselineSnapshot | undefined,
+): OracleTamperReport {
+  if (!baseline) {
+    return {
+      tampered: true,
+      tamperedFiles: [],
+      policy,
+      reason: "Oracle tamper check failed closed: non-git directory requires a baseline snapshot",
+    };
+  }
+  const currentFiles = collectNonGitProtectedFiles(cwd, extraPatterns, MAX_BASELINE_FILES);
+  const tampered = new Set<string>();
+  for (const [relPath, baselineHash] of Object.entries(baseline.files)) {
+    if (currentFiles[relPath] !== baselineHash) {
+      tampered.add(relPath);
+    }
+  }
+  if (strict) {
+    for (const relPath of Object.keys(currentFiles)) {
+      if (!Object.hasOwn(baseline.files, relPath)) {
+        tampered.add(relPath);
+      }
+    }
+  }
+  const tamperedFiles = [...tampered].sort();
+  return {
+    tampered: tamperedFiles.length > 0,
+    tamperedFiles,
+    policy,
+  };
+}
+
+function collectGitDiffTamperedPaths(
+  diffOut: string,
+  strict: boolean,
+  extraPatterns: readonly string[],
+): Set<string> {
+  const tampered = new Set<string>();
+  const tokens = diffOut.split("\0");
+  let i = 0;
+  while (i < tokens.length) {
+    const statusToken = tokens[i++];
+    if (!statusToken) continue;
+    const statusCode = statusToken[0];
+    if (statusCode === "R" || statusCode === "C") {
+      const oldPath = tokens[i++] ?? "";
+      const newPath = tokens[i++] ?? "";
+      if (
+        statusCode === "R" &&
+        oldPath &&
+        !isInternalPiPath(oldPath) &&
+        isProtectedOraclePath(oldPath, extraPatterns)
+      ) {
+        tampered.add(normalizeRelPosix(oldPath));
+      }
+      if (strict && newPath && !isInternalPiPath(newPath) && isProtectedOraclePath(newPath, extraPatterns)) {
+        tampered.add(normalizeRelPosix(newPath));
+      }
+    } else {
+      const filePath = tokens[i++] ?? "";
+      if (!filePath || isInternalPiPath(filePath) || !isProtectedOraclePath(filePath, extraPatterns)) continue;
+      if (statusCode !== "A" || strict) {
+        tampered.add(normalizeRelPosix(filePath));
+      }
+    }
+  }
+  return tampered;
+}
+
 /**
  * Detect modifications, deletions, renames, or (in "strict" mode) additions to
  * protected test/oracle files. Fails closed on unexpected git errors or a
@@ -814,38 +888,7 @@ export async function detectOracleTampering(options: {
   }
 
   if (gitCheck.isGitRepo === false) {
-    if (!options.baseline) {
-      return {
-        tampered: true,
-        tamperedFiles: [],
-        policy,
-        reason: "Oracle tamper check failed closed: non-git directory requires a baseline snapshot",
-      };
-    }
-    const currentFiles = collectNonGitProtectedFiles(
-      options.cwd,
-      extraPatterns,
-      MAX_BASELINE_FILES,
-    );
-    const tampered = new Set<string>();
-    for (const [relPath, baselineHash] of Object.entries(options.baseline.files)) {
-      if (currentFiles[relPath] !== baselineHash) {
-        tampered.add(relPath);
-      }
-    }
-    if (strict) {
-      for (const relPath of Object.keys(currentFiles)) {
-        if (!Object.hasOwn(options.baseline.files, relPath)) {
-          tampered.add(relPath);
-        }
-      }
-    }
-    const tamperedFiles = [...tampered].sort();
-    return {
-      tampered: tamperedFiles.length > 0,
-      tamperedFiles,
-      policy,
-    };
+    return compareNonGitOracleBaseline(options.cwd, policy, strict, extraPatterns, options.baseline);
   }
 
   try {
@@ -860,45 +903,7 @@ export async function detectOracleTampering(options: {
       { cwd: options.cwd, encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
     );
 
-    const tampered = new Set<string>();
-    const tokens = diffOut.split("\0");
-    let i = 0;
-    while (i < tokens.length) {
-      const statusToken = tokens[i++];
-      if (!statusToken) continue;
-      const statusCode = statusToken[0];
-      if (statusCode === "R" || statusCode === "C") {
-        const oldPath = tokens[i++] ?? "";
-        const newPath = tokens[i++] ?? "";
-        if (
-          statusCode === "R" &&
-          oldPath &&
-          !isInternalPiPath(oldPath) &&
-          isProtectedOraclePath(oldPath, extraPatterns)
-        ) {
-          tampered.add(normalizeRelPosix(oldPath));
-        }
-        if (
-          strict &&
-          newPath &&
-          !isInternalPiPath(newPath) &&
-          isProtectedOraclePath(newPath, extraPatterns)
-        ) {
-          tampered.add(normalizeRelPosix(newPath));
-        }
-      } else {
-        const filePath = tokens[i++] ?? "";
-        if (!filePath || isInternalPiPath(filePath)) continue;
-        if (!isProtectedOraclePath(filePath, extraPatterns)) continue;
-        if (statusCode === "A") {
-          if (strict) {
-            tampered.add(normalizeRelPosix(filePath));
-          }
-        } else {
-          tampered.add(normalizeRelPosix(filePath));
-        }
-      }
-    }
+    const tampered = collectGitDiffTamperedPaths(diffOut, strict, extraPatterns);
 
     if (strict) {
       const { stdout: statusOut } = await execFileAsync(
@@ -907,8 +912,7 @@ export async function detectOracleTampering(options: {
         { cwd: options.cwd, encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
       );
       let repoTopLevel: string | undefined;
-      const statusTokens = statusOut.split("\0");
-      for (const entry of statusTokens) {
+      for (const entry of statusOut.split("\0")) {
         if (!entry.startsWith("?? ")) continue;
         const rawRel = entry.slice(3);
         if (!rawRel || isInternalPiPath(rawRel)) continue;

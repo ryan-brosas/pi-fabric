@@ -9,6 +9,7 @@ import {
 import { resolveAgentDir } from "../core/agent-dir.js";
 import {
   captureOracleBaseline,
+  clampInt,
   detectOracleTampering,
   executeVerifyProcess,
   type OracleBaselineSnapshot,
@@ -27,12 +28,14 @@ import type {
   CodingPipelineAutoMergeConfig,
   CodingPipelineAutoMergeInput,
   CodingPipelineSettlement,
-  CodingPipelineVerifyAttempt,
   CodingPipelineVerifyInput,
   CodingPipelineVerifyResult,
+} from "./types.js";
+import type {
+  CodingPipelineVerifyAttempt,
   VerifyOraclePolicy,
   VerifySandboxMode,
-} from "./types.js";
+} from "../core/verify-types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -71,11 +74,6 @@ export interface CodingPipelineDefaults {
   protectedTestPatterns?: string[];
   verifyAfterMerge?: boolean;
 }
-
-const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.trunc(value)));
-};
 
 const verifySandboxRank = (mode: VerifySandboxMode | undefined): number => {
   if (mode === "bwrap" || mode === "sandbox-exec") return 2;

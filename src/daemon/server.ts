@@ -21,9 +21,8 @@ import type {
   CodingPipelineAutoMergeConfig,
   CodingPipelineSettlement,
   CodingPipelineVerifyInput,
-  VerifyOraclePolicy,
-  VerifySandboxMode,
 } from "../agents/types.js";
+import type { VerifyOraclePolicy, VerifySandboxMode } from "../core/verify-types.js";
 import { contextPackFromDaemonEntries } from "../agents/fork-seed.js";
 import {
   captureOracleBaseline,
