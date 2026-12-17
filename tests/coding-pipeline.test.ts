@@ -865,3 +865,244 @@ describe("FabricDaemonServer coding pipeline E2E", () => {
     expect(observations.some((entry) => entry.tags?.includes("post-merge-verify-failed"))).toBe(true);
   });
 });
+
+describe("runVerifyFixLoop resume and checkpoints", () => {
+  const gateCmd = `node -e "const fs = require('fs'); process.exit(fs.readFileSync('gate.txt','utf8').trim() === 'ok' ? 0 : 1)"`;
+  const makeConfig = (maxFixRounds: number, protectTests: false | "existing" = false) => ({
+    command: gateCmd,
+    maxFixRounds,
+    timeoutMs: 10_000,
+    maxOutputChars: 2048,
+    sandbox: "auto" as const,
+    allowNetwork: false,
+    protectTests,
+  });
+  const failedAttempt = (round: number, extra: Record<string, unknown> = {}) => ({
+    round,
+    command: gateCmd,
+    exitCode: 1,
+    passed: false,
+    durationMs: 1,
+    outputTail: "boom",
+    ...extra,
+  });
+  const gateDir = (content: string) => {
+    const dir = makeTempDir("pf-verify-resume-");
+    fs.writeFileSync(path.join(dir, "gate.txt"), content, "utf8");
+    return dir;
+  };
+
+  it("emits checkpoints after verify, around the repair turn, and on settle", async () => {
+    const dir = gateDir("bad\n");
+    const seen: Array<Record<string, unknown>> = [];
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      requestFix: async () => {
+        fs.writeFileSync(path.join(dir, "gate.txt"), "ok\n", "utf8");
+        return true;
+      },
+      onCheckpoint: (state) => {
+        seen.push({
+          phase: state.phase,
+          fixRounds: state.fixRounds,
+          attempts: state.attempts.length,
+          active: state.activeRepairRound,
+          done: state.repairTurnDoneRound,
+        });
+      },
+    });
+    expect(result.passed).toBe(true);
+    expect(seen).toEqual([
+      { phase: "Repairing", fixRounds: 1, attempts: 1, active: 1, done: undefined },
+      { phase: "Repairing", fixRounds: 1, attempts: 1, active: 1, done: 1 },
+      { phase: "Verifying", fixRounds: 1, attempts: 1, active: undefined, done: undefined },
+      { phase: "Passed", fixRounds: 1, attempts: 2, active: undefined, done: undefined },
+    ]);
+  });
+
+  it("swallows onCheckpoint failures and does not checkpoint an abort", async () => {
+    const dir = gateDir("bad\n");
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      signal: controller.signal,
+      requestFix: async () => {
+        controller.abort();
+        return true;
+      },
+      onCheckpoint: async () => {
+        calls += 1;
+        throw new Error("disk full");
+      },
+    });
+    expect(result.passed).toBe(false);
+    expect(result.finalPhase).toBe("Failed");
+    expect(calls).toBe(1); // post-verify only; no checkpoint once aborted
+  });
+
+  it("resumes after the first failed verify: re-runs the repair without bumping fixRounds", async () => {
+    const dir = gateDir("bad\n");
+    const rounds: number[] = [];
+    const prompts: string[] = [];
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      resume: {
+        phase: "Repairing",
+        fixRounds: 1,
+        attempts: [failedAttempt(1)],
+        activeRepairRound: 1,
+      },
+      requestFix: async (prompt, _attempt, round) => {
+        rounds.push(round);
+        prompts.push(prompt);
+        fs.writeFileSync(path.join(dir, "gate.txt"), "ok\n", "utf8");
+        return true;
+      },
+    });
+    expect(rounds).toEqual([1]);
+    expect(prompts[0]).toContain("repair round 1/2");
+    expect(result).toMatchObject({ passed: true, fixRoundsUsed: 1, finalPhase: "Passed" });
+    expect(result.attempts.map((a) => a.round)).toEqual([1, 2]);
+  });
+
+  it("does not exceed maxFixRounds when a resumed repair fails again", async () => {
+    const dir = gateDir("bad\n");
+    let fixCalls = 0;
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(1),
+      resume: { phase: "Repairing", fixRounds: 1, attempts: [failedAttempt(1)], activeRepairRound: 1 },
+      requestFix: async () => {
+        fixCalls += 1;
+        return true;
+      },
+    });
+    expect(fixCalls).toBe(1);
+    expect(result).toMatchObject({ passed: false, fixRoundsUsed: 1, finalPhase: "Failed" });
+    expect(result.attempts).toHaveLength(2);
+  });
+
+  it("mid-repair: skips requestFix when the repair turn already finished", async () => {
+    const dir = gateDir("ok\n");
+    let fixCalls = 0;
+    const checkpoints: string[] = [];
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      resume: {
+        phase: "Repairing",
+        fixRounds: 1,
+        attempts: [failedAttempt(1)],
+        activeRepairRound: 1,
+        repairTurnDoneRound: 1,
+      },
+      requestFix: async () => {
+        fixCalls += 1;
+        return true;
+      },
+      onCheckpoint: (state) => {
+        checkpoints.push(state.phase);
+      },
+    });
+    expect(fixCalls).toBe(0);
+    expect(result).toMatchObject({ passed: true, fixRoundsUsed: 1 });
+    expect(result.attempts.map((a) => a.round)).toEqual([1, 2]);
+    expect(checkpoints).toEqual(["Verifying", "Passed"]);
+  });
+
+  it("mid-repair: a stale repairTurnDoneRound from an earlier round re-runs the repair", async () => {
+    const dir = gateDir("bad\n");
+    let fixCalls = 0;
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(3),
+      resume: {
+        phase: "Repairing",
+        fixRounds: 2,
+        attempts: [failedAttempt(1), failedAttempt(2)],
+        activeRepairRound: 2,
+        repairTurnDoneRound: 1,
+      },
+      requestFix: async (_p, _a, round) => {
+        fixCalls += 1;
+        expect(round).toBe(2);
+        fs.writeFileSync(path.join(dir, "gate.txt"), "ok\n", "utf8");
+        return true;
+      },
+    });
+    expect(fixCalls).toBe(1);
+    expect(result).toMatchObject({ passed: true, fixRoundsUsed: 2 });
+  });
+
+  it("resumes from Verifying and from terminal phases", async () => {
+    const dir = gateDir("ok\n");
+    const verifying = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      resume: { phase: "Verifying", fixRounds: 1, attempts: [failedAttempt(1)] },
+    });
+    expect(verifying).toMatchObject({ passed: true, fixRoundsUsed: 1 });
+    expect(verifying.attempts.map((a) => a.round)).toEqual([1, 2]);
+
+    const terminal = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      resume: { phase: "Failed", fixRounds: 2, attempts: [failedAttempt(1), failedAttempt(2)] },
+    });
+    expect(terminal).toMatchObject({ passed: false, fixRoundsUsed: 2, finalPhase: "Failed" });
+    expect(terminal.attempts).toHaveLength(2);
+  });
+
+  it("preserves tamper flags from the resume state", async () => {
+    const dir = gateDir("ok\n");
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: makeConfig(2),
+      resume: {
+        phase: "Verifying",
+        fixRounds: 1,
+        attempts: [failedAttempt(1, { oracleTampered: true, tamperedFiles: ["tests/a.test.ts"] })],
+        tamperedFiles: ["tests/b.test.ts"],
+        oracleTampered: true,
+      },
+    });
+    expect(result.passed).toBe(true);
+    expect(result.oracleTampered).toBe(true);
+    expect(result.tamperedFiles).toEqual(["tests/a.test.ts", "tests/b.test.ts"]);
+  });
+
+  it("keeps the resumed oracle baseline instead of re-capturing", async () => {
+    const dir = makeTempDir("pf-verify-resume-baseline-");
+    const original = "process.exit(0);\n";
+    fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+    const testFile = path.join(dir, "tests", "a.test.ts");
+    fs.writeFileSync(testFile, "// weakened\nprocess.exit(0);\n", "utf8");
+    const { createHash } = await import("node:crypto");
+    const baseline = {
+      cwd: dir,
+      isGitRepo: false,
+      capturedAt: 1,
+      files: { "tests/a.test.ts": createHash("sha256").update(original).digest("hex") },
+    };
+    const cmd = `node -e "process.exit(0)"`;
+    const prompts: string[] = [];
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: { ...makeConfig(2, "existing"), command: cmd },
+      resume: { phase: "Verifying", fixRounds: 0, attempts: [], baseline },
+      requestFix: async (prompt) => {
+        prompts.push(prompt);
+        fs.writeFileSync(testFile, original, "utf8");
+        return true;
+      },
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("tests/a.test.ts");
+    expect(result).toMatchObject({ passed: true, fixRoundsUsed: 1, oracleTampered: true });
+    expect(result.tamperedFiles).toEqual(["tests/a.test.ts"]);
+  });
+});
