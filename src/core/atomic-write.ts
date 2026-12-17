@@ -615,7 +615,7 @@ export const lockOwnerProvablyDead = (
 
 const CLAIM_INFIX = ".reap-";
 /** How long a release keeps looking for a lock a reaper is holding. */
-export const SHORT_LOCK_RELEASE_RETRY_MS = 25;
+const SHORT_LOCK_RELEASE_RETRY_MS = 25;
 const CLAIM_SWEEP_INTERVAL_MS = 1_000;
 // Upper bound on release attempts when no blocking sleep exists.
 const RELEASE_SPIN_ATTEMPT_CAP = 10_000;
@@ -625,7 +625,7 @@ const DIGITS = /^\d+$/;
 export const formatShortLockOwner = (token: string): string =>
   `${token}\n${process.pid}\n${Date.now()}\n${encodeOwnerIdentityLine()}\n`;
 
-export interface ShortLockOwner {
+interface ShortLockOwner {
   token: string;
   /** Absent when the pid line is missing or not a positive decimal pid. */
   pid?: number;
@@ -639,7 +639,7 @@ export interface ShortLockOwner {
  * file yields no pid: such a lock says nothing about its owner and is judged
  * by its age alone, never as a dead owner.
  */
-export const parseShortLockOwner = (text: string): ShortLockOwner => {
+const parseShortLockOwner = (text: string): ShortLockOwner => {
   const [token = "", pidText = "", createdText = "", identityLine] = text.split("\n").map((line) => line.trim());
   const pid = DIGITS.test(pidText) ? Number(pidText) : Number.NaN;
   const createdAt = DIGITS.test(createdText) ? Number(createdText) : Number.NaN;
@@ -671,7 +671,7 @@ export interface ShortLockJudgeOptions {
  * The hold ceiling lets a suspended holder finish one write after a reaper
  * took its lock; see SHORT_LOCK_MAX_HOLD_MS.
  */
-export const shortLockReapable = (
+const shortLockReapable = (
   ownerText: string | undefined,
   lockModifiedAt: number | undefined,
   options: ShortLockJudgeOptions,

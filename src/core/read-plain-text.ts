@@ -49,7 +49,7 @@ const trailingNotices = (display: string, plainText?: string): string => {
 };
 
 /** The continuation notice in the display text, rewritten to a numeric offset. */
-export const readContinuationNotice = (display: string, plainText?: string): string | undefined => {
+const readContinuationNotice = (display: string, plainText?: string): string | undefined => {
   const notices = trailingNotices(display, plainText);
   const showing = lastMatch(SHOWING_HINT, notices);
   if (showing) {

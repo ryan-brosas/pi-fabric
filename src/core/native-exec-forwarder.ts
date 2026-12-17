@@ -93,12 +93,6 @@ export function resolveNativeExecBinary(): string | undefined {
   return undefined;
 }
 
-/** Reset cached binary resolution (for tests). */
-export function resetNativeExecBinaryCache(): void {
-  cachedBinPath = undefined;
-  cachedBinEnv = undefined;
-}
-
 const nativeExecCleanups = new Set<() => void>();
 let nativeExecExitHookInstalled = false;
 

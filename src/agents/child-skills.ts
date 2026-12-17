@@ -34,7 +34,7 @@ export const sessionSkills = (
     : []);
 
 /** One listed skill. A request names required skills; an agent file may mark one optional. */
-export interface ChildSkillEntry {
+interface ChildSkillEntry {
   name: string;
   required: boolean;
 }

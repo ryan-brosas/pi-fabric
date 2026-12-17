@@ -37,7 +37,7 @@ export const ovnfsCheckoutName = (id: string, name: string): string => {
 /**
  * Return true when `ovnfs` (and `fusermount3` on Linux) are usable on this host.
  */
-export const isOvnfsAvailable = async (): Promise<boolean> => {
+const isOvnfsAvailable = async (): Promise<boolean> => {
   try {
     await executeFile("ovnfs", ["version"], { timeoutMs: OVNFS_PROBE_TIMEOUT_MS });
   } catch {

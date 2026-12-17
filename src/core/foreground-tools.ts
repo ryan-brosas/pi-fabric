@@ -5,10 +5,10 @@ import { PI_CORE_TOOL_NAME_SET } from "./pi-tools.js";
  * model beside fabric_exec. It changes visibility only; a direct call takes
  * the same tool_call hooks and approval risk as `extensions.<name>`.
  */
-export type FabricForegroundReason = "turn-steering" | "human-input" | "context-control" | "skill-loading";
-export interface FabricForegroundTool { name: string; owner: string; reason: FabricForegroundReason }
+type FabricForegroundReason = "turn-steering" | "human-input" | "context-control" | "skill-loading";
+interface FabricForegroundTool { name: string; owner: string; reason: FabricForegroundReason }
 export interface FabricForegroundConfig { tools: FabricForegroundTool[]; maxTools: number }
-export type FabricForegroundRefusalReason =
+type FabricForegroundRefusalReason =
   | "enforce" | "managed-host" | "core" | "builtin" | "unknown" | "inactive" | "not-allowed" | "duplicate" | "cap";
 export interface FabricForegroundResolution {
   tools: readonly string[];

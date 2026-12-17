@@ -129,7 +129,7 @@ export class FabricHostPolicy {
 }
 
 /** Stable digest of the accepted policy, so a host can match the ack to what it sent. */
-export const hostPolicyDigest = (policy: FabricHostPolicyV1): string => {
+const hostPolicyDigest = (policy: FabricHostPolicyV1): string => {
   const sorted = (values: readonly string[] | undefined) => values ? [...values].sort() : null;
   const canonical = JSON.stringify([
     policy.owner,

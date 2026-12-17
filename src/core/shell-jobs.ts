@@ -11,13 +11,13 @@ import { ShellReplay, type ShellReplayPage } from "./shell-replay.js";
 import type { DurableShellBridge } from "../jev-fabric/bridge.js";
 import { fabricControlAbort } from "./control-abort.js";
 
-export { DEFAULT_SHELL_HANG_MS, SHELL_HANG_MAX_MS } from "./shell-limits.js";
+export { DEFAULT_SHELL_HANG_MS } from "./shell-limits.js";
 const SHELL_HANG_SNAPSHOT_BYTES = 8_000;
 export const SHELL_TAIL_BYTES = 1024 * 1024;
 export const SHELL_LOG_BYTES = 8 * 1024 * 1024;
 export const SHELL_COMPLETED_HANDLES = 256;
 /** Output kept readable by offset after a task finishes, like jev-fabric's 32 KiB receipt tails. */
-export const SHELL_FINISHED_READ_BYTES = 32 * 1024;
+const SHELL_FINISHED_READ_BYTES = 32 * 1024;
 /** Largest single tasks.read page. */
 export const SHELL_READ_MAX_BYTES = 64 * 1024;
 
@@ -26,7 +26,7 @@ export const SHELL_READ_MAX_BYTES = 64 * 1024;
  * record shape. Offsets count every byte since launch and never reset; bytes
  * that left the retained window are disclosed in `omittedBytes`.
  */
-export interface FabricShellReadRecord {
+interface FabricShellReadRecord {
   id: string;
   stream: "output";
   offset: number;
@@ -101,7 +101,7 @@ const PROGRAM_SUMMARY_BYTES = 8_000;
 type FabricShellJobStatus = "running" | "spilled" | "exited" | "failed" | "killed" | "timed_out";
 
 /** A task whose process is owned by a jev-fabric store, not this Pi process. */
-export interface FabricDurableTaskInfo {
+interface FabricDurableTaskInfo {
   home: string;
   /** jev-fabric job ID once `start` has returned. */
   jobId?: string;

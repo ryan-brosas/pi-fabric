@@ -15,7 +15,7 @@ import type { ImageContent } from "@earendil-works/pi-ai";
  */
 
 /** Descriptor that replaces an image payload in a text channel. */
-export interface FabricSanitizedMediaDescriptor {
+interface FabricSanitizedMediaDescriptor {
   type: "image";
   mediaIndex: number;
   mimeType: string;

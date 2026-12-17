@@ -2,7 +2,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 export type AgentSeedMode = "task" | "branch" | "snippet" | "context-pack";
 
-export const DEFAULT_SEED_MESSAGES = 12;
+const DEFAULT_SEED_MESSAGES = 12;
 const MAX_SEED_MESSAGES = 50;
 const MAX_SNIPPET_MESSAGE_CHARS = 4_000;
 const DEFAULT_CONTEXT_PACK_CHARS = 6_000;
