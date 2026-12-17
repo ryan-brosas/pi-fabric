@@ -1739,9 +1739,10 @@ export class FabricDaemonServer {
   }): Promise<void> {
     const { conversationId, cwd, initialSubmissionId, abortCtrl } = opts;
     const pipeline: CodingPipelineSettlement = {};
+    let totalUsage: AgentUsage | undefined;
     try {
       const firstTurn = await opts.firstTurnPromise;
-      let totalUsage = firstTurn.usage;
+      totalUsage = firstTurn.usage;
       let lastTurn = firstTurn;
 
       if (firstTurn.status !== "done" || abortCtrl.signal.aborted) {
@@ -1889,6 +1890,7 @@ export class FabricDaemonServer {
         status: "unanswered",
         reason: abortCtrl.signal.aborted ? "aborted" : "error",
         error: error instanceof Error ? error.message : String(error),
+        ...(totalUsage ? { usage: totalUsage } : {}),
         ...(hasPartialPipeline ? { pipeline } : {}),
         ...(opts.worktreeMeta ? { worktree: opts.worktreeMeta } : {}),
       });

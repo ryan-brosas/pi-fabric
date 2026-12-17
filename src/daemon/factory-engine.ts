@@ -419,38 +419,6 @@ export class DaemonFactoryEngine {
     }
   }
 
-  #evaluateBreakersForTrigger(
-    scopeKey: string,
-    scopePolicy: ResolvedFactoryBreakerPolicy,
-    now: number,
-  ): boolean {
-    const globalEval = this.#store.evaluateTriggerBreaker("global", this.#globalPolicy, now);
-    if (!globalEval.allowed) {
-      if (globalEval.tripped) {
-        this.#emitBreakerTripped({
-          scopeKey: "global",
-          reason: globalEval.reason ?? "Circuit breaker tripped",
-          action: globalEval.action,
-          ...(globalEval.breaker.openUntil !== undefined ? { openUntil: globalEval.breaker.openUntil } : {}),
-        });
-      }
-      return false;
-    }
-    const scopeEval = this.#store.evaluateTriggerBreaker(scopeKey, scopePolicy, now);
-    if (!scopeEval.allowed) {
-      if (scopeEval.tripped) {
-        this.#emitBreakerTripped({
-          scopeKey,
-          reason: scopeEval.reason ?? "Circuit breaker tripped",
-          action: scopeEval.action,
-          ...(scopeEval.breaker.openUntil !== undefined ? { openUntil: scopeEval.breaker.openUntil } : {}),
-        });
-      }
-      return false;
-    }
-    return true;
-  }
-
   #recordScopeOutcome(
     scopeKey: string,
     outcome: "completed" | "failed",
@@ -479,10 +447,7 @@ export class DaemonFactoryEngine {
       for (const { schedule, dueAt } of dueSchedules) {
         const scopeKey = `schedule:${schedule.id}`;
         const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, schedule.limits);
-        if (!this.#evaluateBreakersForTrigger(scopeKey, scopePolicy, now)) {
-          continue;
-        }
-        this.#store.enqueueJob(
+        const triggered = this.#store.enqueueTriggeredJob(
           {
             kind: schedule.jobKind,
             payload: schedule.payload,
@@ -493,8 +458,16 @@ export class DaemonFactoryEngine {
             idempotencyKey: `sched:${schedule.id}:${dueAt}`,
             triggerSource: scopeKey,
           },
+          {
+            scopeKey,
+            globalPolicy: this.#globalPolicy,
+            scopePolicy,
+          },
           now,
         );
+        for (const event of triggered.tripped) {
+          this.#emitBreakerTripped(event);
+        }
       }
       this.#store.requeueDueRetries(now);
 
@@ -673,28 +646,40 @@ export class DaemonFactoryEngine {
       if (event.from.id === actor.id || event.from.id === `actor:${actor.id}`) continue;
       if (!topicMatches(actor.definition.topics, event.topic)) continue;
       const scopeKey = `mesh:${actor.id}`;
+      const currentActor = this.#store.getActor(actor.id) ?? actor;
+      if (currentActor.cursorSeq !== undefined && event.sequence <= currentActor.cursorSeq) {
+        continue;
+      }
       const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, actor.definition.limits);
-      if (this.#evaluateBreakersForTrigger(scopeKey, scopePolicy, now)) {
-        const message = event.text ?? `Mesh event on ${event.topic} from ${event.from.name}`;
-        this.#store.enqueueJob(
-          {
-            kind: "actor_turn",
-            actorId: actor.id,
-            pool: `actor:${actor.id}`,
-            cwd: actor.cwd,
-            message,
-            data: event.data !== undefined ? { topic: event.topic, data: event.data, from: event.from } : { topic: event.topic, from: event.from },
-            idempotencyKey: `mesh:${actor.id}:${event.sequence}`,
-            triggerSource: scopeKey,
-          },
-          now,
-        );
+      const message = event.text ?? `Mesh event on ${event.topic} from ${event.from.name}`;
+      const triggered = this.#store.enqueueTriggeredJob(
+        {
+          kind: "actor_turn",
+          actorId: actor.id,
+          pool: `actor:${actor.id}`,
+          cwd: actor.cwd,
+          message,
+          data: event.data !== undefined ? { topic: event.topic, data: event.data, from: event.from } : { topic: event.topic, from: event.from },
+          idempotencyKey: `mesh:${actor.id}:${event.sequence}`,
+          triggerSource: scopeKey,
+        },
+        {
+          scopeKey,
+          globalPolicy: this.#globalPolicy,
+          scopePolicy,
+        },
+        now,
+      );
+      for (const tripped of triggered.tripped) {
+        this.#emitBreakerTripped(tripped);
+      }
+      if (triggered.enqueued) {
         this.#emitPins();
         this.wake();
       }
       this.#store.updateActorCursor(
         actor.id,
-        this.#store.getActor(actor.id)?.cursorOffset ?? 0,
+        currentActor.cursorOffset ?? 0,
         event.sequence,
         now,
       );
