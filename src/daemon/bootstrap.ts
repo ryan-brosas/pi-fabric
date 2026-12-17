@@ -47,7 +47,23 @@ try {
     const budgetUsdRaw = parseArg(argv, "--budget-usd");
 
     const { FabricDaemonServer } = await import("./server.js");
-    const server = await FabricDaemonServer.start({
+    let server: Awaited<ReturnType<typeof FabricDaemonServer.start>> | undefined;
+    process.on("uncaughtException", (error) => {
+      process.stderr.write(
+        `[pi-fabric daemon] uncaughtException: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`,
+      );
+      if (server) {
+        void server.close().finally(() => process.exit(1));
+      } else {
+        process.exit(1);
+      }
+    });
+    process.on("unhandledRejection", (reason) => {
+      process.stderr.write(
+        `[pi-fabric daemon] unhandledRejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`,
+      );
+    });
+    server = await FabricDaemonServer.start({
       ...(agentDir ? { agentDir } : {}),
       ...(runtimeDir ? { runtimeDir } : {}),
       ...(stateDir ? { stateDir } : {}),
@@ -62,6 +78,9 @@ try {
       ...(maxConcurrentAgentsRaw ? { maxConcurrentAgents: Number.parseInt(maxConcurrentAgentsRaw, 10) } : {}),
       ...(maxAgentDepthRaw ? { maxAgentDepth: Number.parseInt(maxAgentDepthRaw, 10) } : {}),
       ...(budgetUsdRaw ? { budgetUsd: Number.parseFloat(budgetUsdRaw) } : {}),
+      onReloadRequested: (code) => {
+        process.exit(code);
+      },
     });
 
     const shutdown = () => {

@@ -1243,6 +1243,15 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       autoGcIntervalMs: 3_600_000,
       autoGcOlderThanDays: 30,
       autoGcPruneParkedWorktrees: false,
+      autoGcPruneLegacyDirs: true,
+      autoGcPruneTerminalSessions: true,
+      autoGcLogMaxBytes: 10 * 1024 * 1024,
+      decisionSweepIntervalMs: 30_000,
+      autoReloadOnBuildChange: false,
+      healerEnabled: true,
+      healerMaxDeterministicAttempts: 3,
+      healerMaxLlmAttempts: 1,
+      healerAllowLlm: false,
     });
     expect(normalizeFabricConfig({}).agents.factory).toEqual(DEFAULT_FABRIC_CONFIG.agents.factory);
 
@@ -1259,16 +1268,13 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       },
     });
     expect(normalized.agents.factory).toEqual({
+      ...DEFAULT_FABRIC_CONFIG.agents.factory,
       maxConsecutiveFailures: 12,
       maxWindowSpendUsd: 42.5,
       spendWindowMs: 120_000,
       maxTriggersPerWindow: 0,
       triggerWindowMs: 30_000,
       cooldownMs: 5_000,
-      maxRssMb: 4096,
-      autoGcIntervalMs: 3_600_000,
-      autoGcOlderThanDays: 30,
-      autoGcPruneParkedWorktrees: false,
     });
 
     const lowClamped = normalizeFabricConfig({
@@ -1284,16 +1290,13 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       },
     });
     expect(lowClamped.agents.factory).toEqual({
+      ...DEFAULT_FABRIC_CONFIG.agents.factory,
       maxConsecutiveFailures: 0,
       maxWindowSpendUsd: 0,
       spendWindowMs: 60_000,
       maxTriggersPerWindow: 0,
       triggerWindowMs: 10_000,
       cooldownMs: 1_000,
-      maxRssMb: 4096,
-      autoGcIntervalMs: 3_600_000,
-      autoGcOlderThanDays: 30,
-      autoGcPruneParkedWorktrees: false,
     });
 
     const highClamped = normalizeFabricConfig({
@@ -1309,16 +1312,13 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       },
     });
     expect(highClamped.agents.factory).toEqual({
+      ...DEFAULT_FABRIC_CONFIG.agents.factory,
       maxConsecutiveFailures: 1_000,
       maxWindowSpendUsd: 100_000,
       spendWindowMs: 604_800_000,
       maxTriggersPerWindow: 10_000,
       triggerWindowMs: 86_400_000,
       cooldownMs: 86_400_000,
-      maxRssMb: 4096,
-      autoGcIntervalMs: 3_600_000,
-      autoGcOlderThanDays: 30,
-      autoGcPruneParkedWorktrees: false,
     });
 
     const nonFinite = normalizeFabricConfig({

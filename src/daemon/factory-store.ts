@@ -29,11 +29,30 @@ import type {
   DaemonFactoryJobKind,
   DaemonFactoryJobsFilter,
   DaemonFactoryJobStatus,
+  DaemonFactoryRepoRecord,
   DaemonFactorySchedule,
   DaemonFactoryScheduleKind,
   DaemonFactoryScheduleUpsertParams,
   DaemonFactoryStatusSnapshot,
 } from "./protocol.js";
+
+export interface FactoryHealStateRecord {
+  targetKey: string;
+  targetKind: "worktree" | "job";
+  repoRoot: string;
+  jobId?: string;
+  conversationId?: string;
+  lastTrigger: string;
+  deterministicAttempts: number;
+  llmAttempts: number;
+  status: string;
+  decisionId?: string;
+  lastAction?: string;
+  lastError?: string;
+  nextAttemptAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface DaemonFactoryDagResolution {
   promoted: DaemonFactoryJob[];
@@ -111,9 +130,39 @@ interface JobRow {
   parent_job_id: string | null;
   on_dep_failure: string | null;
   cwd: string;
+  repo_root?: string | null;
+  merge_outcome?: string | null;
   cost_usd: number;
   trigger_source: string | null;
   checkpoint_json?: string | null;
+}
+
+interface RepoRow {
+  repo_root: string;
+  enabled: number;
+  manifest_hash: string | null;
+  last_synced_at: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface HealStateRow {
+  target_key: string;
+  target_kind: string;
+  repo_root: string;
+  job_id: string | null;
+  conversation_id: string | null;
+  last_trigger: string;
+  deterministic_attempts: number;
+  llm_attempts: number;
+  status: string;
+  decision_id: string | null;
+  last_action: string | null;
+  last_error: string | null;
+  next_attempt_at: number | null;
+  created_at: number;
+  updated_at: number;
 }
 
 interface ScheduleRow {
@@ -318,8 +367,24 @@ const breakerPhaseOf = (state: string): "Closed" | "HalfOpen" | "Open" =>
 const breakerStateOf = (phase: "Closed" | "HalfOpen" | "Open"): BreakerDbState =>
   phase === "Open" ? "open" : phase === "HalfOpen" ? "half_open" : "closed";
 
+const extractMergeOutcome = (result: unknown): "merged" | "parked" | undefined => {
+  if (!result || typeof result !== "object") return undefined;
+  const pipeline = (result as { pipeline?: unknown }).pipeline;
+  if (!pipeline || typeof pipeline !== "object") return undefined;
+  const merge = (pipeline as { merge?: unknown }).merge;
+  if (!merge || typeof merge !== "object") return undefined;
+  if ((merge as { parked?: unknown }).parked === true) return "parked";
+  if ((merge as { merged?: unknown }).merged === true) return "merged";
+  return undefined;
+};
+
 const rowToJob = (row: JobRow, dependsOn?: string[]): DaemonFactoryJob => {
   const onDependencyFailure = normalizeDepPolicy(row.on_dep_failure);
+  const parsedResult = row.result_json !== null ? safeJsonParse<unknown>(row.result_json, null) : undefined;
+  const mergeOutcome =
+    row.merge_outcome === "merged" || row.merge_outcome === "parked"
+      ? row.merge_outcome
+      : extractMergeOutcome(parsedResult);
   return {
     id: row.id,
     pool: row.pool,
@@ -335,7 +400,7 @@ const rowToJob = (row: JobRow, dependsOn?: string[]): DaemonFactoryJob => {
     ...(row.started_at !== null ? { startedAt: row.started_at } : {}),
     ...(row.finished_at !== null ? { finishedAt: row.finished_at } : {}),
     ...(row.conversation_id ? { conversationId: row.conversation_id } : {}),
-    ...(row.result_json !== null ? { result: safeJsonParse<unknown>(row.result_json, null) } : {}),
+    ...(parsedResult !== undefined ? { result: parsedResult } : {}),
     ...(row.error ? { error: row.error } : {}),
     ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
     ...(row.root_id ? { rootId: row.root_id } : {}),
@@ -343,11 +408,41 @@ const rowToJob = (row: JobRow, dependsOn?: string[]): DaemonFactoryJob => {
     ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
     ...(onDependencyFailure ? { onDependencyFailure } : {}),
     cwd: row.cwd,
+    ...(row.repo_root ? { repoRoot: row.repo_root } : {}),
+    ...(mergeOutcome ? { mergeOutcome } : {}),
     ...(typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd > 0 ? { costUsd: row.cost_usd } : {}),
     ...(row.trigger_source ? { triggerSource: row.trigger_source } : {}),
     ...(row.checkpoint_json ? checkpointFromJson(row.checkpoint_json) : {}),
   };
 };
+
+const rowToRepo = (row: RepoRow): DaemonFactoryRepoRecord => ({
+  repoRoot: row.repo_root,
+  enabled: row.enabled === 1,
+  ...(row.manifest_hash ? { manifestHash: row.manifest_hash } : {}),
+  ...(row.last_synced_at !== null ? { lastSyncedAt: row.last_synced_at } : {}),
+  ...(row.last_error ? { lastError: row.last_error } : {}),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const rowToHealState = (row: HealStateRow): FactoryHealStateRecord => ({
+  targetKey: row.target_key,
+  targetKind: row.target_kind === "worktree" ? "worktree" : "job",
+  repoRoot: row.repo_root,
+  ...(row.job_id ? { jobId: row.job_id } : {}),
+  ...(row.conversation_id ? { conversationId: row.conversation_id } : {}),
+  lastTrigger: row.last_trigger,
+  deterministicAttempts: row.deterministic_attempts,
+  llmAttempts: row.llm_attempts,
+  status: row.status,
+  ...(row.decision_id ? { decisionId: row.decision_id } : {}),
+  ...(row.last_action ? { lastAction: row.last_action } : {}),
+  ...(row.last_error ? { lastError: row.last_error } : {}),
+  ...(row.next_attempt_at !== null ? { nextAttemptAt: row.next_attempt_at } : {}),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
 
 const rowToSchedule = (row: ScheduleRow): DaemonFactorySchedule => {
   const limits = row.limits_json
@@ -484,6 +579,8 @@ export class DaemonFactoryStore {
         parent_job_id TEXT,
         on_dep_failure TEXT,
         cwd TEXT NOT NULL,
+        repo_root TEXT,
+        merge_outcome TEXT,
         cost_usd REAL NOT NULL DEFAULT 0,
         trigger_source TEXT,
         job_seq INTEGER NOT NULL DEFAULT 0,
@@ -577,6 +674,33 @@ export class DaemonFactoryStore {
         key TEXT PRIMARY KEY,
         value_int INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS factory_repos (
+        repo_root TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        manifest_hash TEXT,
+        last_synced_at INTEGER,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS factory_heal_state (
+        target_key TEXT PRIMARY KEY,
+        target_kind TEXT NOT NULL,
+        repo_root TEXT NOT NULL,
+        job_id TEXT,
+        conversation_id TEXT,
+        last_trigger TEXT NOT NULL,
+        deterministic_attempts INTEGER NOT NULL DEFAULT 0,
+        llm_attempts INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        decision_id TEXT,
+        last_action TEXT,
+        last_error TEXT,
+        next_attempt_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_factory_heal_state_repo ON factory_heal_state(repo_root, updated_at DESC);
     `);
     const jobColumns = new Set(
       (db.prepare("PRAGMA table_info(factory_jobs)").all() as Array<{ name: string }>).map((r) => r.name),
@@ -599,6 +723,13 @@ export class DaemonFactoryStore {
     if (!jobColumns.has("checkpoint_json")) {
       db.exec("ALTER TABLE factory_jobs ADD COLUMN checkpoint_json TEXT");
     }
+    if (!jobColumns.has("repo_root")) {
+      db.exec("ALTER TABLE factory_jobs ADD COLUMN repo_root TEXT");
+    }
+    if (!jobColumns.has("merge_outcome")) {
+      db.exec("ALTER TABLE factory_jobs ADD COLUMN merge_outcome TEXT");
+    }
+    db.exec("UPDATE factory_jobs SET repo_root = cwd WHERE repo_root IS NULL OR repo_root = ''");
     const actorColumns = new Set(
       (db.prepare("PRAGMA table_info(factory_actors)").all() as Array<{ name: string }>).map((r) => r.name),
     );
@@ -607,6 +738,8 @@ export class DaemonFactoryStore {
     }
     db.exec("UPDATE factory_jobs SET job_seq = rowid WHERE job_seq = 0");
     db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_trigger_time ON factory_jobs(trigger_source, created_at)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_repo_time ON factory_jobs(repo_root, created_at, job_seq)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_cwd ON factory_jobs(cwd, created_at DESC)");
     db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_seq ON factory_jobs(job_seq)");
     db.exec(`
       INSERT INTO factory_meta (key, value_int)
@@ -688,6 +821,7 @@ export class DaemonFactoryStore {
     const maxAttempts = Math.max(1, Math.min(20, Math.trunc(params.maxAttempts ?? 3)));
     const nextRunAt = typeof params.runAt === "number" && Number.isFinite(params.runAt) ? Math.trunc(params.runAt) : now;
     const cwd = path.resolve(params.cwd ?? process.cwd());
+    const repoRoot = path.resolve(params.repoRoot ?? cwd);
     const triggerSource =
       typeof params.triggerSource === "string" && params.triggerSource.trim()
         ? params.triggerSource.trim()
@@ -711,8 +845,8 @@ export class DaemonFactoryStore {
         `INSERT INTO factory_jobs (
           id, pool, kind, payload_json, status, priority, attempts, max_attempts,
           next_run_at, created_at, updated_at, finished_at, error, idempotency_key,
-          root_id, parent_job_id, on_dep_failure, cwd, trigger_source, job_seq
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          root_id, parent_job_id, on_dep_failure, cwd, repo_root, trigger_source, job_seq
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -732,6 +866,7 @@ export class DaemonFactoryStore {
         parentJobId,
         onDepFailure,
         cwd,
+        repoRoot,
         triggerSource,
         jobSeq,
       );
@@ -837,6 +972,11 @@ export class DaemonFactoryStore {
       clauses.push("kind = ?");
       values.push(filter.kind);
     }
+    if (filter.cwd?.trim()) {
+      const resolvedCwd = path.resolve(filter.cwd.trim());
+      clauses.push("(cwd = ? OR repo_root = ?)");
+      values.push(resolvedCwd, resolvedCwd);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(filter.limit ?? 100, 1_000));
     const offset = Math.max(0, filter.offset ?? 0);
@@ -850,12 +990,31 @@ export class DaemonFactoryStore {
   claimNextDueJobs(limit: number, now = Date.now(), busyPools: ReadonlySet<string> = new Set()): DaemonFactoryJob[] {
     if (limit <= 0) return [];
     return this.#transaction(() => {
-      const scanLimit = Math.max(limit * 8, 32);
+      const busyNonDefault = [...busyPools].filter((pool) => pool && pool !== "default");
+      const busyFilterSql =
+        busyNonDefault.length > 0
+          ? `AND (pool = 'default' OR pool NOT IN (${busyNonDefault.map(() => "?").join(", ")}))`
+          : "";
+      const scanLimit = Math.max(limit * 4, 16);
+      // Pick at most 1 queued job per non-default pool so head-of-line jobs in a busy pool
+      // never starve ready pools, while 'default' remains unrestricted across slots.
       const candidates = this.#db
         .prepare(
-          "SELECT * FROM factory_jobs WHERE status = 'Queued' AND next_run_at <= ? ORDER BY priority DESC, created_at ASC, id ASC LIMIT ?",
+          `WITH ranked AS (
+             SELECT *,
+               ROW_NUMBER() OVER (
+                 PARTITION BY CASE WHEN pool = 'default' THEN id ELSE pool END
+                 ORDER BY priority DESC, created_at ASC, id ASC
+               ) AS pool_rank
+             FROM factory_jobs
+             WHERE status = 'Queued' AND next_run_at <= ? ${busyFilterSql}
+           )
+           SELECT * FROM ranked
+           WHERE pool_rank = 1
+           ORDER BY priority DESC, created_at ASC, id ASC
+           LIMIT ?`,
         )
-        .all(now, scanLimit) as unknown as JobRow[];
+        .all(now, ...busyNonDefault, scanLimit) as unknown as JobRow[];
 
       const claimed: DaemonFactoryJob[] = [];
       const seenPools = new Set(busyPools);
@@ -865,7 +1024,6 @@ export class DaemonFactoryStore {
 
       for (const row of candidates) {
         if (claimed.length >= limit) break;
-        // Serialize non-default pools (e.g. actor:<id>) so only 1 turn runs per actor at a time.
         if (row.pool !== "default" && seenPools.has(row.pool)) continue;
         const phase = asVerifiedJobPhase(row.status);
         if (!phase) continue;
@@ -935,14 +1093,22 @@ export class DaemonFactoryStore {
         return { dag: { promoted: [], cascaded: [] } };
       }
       const addCost = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
+      const mergeOutcome = extractMergeOutcome(result) ?? null;
       this.#db
         .prepare(
-          "UPDATE factory_jobs SET status = ?, result_json = ?, error = NULL, conversation_id = COALESCE(?, conversation_id), cost_usd = cost_usd + ?, finished_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?",
+          "UPDATE factory_jobs SET status = ?, result_json = ?, merge_outcome = COALESCE(?, merge_outcome), error = NULL, conversation_id = COALESCE(?, conversation_id), cost_usd = cost_usd + ?, finished_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?",
         )
-        .run(step.next.phase, JSON.stringify(result ?? null), conversationId ?? null, addCost, now, now, id);
+        .run(step.next.phase, JSON.stringify(result ?? null), mergeOutcome, conversationId ?? null, addCost, now, now, id);
       const dag = this.#resolveDagDependentsInTx(id, true, now);
       return { job: this.getJob(id), dag };
     });
+  }
+
+  setJobMergeOutcome(id: string, mergeOutcome: "merged" | "parked", now = Date.now()): boolean {
+    const res = this.#db
+      .prepare("UPDATE factory_jobs SET merge_outcome = ?, updated_at = ? WHERE id = ?")
+      .run(mergeOutcome, now, id);
+    return Number(res.changes ?? 0) > 0;
   }
 
   failJob(
@@ -1805,11 +1971,17 @@ export class DaemonFactoryStore {
         ? (this.#db
             .prepare("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM factory_jobs WHERE created_at >= ? AND job_seq > ?")
             .get(cutoff, resetSeq) as { total: number } | undefined)
-        : (this.#db
-            .prepare(
-              "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM factory_jobs WHERE trigger_source = ? AND created_at >= ? AND job_seq > ?",
-            )
-            .get(scopeKey, cutoff, resetSeq) as { total: number } | undefined);
+        : scopeKey.startsWith("repo:")
+          ? (this.#db
+              .prepare(
+                "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM factory_jobs WHERE repo_root = ? AND created_at >= ? AND job_seq > ?",
+              )
+              .get(path.resolve(scopeKey.slice("repo:".length)), cutoff, resetSeq) as { total: number } | undefined)
+          : (this.#db
+              .prepare(
+                "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM factory_jobs WHERE trigger_source = ? AND created_at >= ? AND job_seq > ?",
+              )
+              .get(scopeKey, cutoff, resetSeq) as { total: number } | undefined);
     return Number(row?.total ?? 0);
   }
 
@@ -1825,11 +1997,17 @@ export class DaemonFactoryStore {
               "SELECT COUNT(*) AS cnt FROM factory_jobs WHERE trigger_source IS NOT NULL AND created_at >= ? AND job_seq > ?",
             )
             .get(cutoff, resetSeq) as { cnt: number } | undefined)
-        : (this.#db
-            .prepare(
-              "SELECT COUNT(*) AS cnt FROM factory_jobs WHERE trigger_source = ? AND created_at >= ? AND job_seq > ?",
-            )
-            .get(scopeKey, cutoff, resetSeq) as { cnt: number } | undefined);
+        : scopeKey.startsWith("repo:")
+          ? (this.#db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM factory_jobs WHERE repo_root = ? AND trigger_source IS NOT NULL AND created_at >= ? AND job_seq > ?",
+              )
+              .get(path.resolve(scopeKey.slice("repo:".length)), cutoff, resetSeq) as { cnt: number } | undefined)
+          : (this.#db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM factory_jobs WHERE trigger_source = ? AND created_at >= ? AND job_seq > ?",
+              )
+              .get(scopeKey, cutoff, resetSeq) as { cnt: number } | undefined);
     return Number(row?.cnt ?? 0);
   }
 
@@ -1958,7 +2136,9 @@ export class DaemonFactoryStore {
     params: DaemonFactoryEnqueueParams & { triggerSource: string },
     opts: {
       scopeKey: string;
+      repoScopeKey?: string;
       globalPolicy: ResolvedFactoryBreakerPolicy;
+      repoPolicy?: ResolvedFactoryBreakerPolicy;
       scopePolicy: ResolvedFactoryBreakerPolicy;
     },
     now = Date.now(),
@@ -1984,66 +2164,63 @@ export class DaemonFactoryStore {
         }
       }
 
-      const globalPlan = this.#planTriggerBreaker("global", opts.globalPolicy, now);
-      if (
-        globalPlan.action === "TripSpendLimit" ||
-        globalPlan.action === "TripFailureLimit" ||
-        globalPlan.action === "TripRateLimit"
-      ) {
-        const event = this.#applyBreakerTrip(
-          "global",
-          globalPlan.action,
-          globalPlan.reason ?? "Circuit breaker tripped",
-          opts.globalPolicy.cooldownMs,
-          now,
-          globalPlan.step,
-        );
-        return { enqueued: false, tripped: [event] };
+      const scopesToCheck: Array<{ scopeKey: string; policy: ResolvedFactoryBreakerPolicy }> = [
+        { scopeKey: "global", policy: opts.globalPolicy },
+      ];
+      if (opts.repoScopeKey && opts.repoScopeKey !== "global") {
+        scopesToCheck.push({ scopeKey: opts.repoScopeKey, policy: opts.repoPolicy ?? opts.globalPolicy });
       }
-      if (globalPlan.action === "DenyOpen") {
-        return { enqueued: false, tripped: [] };
+      if (opts.scopeKey !== "global" && opts.scopeKey !== opts.repoScopeKey) {
+        scopesToCheck.push({ scopeKey: opts.scopeKey, policy: opts.scopePolicy });
       }
 
-      let scopePlan:
-        | {
-            action: "Allow" | "DenyOpen" | "AllowHalfOpenProbe" | "TripSpendLimit" | "TripFailureLimit" | "TripRateLimit";
-            reason?: string;
-            windowSpendUsd: number;
-            windowTriggers: number;
-            step: VerifiedBreakerOutcome;
-          }
-        | undefined;
-      if (opts.scopeKey !== "global") {
-        scopePlan = this.#planTriggerBreaker(opts.scopeKey, opts.scopePolicy, now);
+      const halfOpenProbes: Array<{
+        scopeKey: string;
+        cooldownMs: number;
+        step: VerifiedBreakerOutcome;
+      }> = [];
+
+      for (const entry of scopesToCheck) {
+        const plan = this.#planTriggerBreaker(entry.scopeKey, entry.policy, now);
         if (
-          scopePlan.action === "TripSpendLimit" ||
-          scopePlan.action === "TripFailureLimit" ||
-          scopePlan.action === "TripRateLimit"
+          plan.action === "TripSpendLimit" ||
+          plan.action === "TripFailureLimit" ||
+          plan.action === "TripRateLimit"
         ) {
           const event = this.#applyBreakerTrip(
-            opts.scopeKey,
-            scopePlan.action,
-            scopePlan.reason ?? "Circuit breaker tripped",
-            opts.scopePolicy.cooldownMs,
+            entry.scopeKey,
+            plan.action,
+            plan.reason ?? "Circuit breaker tripped",
+            entry.policy.cooldownMs,
             now,
-            scopePlan.step,
+            plan.step,
           );
           return { enqueued: false, tripped: [event] };
         }
-        if (scopePlan.action === "DenyOpen") {
+        if (plan.action === "DenyOpen") {
           return { enqueued: false, tripped: [] };
+        }
+        if (plan.action === "AllowHalfOpenProbe") {
+          halfOpenProbes.push({
+            scopeKey: entry.scopeKey,
+            cooldownMs: entry.policy.cooldownMs,
+            step: plan.step,
+          });
         }
       }
 
       const job = this.#insertJobInTx(params, now, idempotencyKey);
-      if (globalPlan.action === "AllowHalfOpenProbe") {
-        this.#applyHalfOpenProbe("global", opts.globalPolicy.cooldownMs, now, globalPlan.step);
-      }
-      if (scopePlan?.action === "AllowHalfOpenProbe") {
-        this.#applyHalfOpenProbe(opts.scopeKey, opts.scopePolicy.cooldownMs, now, scopePlan.step);
+      for (const probe of halfOpenProbes) {
+        this.#applyHalfOpenProbe(probe.scopeKey, probe.cooldownMs, now, probe.step);
       }
       return { enqueued: true, job, tripped: [] };
     });
+  }
+
+  isBreakerOpen(scopeKey: string, now = Date.now()): boolean {
+    const row = this.#getBreakerRow(scopeKey);
+    if (!row || row.state !== "open") return false;
+    return row.open_until === null || now < row.open_until;
   }
 
   recordTriggerOutcome(
@@ -2381,6 +2558,132 @@ export class DaemonFactoryStore {
       .prepare(`DELETE FROM factory_breakers WHERE ${where}`)
       .run(cutoff, now);
     return Number(res.changes ?? 0);
+  }
+
+  upsertRepo(
+    repoRoot: string,
+    opts: {
+      enabled?: boolean;
+      manifestHash?: string | null;
+      lastSyncedAt?: number | null;
+      lastError?: string | null;
+    } = {},
+    now = Date.now(),
+  ): DaemonFactoryRepoRecord {
+    const resolved = path.resolve(repoRoot);
+    const existing = this.getRepo(resolved);
+    const enabled = opts.enabled ?? existing?.enabled ?? true;
+    const manifestHash = opts.manifestHash === undefined ? (existing?.manifestHash ?? null) : opts.manifestHash;
+    const lastSyncedAt = opts.lastSyncedAt === undefined ? (existing?.lastSyncedAt ?? null) : opts.lastSyncedAt;
+    const lastError = opts.lastError === undefined ? (existing?.lastError ?? null) : opts.lastError;
+    this.#db
+      .prepare(
+        `INSERT INTO factory_repos (
+          repo_root, enabled, manifest_hash, last_synced_at, last_error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repo_root) DO UPDATE SET
+          enabled = excluded.enabled,
+          manifest_hash = excluded.manifest_hash,
+          last_synced_at = excluded.last_synced_at,
+          last_error = excluded.last_error,
+          updated_at = excluded.updated_at`,
+      )
+      .run(resolved, enabled ? 1 : 0, manifestHash, lastSyncedAt, lastError, existing?.createdAt ?? now, now);
+    return this.getRepo(resolved)!;
+  }
+
+  getRepo(repoRoot: string): DaemonFactoryRepoRecord | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM factory_repos WHERE repo_root = ?")
+      .get(path.resolve(repoRoot)) as RepoRow | undefined;
+    return row ? rowToRepo(row) : undefined;
+  }
+
+  listRepos(): DaemonFactoryRepoRecord[] {
+    const rows = this.#db
+      .prepare("SELECT * FROM factory_repos ORDER BY updated_at DESC, repo_root ASC")
+      .all() as unknown as RepoRow[];
+    return rows.map(rowToRepo);
+  }
+
+  deleteRepo(repoRoot: string): boolean {
+    const res = this.#db.prepare("DELETE FROM factory_repos WHERE repo_root = ?").run(path.resolve(repoRoot));
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getHealState(targetKey: string): FactoryHealStateRecord | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM factory_heal_state WHERE target_key = ?")
+      .get(targetKey) as HealStateRow | undefined;
+    return row ? rowToHealState(row) : undefined;
+  }
+
+  upsertHealState(
+    record: Omit<FactoryHealStateRecord, "createdAt" | "updatedAt"> & { createdAt?: number; updatedAt?: number },
+    now = Date.now(),
+  ): FactoryHealStateRecord {
+    const existing = this.getHealState(record.targetKey);
+    const createdAt = record.createdAt ?? existing?.createdAt ?? now;
+    const updatedAt = record.updatedAt ?? now;
+    this.#db
+      .prepare(
+        `INSERT INTO factory_heal_state (
+          target_key, target_kind, repo_root, job_id, conversation_id, last_trigger,
+          deterministic_attempts, llm_attempts, status, decision_id, last_action, last_error,
+          next_attempt_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(target_key) DO UPDATE SET
+          target_kind = excluded.target_kind,
+          repo_root = excluded.repo_root,
+          job_id = excluded.job_id,
+          conversation_id = excluded.conversation_id,
+          last_trigger = excluded.last_trigger,
+          deterministic_attempts = excluded.deterministic_attempts,
+          llm_attempts = excluded.llm_attempts,
+          status = excluded.status,
+          decision_id = excluded.decision_id,
+          last_action = excluded.last_action,
+          last_error = excluded.last_error,
+          next_attempt_at = excluded.next_attempt_at,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.targetKey,
+        record.targetKind,
+        path.resolve(record.repoRoot),
+        record.jobId ?? null,
+        record.conversationId ?? null,
+        record.lastTrigger,
+        Math.max(0, Math.trunc(record.deterministicAttempts)),
+        Math.max(0, Math.trunc(record.llmAttempts)),
+        record.status,
+        record.decisionId ?? null,
+        record.lastAction ?? null,
+        record.lastError ?? null,
+        record.nextAttemptAt ?? null,
+        createdAt,
+        updatedAt,
+      );
+    return this.getHealState(record.targetKey)!;
+  }
+
+  pruneTerminalHealStates(olderThanMs: number, dryRun = false, now = Date.now()): number {
+    const cutoff = now - Math.max(0, olderThanMs);
+    const where = "status IN ('resolved', 'escalated', 'suppressed', 'retried') AND updated_at < ?";
+    if (dryRun) {
+      const row = this.#db
+        .prepare(`SELECT COUNT(*) AS cnt FROM factory_heal_state WHERE ${where}`)
+        .get(cutoff) as { cnt: number } | undefined;
+      return Number(row?.cnt ?? 0);
+    }
+    const res = this.#db.prepare(`DELETE FROM factory_heal_state WHERE ${where}`).run(cutoff);
+    return Number(res.changes ?? 0);
+  }
+
+  /** Truncate SQLite WAL into main database frames when no writers hold locks. */
+  checkpointWal(): boolean {
+    const rows = this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all() as Array<{ busy?: number }>;
+    return rows.length > 0 && Number(rows[0]?.busy ?? 1) === 0;
   }
 
   close(): void {

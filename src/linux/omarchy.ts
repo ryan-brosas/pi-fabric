@@ -398,6 +398,7 @@ export function renderSystemdUserServiceUnit(options: SystemdUserServiceOptions 
     "Type=simple",
     `ExecStart=${execStart}`,
     "Restart=on-failure",
+    "RestartForceExitStatus=75",
     "RestartSec=3",
     "TimeoutStopSec=15",
     "KillMode=mixed",

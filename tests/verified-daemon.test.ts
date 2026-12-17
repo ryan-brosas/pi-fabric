@@ -20,6 +20,7 @@ import {
   decideDaemonCircuitBreaker,
   decideDaemonFactoryCascadeRetry,
   decideDaemonFactoryDag,
+  decideDaemonFactoryHealer,
   decideDaemonMergeAutoRebase,
   decideDaemonMergeQueue,
   decideDaemonShardRoute,
@@ -1192,5 +1193,139 @@ describe("Pluggable pi-fabric/daemon embedder seams", () => {
     const res2 = await manager.run({ task: "hello external", name: "f2", runner: "embedder-custom" });
     expect(res2.status).toBe("completed");
     expect(res2.text).toBe("from-external-runner");
+  });
+
+  it("enforces bounded Wave 7 factory healer policy across triggers, recursion, breakers, and LLM caps", () => {
+    // Recursive healer jobs are always suppressed (never LLM, never recursive retry).
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "Conflicts",
+        isHealerJob: true,
+        deterministicAttempts: 0,
+        maxDeterministicAttempts: 3,
+        llmAttempts: 0,
+        maxLlmAttempts: 1,
+        breakerOpen: false,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "SuppressRecursive", usesLlm: false });
+
+    // Open breaker defers non-recursive heals without LLM calls.
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "PostMergeVerifyFailed",
+        isHealerJob: false,
+        deterministicAttempts: 0,
+        maxDeterministicAttempts: 3,
+        llmAttempts: 0,
+        maxLlmAttempts: 1,
+        breakerOpen: true,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "DeferBreakerOpen", usesLlm: false });
+
+    // DirtyParent & DeadLetterTransient retry deterministically up to cap, then escalate — NEVER invoke LLM.
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "DirtyParent",
+        isHealerJob: false,
+        deterministicAttempts: 2,
+        maxDeterministicAttempts: 3,
+        llmAttempts: 0,
+        maxLlmAttempts: 1,
+        breakerOpen: false,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "RetryDeterministic", usesLlm: false });
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "DirtyParent",
+        isHealerJob: false,
+        deterministicAttempts: 3,
+        maxDeterministicAttempts: 3,
+        llmAttempts: 0,
+        maxLlmAttempts: 1,
+        breakerOpen: false,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "EscalateDecision", usesLlm: false });
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "DeadLetterTransient",
+        isHealerJob: false,
+        deterministicAttempts: 3,
+        maxDeterministicAttempts: 3,
+        llmAttempts: 0,
+        maxLlmAttempts: 5,
+        breakerOpen: false,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "EscalateDecision", usesLlm: false });
+
+    // Diverged tries deterministic rebase first, then bounded LLM heal only if allowLlmHeal, else escalates.
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "Diverged",
+        isHealerJob: false,
+        deterministicAttempts: 0,
+        maxDeterministicAttempts: 1,
+        llmAttempts: 0,
+        maxLlmAttempts: 1,
+        breakerOpen: false,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "RetryDeterministic", usesLlm: false });
+    expect(
+      decideDaemonFactoryHealer({
+        trigger: "Diverged",
+        isHealerJob: false,
+        deterministicAttempts: 1,
+        maxDeterministicAttempts: 1,
+        llmAttempts: 0,
+        maxLlmAttempts: 1,
+        breakerOpen: false,
+        allowLlmHeal: true,
+      }),
+    ).toEqual({ action: "EnqueueLlmHeal", usesLlm: true });
+
+    // Conflicts / PostMergeVerifyFailed / DeadLetterCode respect allowLlmHeal & maxLlmAttempts strictly.
+    for (const trigger of ["Conflicts", "PostMergeVerifyFailed", "DeadLetterCode"] as const) {
+      expect(
+        decideDaemonFactoryHealer({
+          trigger,
+          isHealerJob: false,
+          deterministicAttempts: 0,
+          maxDeterministicAttempts: 3,
+          llmAttempts: 0,
+          maxLlmAttempts: 1,
+          breakerOpen: false,
+          allowLlmHeal: false,
+        }),
+      ).toEqual({ action: "EscalateDecision", usesLlm: false });
+      expect(
+        decideDaemonFactoryHealer({
+          trigger,
+          isHealerJob: false,
+          deterministicAttempts: 0,
+          maxDeterministicAttempts: 3,
+          llmAttempts: 0,
+          maxLlmAttempts: 1,
+          breakerOpen: false,
+          allowLlmHeal: true,
+        }),
+      ).toEqual({ action: "EnqueueLlmHeal", usesLlm: true });
+      expect(
+        decideDaemonFactoryHealer({
+          trigger,
+          isHealerJob: false,
+          deterministicAttempts: 0,
+          maxDeterministicAttempts: 3,
+          llmAttempts: 1,
+          maxLlmAttempts: 1,
+          breakerOpen: false,
+          allowLlmHeal: true,
+        }),
+      ).toEqual({ action: "EscalateDecision", usesLlm: false });
+    }
   });
 });

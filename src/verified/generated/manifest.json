@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "ca698c172592fa74323e9e7bb4614b53291e8182cd768231aea8dad29e63f0b7",
+    "proofs/daemon.ts": "d377164037df0527eff10dfd3a6a4f93c1ec69b6dc4b17899b827954fe3e2a7c",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "d8dee27db20168b67d1d5d20ad28ce56d5ea2ae348c587a99697bbb904b4939a",
     "src/verified/generated/prompt-guidance.js": "f5765ca10ccd313937478ddaa53bf9a3e02d67c1d3324f1e7d8ad638500f8965",
     "src/verified/generated/prompt-guidance.d.ts": "892f1ab25e27538c688759b3c3f8fce2f11c9aa7c707824a678a48f7b57083c3",
-    "src/verified/generated/daemon.js": "257a4a0e308c28be884305d7b62e7af3ffb070b1c50cfb5c9992f1ec6c69314a",
-    "src/verified/generated/daemon.d.ts": "8a74d7c7421a8ff4b1537f94a1222e1b1bf3c2d91e1a18d31e0de0ba8def5220"
+    "src/verified/generated/daemon.js": "5aaebe019e1c43f1f6114d0b6307b29a72a4e61294e2886af68c135e6e5a45d3",
+    "src/verified/generated/daemon.d.ts": "6752ee69cf6c582680176182684c038e107f7561aa70d04418a729259cc33433"
   },
   "claims": {
     "policy": [
@@ -256,7 +256,15 @@
       "daemonRssBackpressureStep: rss_holds_active_inside_band: active backpressure stays active while measured is strictly between the watermarks",
       "daemonRssBackpressureStep: rss_holds_inactive_inside_band: inactive backpressure stays inactive while measured is strictly below the high watermark",
       "daemonRssBackpressureStep: rss_never_flaps_inside_band: inside the band the decision never changes the current state",
-      "daemonRssBackpressureStep: rss_changed_reports_transition: changed is exactly nextActive differing from active"
+      "daemonRssBackpressureStep: rss_changed_reports_transition: changed is exactly nextActive differing from active",
+      "daemonFactoryHealerDecision: healer_recursive_always_suppressed: healer-origin jobs never re-trigger healing or invoke an LLM",
+      "daemonFactoryHealerDecision: healer_open_breaker_defers: non-recursive triggers defer without LLM calls while a breaker is open",
+      "daemonFactoryHealerDecision: healer_dirty_and_transient_never_use_llm: dirty-parent and transient dead-letter triggers never dispatch LLM heals",
+      "daemonFactoryHealerDecision: healer_dirty_and_transient_retry_then_escalate: eligible dirty-parent and transient triggers retry deterministically up to cap then escalate",
+      "daemonFactoryHealerDecision: healer_diverged_deterministic_first: diverged branches try deterministic rebase before escalating or invoking LLM",
+      "daemonFactoryHealerDecision: healer_llm_requires_guard_and_budget: EnqueueLlmHeal requires non-recursive job, closed breaker, allowLlmHeal, llmAttempts below max, and non-deterministic trigger",
+      "daemonFactoryHealerDecision: healer_code_or_verify_or_exhausted_diverged_enqueues_or_escalates: conflicts, post-merge failures, code dead-letters, and exhausted diverged triggers enqueue bounded LLM repair only when allowed and budgeted, otherwise escalate",
+      "daemonFactoryHealerDecision: healer_uses_llm_matches_action: usesLlm is true if and only if action is EnqueueLlmHeal"
     ]
   }
 }

@@ -358,6 +358,15 @@ interface FabricFactoryConfig {
   autoGcIntervalMs?: number;
   autoGcOlderThanDays?: number;
   autoGcPruneParkedWorktrees?: boolean;
+  autoGcPruneLegacyDirs?: boolean;
+  autoGcPruneTerminalSessions?: boolean;
+  autoGcLogMaxBytes?: number;
+  decisionSweepIntervalMs?: number;
+  autoReloadOnBuildChange?: boolean;
+  healerEnabled?: boolean;
+  healerMaxDeterministicAttempts?: number;
+  healerMaxLlmAttempts?: number;
+  healerAllowLlm?: boolean;
 }
 
 export interface FabricAgentConfig {
@@ -789,6 +798,15 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
       autoGcIntervalMs: 3_600_000,
       autoGcOlderThanDays: 30,
       autoGcPruneParkedWorktrees: false,
+      autoGcPruneLegacyDirs: true,
+      autoGcPruneTerminalSessions: true,
+      autoGcLogMaxBytes: 10 * 1024 * 1024,
+      decisionSweepIntervalMs: 30_000,
+      autoReloadOnBuildChange: false,
+      healerEnabled: true,
+      healerMaxDeterministicAttempts: 3,
+      healerMaxLlmAttempts: 1,
+      healerAllowLlm: false,
     },
   },
   jev: { ...DEFAULT_JEV_CONFIG, credentialCommand: [] },
@@ -1732,6 +1750,34 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
             raw.autoGcPruneParkedWorktrees,
             defaults.autoGcPruneParkedWorktrees!,
           ),
+          autoGcPruneLegacyDirs: booleanValue(
+            raw.autoGcPruneLegacyDirs,
+            defaults.autoGcPruneLegacyDirs!,
+          ),
+          autoGcPruneTerminalSessions: booleanValue(
+            raw.autoGcPruneTerminalSessions,
+            defaults.autoGcPruneTerminalSessions!,
+          ),
+          autoGcLogMaxBytes: boundedInteger(raw.autoGcLogMaxBytes, defaults.autoGcLogMaxBytes!, 0, 1_073_741_824),
+          decisionSweepIntervalMs: boundedInteger(
+            raw.decisionSweepIntervalMs,
+            defaults.decisionSweepIntervalMs!,
+            0,
+            3_600_000,
+          ),
+          autoReloadOnBuildChange: booleanValue(
+            raw.autoReloadOnBuildChange,
+            defaults.autoReloadOnBuildChange!,
+          ),
+          healerEnabled: booleanValue(raw.healerEnabled, defaults.healerEnabled!),
+          healerMaxDeterministicAttempts: boundedInteger(
+            raw.healerMaxDeterministicAttempts,
+            defaults.healerMaxDeterministicAttempts!,
+            0,
+            20,
+          ),
+          healerMaxLlmAttempts: boundedInteger(raw.healerMaxLlmAttempts, defaults.healerMaxLlmAttempts!, 0, 5),
+          healerAllowLlm: booleanValue(raw.healerAllowLlm, defaults.healerAllowLlm!),
         };
       })(),
     },

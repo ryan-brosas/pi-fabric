@@ -468,6 +468,32 @@ export class DecisionStore {
       .map(({ record }) => record);
   }
 
+  /**
+   * Sweep open decisions whose deadline has passed and persist their
+   * expired/escalated state transitions without reading unrelated records.
+   */
+  async sweepDeadlines(): Promise<Array<{ change: "expired" | "escalated"; record: DecisionRecord }>> {
+    const transitions: Array<{ change: "expired" | "escalated"; record: DecisionRecord }> = [];
+    const now = this.now();
+    for (const entry of this.mesh.listAll(DECISION_PREFIX)) {
+      if (!isDecisionRecord(entry.value)) continue;
+      const record = entry.value;
+      if (record.status !== "open" || record.deadline === undefined || now < record.deadline) continue;
+      const beforeHop = record.escalation?.hop ?? 0;
+      try {
+        const { record: updated } = await this.#expire(entry);
+        if (updated.status === "expired") {
+          transitions.push({ change: "expired", record: updated });
+        } else if (updated.status === "open" && (updated.escalation?.hop ?? 0) > beforeHop) {
+          transitions.push({ change: "escalated", record: updated });
+        }
+      } catch {
+        // Concurrency conflicts or deleted entries do not block remaining sweeps.
+      }
+    }
+    return transitions;
+  }
+
   /** CAS open -> answered. Fails when the decision is missing or no longer open. */
   // `authorize` runs against the exact record the compare-and-swap replaces,
   // so a holder that lost the decision to an escalation cannot still act.

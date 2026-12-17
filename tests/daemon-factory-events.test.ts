@@ -41,8 +41,8 @@ describe("constants", () => {
   it("exposes caps and topics", () => {
     expect(MAX_FACTORY_EVENT_HOPS).toBe(3);
     expect(MAX_STORED_FACTORY_EVENTS).toBe(5000);
-    expect(FACTORY_EVENT_TOPICS).toHaveLength(16);
-    expect(new Set(FACTORY_EVENT_TOPICS).size).toBe(16);
+    expect(FACTORY_EVENT_TOPICS).toHaveLength(21);
+    expect(new Set(FACTORY_EVENT_TOPICS).size).toBe(21);
   });
 });
 

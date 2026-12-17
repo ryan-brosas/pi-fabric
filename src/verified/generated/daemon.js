@@ -375,3 +375,18 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const daemonFactoryHealerDecision = /* @__PURE__ */ (() => {
+// Generated from the machine daemon factory healer decision. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"out.action": 0, "out.usesLlm": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"trigger": $n(input["trigger"], "input trigger"), "isHealerJob": $n(input["isHealerJob"], "input isHealerJob"), "deterministicAttempts": $n(input["deterministicAttempts"], "input deterministicAttempts"), "maxDeterministicAttempts": $n(input["maxDeterministicAttempts"], "input maxDeterministicAttempts"), "llmAttempts": $n(input["llmAttempts"], "input llmAttempts"), "maxLlmAttempts": $n(input["maxLlmAttempts"], "input maxLlmAttempts"), "breakerOpen": $n(input["breakerOpen"], "input breakerOpen"), "allowLlmHeal": $n(input["allowLlmHeal"], "input allowLlmHeal")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!((env["trigger"] < 6) && (env["isHealerJob"] <= 1) && (env["breakerOpen"] <= 1) && (env["allowLlmHeal"] <= 1))) throw new RangeError("daemon factory healer decision: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.action": ((env["isHealerJob"] === 1) ? 4 : ((env["breakerOpen"] === 1) ? 3 : (((env["trigger"] === 0) || (env["trigger"] === 4)) ? ((env["deterministicAttempts"] < env["maxDeterministicAttempts"]) ? 0 : ((0 < 0) ? 1 : 2)) : ((env["trigger"] === 1) ? ((env["deterministicAttempts"] < env["maxDeterministicAttempts"]) ? 0 : (((env["allowLlmHeal"] === 1) && (env["llmAttempts"] < env["maxLlmAttempts"])) ? 1 : 2)) : (((env["allowLlmHeal"] === 1) && (env["llmAttempts"] < env["maxLlmAttempts"])) ? 1 : 2))))), "out.usesLlm": ((((env["isHealerJob"] === 1) ? 4 : ((env["breakerOpen"] === 1) ? 3 : (((env["trigger"] === 0) || (env["trigger"] === 4)) ? ((env["deterministicAttempts"] < env["maxDeterministicAttempts"]) ? 0 : ((0 < 0) ? 1 : 2)) : ((env["trigger"] === 1) ? ((env["deterministicAttempts"] < env["maxDeterministicAttempts"]) ? 0 : (((env["allowLlmHeal"] === 1) && (env["llmAttempts"] < env["maxLlmAttempts"])) ? 1 : 2)) : (((env["allowLlmHeal"] === 1) && (env["llmAttempts"] < env["maxLlmAttempts"])) ? 1 : 2))))) === 1) ? 1 : 0)};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();
