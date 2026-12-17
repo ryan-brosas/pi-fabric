@@ -113,6 +113,62 @@ const SETUP_OUTPUT_TAIL_CHARS = 2_000;
 const DEFAULT_DIFF_MAX_CHARS = 60_000;
 const MIN_DIFF_MAX_CHARS = 1_000;
 const MAX_DIFF_MAX_CHARS = 500_000;
+const REBASE_TIMEOUT_MS = 120_000;
+const MERGE_TRIAL_PREFIX = "pf-merge-gate-";
+const DEFAULT_MERGE_TRIAL_MAX_AGE_MS = 10 * 60_000;
+
+/**
+ * Best-effort removal of stale `pf-merge-gate-*` trial worktrees left by crashed
+ * merges. Only directories older than `maxAgeMs` are removed so live merges are
+ * never touched; then `git worktree prune` drops dangling registrations.
+ * Never throws.
+ */
+export const pruneStaleMergeTrialWorktrees = async (
+  gitRoots: readonly string[],
+  options: { tmpDir?: string; maxAgeMs?: number; now?: number } = {},
+): Promise<{ removedDirs: number; prunedRepos: number }> => {
+  let removedDirs = 0;
+  let prunedRepos = 0;
+  try {
+    const tmpDir = options.tmpDir ?? os.tmpdir();
+    const maxAgeMs = options.maxAgeMs ?? DEFAULT_MERGE_TRIAL_MAX_AGE_MS;
+    const now = options.now ?? Date.now();
+    try {
+      for (const entry of fs.readdirSync(tmpDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.startsWith(MERGE_TRIAL_PREFIX)) continue;
+        const dir = path.join(tmpDir, entry.name);
+        try {
+          if (now - fs.lstatSync(dir).mtimeMs <= maxAgeMs) continue;
+          fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+          if (!fs.existsSync(dir)) removedDirs++;
+        } catch {
+          // Best effort.
+        }
+      }
+    } catch {
+      // Unreadable tmp dir: nothing to remove.
+    }
+    const roots = new Set<string>();
+    for (const root of gitRoots) {
+      try {
+        if (root && fs.existsSync(root)) roots.add(fs.realpathSync(root));
+      } catch {
+        // Skip unresolvable roots.
+      }
+    }
+    for (const root of roots) {
+      try {
+        await executeFile("git", ["worktree", "prune"], { cwd: root, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+        prunedRepos++;
+      } catch {
+        // Not a git repo or git unavailable.
+      }
+    }
+  } catch {
+    // Best effort, never throws.
+  }
+  return { removedDirs, prunedRepos };
+};
 
 const parseMergeTreeConflicts = (output: string): string[] => {
   const conflicts = new Set<string>();
@@ -179,6 +235,13 @@ export class WorktreeManager {
 
   constructor(options: WorktreeManagerOptions = {}) {
     this.#dockerMountProbe = options.dockerMountProbe ?? probeDockerBindMounts;
+  }
+
+  pruneStaleMergeTrialWorktrees(
+    gitRoots: readonly string[],
+    options: { tmpDir?: string; maxAgeMs?: number; now?: number } = {},
+  ): Promise<{ removedDirs: number; prunedRepos: number }> {
+    return pruneStaleMergeTrialWorktrees(gitRoots, options);
   }
 
   rehydrateLease(id: string, lease: WorktreeLease): WorktreeLease | undefined {
@@ -272,7 +335,7 @@ export class WorktreeManager {
     cwd: string,
     name: string,
     preserveSourceSubdirectory = false,
-    options: { root?: string; branch?: string; backend?: WorktreeBackend } = {},
+    options: { root?: string; branch?: string; backend?: WorktreeBackend; startPoint?: string } = {},
   ): Promise<WorktreeLease> {
     let gitRoot: string;
     let sourcePrefix = "";
@@ -303,6 +366,24 @@ export class WorktreeManager {
       throw new Error("Invalid agents.worktree.branch template (use {name}, {id}, {id8})");
     }
     await executeFile("git", ["check-ref-format", "--branch", branch], { cwd: gitRoot });
+    let startPoint = "HEAD";
+    if (options.startPoint !== undefined && options.startPoint !== "HEAD") {
+      const requested = options.startPoint.trim();
+      if (!requested || requested.startsWith("-")) {
+        throw new Error(`Invalid worktree startPoint: ${options.startPoint}`);
+      }
+      try {
+        startPoint = (
+          await executeFile("git", ["rev-parse", "--verify", `${requested}^{commit}`], {
+            cwd: gitRoot,
+            timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+          })
+        ).stdout.trim();
+      } catch (error) {
+        throw new Error(`Worktree startPoint does not resolve to a commit: ${requested}`, { cause: error });
+      }
+      if (!startPoint) throw new Error(`Worktree startPoint does not resolve to a commit: ${requested}`);
+    }
     const backend = await resolveWorktreeBackend(options.backend);
     let worktreePath: string;
     let ovnfsName: string | undefined;
@@ -312,7 +393,7 @@ export class WorktreeManager {
         gitRoot,
         checkoutName: ovnfsName,
         branch,
-        startPoint: "HEAD",
+        startPoint,
       });
       worktreePath = created.path;
     } else {
@@ -323,7 +404,7 @@ export class WorktreeManager {
         dest: worktreePath,
         ...(options.root !== undefined ? { worktreeRoot: options.root } : {}),
         branch: { flag: "-b", name: branch },
-        startPoint: "HEAD",
+        startPoint,
         dockerMountProbe: this.#dockerMountProbe,
       });
     }
@@ -553,6 +634,7 @@ export class WorktreeManager {
       dockerMountProbe?: DockerBindMountProbe;
       verify?: AgentWorktreeMergeVerifyOptions;
       onlyWhenBaseMoved?: boolean;
+      autoRebase?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const strategy: AgentWorktreeMergeStrategy = options.strategy ?? "merge";
@@ -664,21 +746,46 @@ export class WorktreeManager {
         })
       ).stdout.trim();
 
-      let ffOnlyDiverged = false;
-      if (strategy === "ff-only") {
-        let isAncestor = false;
+      const targetIsAncestor = async (): Promise<boolean> => {
         try {
           await executeFile(
             "git",
             ["merge-base", "--is-ancestor", targetHeadBefore, lease.branch],
             { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
           );
-          isAncestor = true;
+          return true;
         } catch (error) {
           const err = error as { code?: unknown };
           if (err.code !== 1) throw error;
+          return false;
         }
-        ffOnlyDiverged = !isAncestor;
+      };
+
+      let rebased = false;
+      if (!dryRun && options.autoRebase === true && !parentTrackedDirty && !(await targetIsAncestor())) {
+        try {
+          const rebaseIdentity = await this.#gitIdentityPrefix(currentLease.path);
+          await executeFile("git", [...rebaseIdentity, "rebase", targetHeadBefore], {
+            cwd: currentLease.path,
+            timeoutMs: REBASE_TIMEOUT_MS,
+          });
+          if (lease.backend === "ovnfs") {
+            await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef, { force: true });
+          }
+          rebased = true;
+        } catch {
+          // Never leave the worktree mid-rebase; fall through to normal parking.
+          await executeFile("git", ["rebase", "--abort"], {
+            cwd: currentLease.path,
+            timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+          }).catch(() => undefined);
+        }
+      }
+      const rebaseInfo = rebased ? { rebased: true as const, rebasedOnto: targetHeadBefore } : {};
+
+      let ffOnlyDiverged = false;
+      if (strategy === "ff-only") {
+        ffOnlyDiverged = !(await targetIsAncestor());
       }
 
       let conflictList: string[] | undefined;
@@ -710,6 +817,12 @@ export class WorktreeManager {
         options.onlyWhenBaseMoved === true &&
         Boolean(lease.baseRef) &&
         targetHeadBefore === lease.baseRef;
+      if (rebased) {
+        // The base now equals the rebase target; keep the original value until the
+        // onlyWhenBaseMoved check above so post-merge verify still runs on a rebased tree.
+        lease.baseRef = targetHeadBefore;
+        currentLease.baseRef = targetHeadBefore;
+      }
 
       if (!ffOnlyDiverged && !conflictList && options.verify && !skipBaseUnchanged) {
         requiresPostMergeVerify = true;
@@ -786,6 +899,7 @@ export class WorktreeManager {
           branch: lease.branch,
           targetBranch,
           conflicts: ["Target branch has diverged; fast-forward is not possible"],
+          ...rebaseInfo,
           ...(patch ? { patch } : {}),
           ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
           ...(dryRun ? { dryRun: true } : {}),
@@ -801,6 +915,7 @@ export class WorktreeManager {
           branch: lease.branch,
           targetBranch,
           conflicts: conflictList ?? ["Merge conflict detected"],
+          ...rebaseInfo,
           ...(patch ? { patch } : {}),
           ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
           ...(dryRun ? { dryRun: true } : {}),
@@ -819,6 +934,7 @@ export class WorktreeManager {
             `Post-merge verification failed (exit ${postMergeVerifyAttempt?.exitCode ?? 1}): ${options.verify?.command ?? ""}`,
           ],
           ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
+          ...rebaseInfo,
           ...(patch ? { patch } : {}),
           ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
           ...(dryRun ? { dryRun: true } : {}),
@@ -870,6 +986,7 @@ export class WorktreeManager {
             targetBranch,
             conflicts: ["Target HEAD moved during post-merge verification; retry merge against latest HEAD"],
             ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
+            ...rebaseInfo,
             ...(patch ? { patch } : {}),
             ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
           };
@@ -897,6 +1014,7 @@ export class WorktreeManager {
         ...(cleanedUp ? { cleanedUp: true } : {}),
         ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
         ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
+        ...rebaseInfo,
       };
     };
 

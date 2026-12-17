@@ -123,3 +123,49 @@ export function buildUpstreamDagHandoff(
   const body = clipWithSuffix(blocks.join("\n\n"), maxBodyChars);
   return `${HANDOFF_PREFIX}${body}${HANDOFF_SUFFIX}${rawText}`;
 }
+
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim() ? value.trim() : undefined;
+
+const upstreamGitRoot = (entry: DaemonDagUpstreamEntry): string | undefined => {
+  const fromResult = nonEmptyString(asRecord(asRecord(entry.job?.result)?.worktree)?.gitRoot);
+  return fromResult ?? nonEmptyString(entry.fallbackWorktree?.gitRoot);
+};
+
+const upstreamStartPoint = (entry: DaemonDagUpstreamEntry, targetGitRoot: string): string | undefined => {
+  const result = asRecord(entry.job?.result);
+  const wt = asWorktreeMeta(result?.worktree) ?? entry.fallbackWorktree;
+  if (!wt?.branch) return undefined;
+  const gitRoot = upstreamGitRoot(entry);
+  if (gitRoot && gitRoot !== targetGitRoot) return undefined;
+  const merge = asRecord(asRecord(result?.pipeline)?.merge);
+  if (merge?.merged === true) {
+    const sha = nonEmptyString(merge.targetHead) ?? nonEmptyString(merge.commitSha);
+    if (sha) return sha;
+  }
+  return `refs/heads/${wt.branch}`;
+};
+
+/**
+ * Pick the git ref a DAG child's worktree should start from so it builds on the
+ * upstream job's work. Explicit `baseRef` wins; `chainWorktree: false` opts out;
+ * `baseJobId` selects one upstream; otherwise exactly one upstream is chained.
+ */
+export function resolveUpstreamWorktreeStartPoint(input: {
+  job: DaemonFactoryJob;
+  upstreams: readonly DaemonDagUpstreamEntry[];
+  targetGitRoot: string;
+}): string | undefined {
+  const { job, upstreams, targetGitRoot } = input;
+  const payload = job.payload ?? {};
+  const explicit = nonEmptyString(payload.baseRef);
+  if (explicit) return explicit;
+  if (payload.chainWorktree === false) return undefined;
+  const baseJobId = nonEmptyString(payload.baseJobId);
+  const selected = baseJobId
+    ? upstreams.find((entry) => entry.jobId === baseJobId)
+    : upstreams.length === 1
+      ? upstreams[0]
+      : undefined;
+  return selected ? upstreamStartPoint(selected, targetGitRoot) : undefined;
+}

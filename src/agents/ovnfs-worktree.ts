@@ -105,10 +105,11 @@ export const addOvnfsWorktree = async (
     throw new Error(`Branch already exists: ${options.branch}`);
   }
 
+  const startPoint = options.startPoint && options.startPoint !== "HEAD" ? options.startPoint : undefined;
   const parentCheckout = await detectParentOvnfsCheckout(options.gitRoot);
   const args = parentCheckout
     ? ["fork", parentCheckout, "--name", options.checkoutName]
-    : ["new", options.gitRoot, "--name", options.checkoutName, "--rev", options.startPoint ?? "HEAD"];
+    : ["new", options.gitRoot, "--name", options.checkoutName, "--rev", startPoint ?? "HEAD"];
 
   const created = await executeFile("ovnfs", args, {
     cwd: options.gitRoot,
@@ -124,7 +125,10 @@ export const addOvnfsWorktree = async (
   }
 
   try {
-    await executeFile("git", ["checkout", "-qb", options.branch], {
+    const checkoutArgs = parentCheckout && startPoint
+      ? ["checkout", "-qb", options.branch, startPoint]
+      : ["checkout", "-qb", options.branch];
+    await executeFile("git", checkoutArgs, {
       cwd: checkoutPath,
       timeoutMs: OVNFS_TIMEOUT_MS,
     });
@@ -148,6 +152,7 @@ export const preserveOvnfsBranch = async (
   checkoutPath: string,
   branch: string,
   baseRef?: string,
+  opts: { force?: boolean } = {},
 ): Promise<void> => {
   if (!fs.existsSync(path.join(checkoutPath, ".git"))) return;
   const head = await executeFile("git", ["rev-parse", "HEAD"], {
@@ -157,7 +162,12 @@ export const preserveOvnfsBranch = async (
   if (!head || (baseRef && head === baseRef)) return;
   await executeFile(
     "git",
-    ["fetch", "--no-tags", checkoutPath, `refs/heads/${branch}:refs/heads/${branch}`],
+    [
+      "fetch",
+      "--no-tags",
+      checkoutPath,
+      `${opts.force ? "+" : ""}refs/heads/${branch}:refs/heads/${branch}`,
+    ],
     { cwd: gitRoot, timeoutMs: OVNFS_TIMEOUT_MS },
   );
 };

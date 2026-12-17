@@ -357,6 +357,16 @@ const normalizePayload = (params: DaemonFactoryEnqueueParams): Record<string, un
   if (params.injectUpstream !== undefined && payload.injectUpstream === undefined) {
     payload.injectUpstream = params.injectUpstream;
   }
+  if (params.baseRef !== undefined && payload.baseRef === undefined) payload.baseRef = params.baseRef;
+  if (params.baseJobId !== undefined && payload.baseJobId === undefined) payload.baseJobId = params.baseJobId;
+  if (params.chainWorktree !== undefined && payload.chainWorktree === undefined) {
+    payload.chainWorktree = params.chainWorktree;
+  }
+  if (params.fallbackModels !== undefined && payload.fallbackModels === undefined) {
+    payload.fallbackModels = [...params.fallbackModels];
+  }
+  if (params.modelMatch !== undefined && payload.modelMatch === undefined) payload.modelMatch = params.modelMatch;
+  if (params.skills !== undefined && payload.skills === undefined) payload.skills = params.skills;
   return payload;
 };
 
