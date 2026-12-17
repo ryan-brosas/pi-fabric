@@ -7,9 +7,15 @@ import {
   resolveDaemonPaths,
   type DaemonConversationKind,
   type DaemonConversationStatus,
+  type DaemonFactoryActorDefinition,
   type DaemonFactoryDependencyFailurePolicy,
+  type DaemonFactoryJob,
+  type DaemonFactoryJobKind,
   type DaemonFactoryJobStatus,
+  type DaemonFactoryScheduleKind,
 } from "../daemon/protocol.js";
+import type { AgentWorktreeDiffResult, AgentWorktreeMergeResult } from "../agents/worktree-manager.js";
+import { isFabricThinking, THINKING_LEVELS, type FabricThinking } from "../thinking.js";
 import { InteractiveHostClient } from "./host/client.js";
 import { type InteractiveHostStatusSnapshot } from "./host/protocol.js";
 
@@ -61,7 +67,7 @@ function readPostMergeVerify(result: object): PostMergeVerifySummary | undefined
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|schedules|actors|breakers|service|omarchy|widget> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -71,11 +77,13 @@ function daemonUsage(): string {
     "  logs             Show recent daemon log output",
     "  abort <id|--all> Abort a running daemon conversation (or all active runs)",
     "  gc               Prune old terminal conversations, jobs, and legacy state dirs",
-    "  jobs             List or enqueue daemon factory background jobs (jobs [enqueue <prompt>])",
+    "  jobs             List, inspect, or manage factory jobs (jobs [enqueue|get|retry|cancel])",
     "  job-diff <id>    Show diff for a factory job worktree",
     "  job-merge <id>   Merge a completed factory job worktree",
-    "  schedules        List daemon factory schedules",
-    "  actors           List daemon factory durable actors",
+    "  parked           List parked conversation/job worktrees (parked [--all])",
+    "  worktree         Inspect, merge, or clean up a worktree (worktree <diff|merge|cleanup> <id>)",
+    "  schedules        List, upsert, or delete factory schedules (schedules [upsert|delete])",
+    "  actors           List, inspect, upsert, delete, or message actors (actors [get|upsert|delete|ask|tell])",
     "  breakers         List or reset daemon factory circuit breakers (breakers [reset <scopeKey>])",
     "  service          Manage systemd --user unit (<install|uninstall|status>)",
     "  omarchy          Manage Omarchy integration & widget (<status|install-plugin|uninstall-plugin>)",
@@ -83,8 +91,8 @@ function daemonUsage(): string {
     "",
     "Options:",
     "  --json                        Emit JSON output",
-    "  --all                         Abort every active conversation (abort)",
-    "  --dry-run                     Preview GC or service/plugin changes without writing",
+    "  --all                         Abort every active run (abort) or include unparked worktrees (parked)",
+    "  --dry-run                     Preview GC, worktree merge, or service/plugin changes without writing",
     "  --older-than-days <n>         Prune terminal items older than N days (gc, default 30)",
     "  --prune-legacy-dirs           Remove non-v1 sibling directories in state parent (gc)",
     "  --prune-parked-worktrees      Remove parked worktrees on terminal conversations (gc)",
@@ -92,7 +100,21 @@ function daemonUsage(): string {
     "  --depends-on <ids>            Comma-separated or repeatable upstream job IDs (jobs enqueue)",
     "  --on-dep-failure <policy>     DAG failure policy: fail, block, or skip (jobs enqueue)",
     "  --parent-job-id <id>          Parent factory job ID for DAG lineage (jobs enqueue)",
-    "  --pool <name>                 Target factory job pool (jobs enqueue)",
+    "  --cascade                     Retry failed/cancelled downstream dependents too (jobs retry)",
+    "  --pool <name>                 Target factory job pool (jobs enqueue, schedules upsert)",
+    "  --cron <expr>                 Cron trigger expression (schedules upsert)",
+    "  --every <ms>                  Interval trigger in ms (schedules upsert)",
+    "  --at <iso-or-ms>              One-shot trigger ISO timestamp or epoch ms (schedules upsert)",
+    "  --prompt <text>               Prompt payload text (schedules upsert)",
+    "  --task <text>                 Agent task payload text (schedules upsert)",
+    "  --model <spec>                Model spec for actor (actors upsert)",
+    "  --thinking <level>            Thinking level for actor (actors upsert)",
+    "  --system-prompt <text>        Actor system instructions (actors upsert)",
+    "  --topics <csv>                Comma-separated or repeatable actor topics (actors upsert)",
+    "  --timeout-ms <ms>             Actor ask timeout in milliseconds (actors ask)",
+    "  --enabled                     Enable schedule or actor (schedules upsert, actors upsert)",
+    "  --disabled                    Disable schedule or actor (schedules upsert, actors upsert)",
+    "  --data <json>                 JSON payload for actor message (actors ask, actors tell)",
     "  --max-shards <n>              Max shard processes (start, service install)",
     "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start, service install)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
@@ -106,14 +128,15 @@ function daemonUsage(): string {
     "  --unit-dir <dir>              Override systemd --user unit directory (service)",
     "  --target-dir <dir>            Override Omarchy plugin target directory (omarchy)",
     "  --mesh-root <dir>             Override Fabric mesh root for open decision count (widget)",
-    "  --cwd <dir>                   Filter conversations/actors by cwd (ls, actors, widget)",
+    "  --cwd <dir>                   Filter or set working dir (ls, jobs, schedules, actors, widget)",
     "  --kind <session|agent|actor>  Filter conversations by kind (ls)",
     "  --status <status>             Filter conversations or jobs by status (ls, jobs)",
-    "  --strategy <mode>             Merge strategy for job-merge (ff-only, merge, squash)",
-    "  --cleanup                     Remove worktree after successful job-merge",
-    "  --max-chars <n>               Max diff patch chars for job-diff",
-    "  --commit-message <msg>        Commit message override for job-merge",
-    "  --verify <cmd>                Run post-merge verification command (job-merge)",
+    "  --strategy <mode>             Merge strategy for job-merge/worktree merge (ff-only, merge, squash)",
+    "  --cleanup                     Remove worktree after successful merge",
+    "  --delete-branch               Delete worktree branch on merge --cleanup or worktree cleanup",
+    "  --max-chars <n>               Max diff patch chars for job-diff or worktree diff",
+    "  --commit-message <msg>        Commit message override for job-merge or worktree merge",
+    "  --verify <cmd>                Run post-merge verification command (job-merge, worktree merge)",
     "  --limit <n>                   Max rows to list (ls, jobs, default 50)",
     "  --lines <n>                   Log lines to print (logs, default 50)",
     "  --agent-dir <dir>             Override Pi agent directory",
@@ -133,7 +156,21 @@ interface DaemonSubOptions {
   dependsOn: string[];
   onDepFailure?: DaemonFactoryDependencyFailurePolicy;
   parentJobId?: string;
+  cascade: boolean;
+  deleteBranch: boolean;
   pool?: string;
+  cron?: string;
+  every?: number;
+  at?: number;
+  prompt?: string;
+  task?: string;
+  model?: string;
+  thinking?: FabricThinking;
+  systemPrompt?: string;
+  topics: string[];
+  timeoutMs?: number;
+  enabled?: boolean;
+  data?: unknown;
   targetId?: string;
   positionalArgs: string[];
   maxShards?: number;
@@ -164,6 +201,151 @@ interface DaemonSubOptions {
   runtimeDir?: string;
 }
 
+function pushCsvItems(target: string[], raw: string): void {
+  for (const item of raw.split(",")) {
+    const value = item.trim();
+    if (value) target.push(value);
+  }
+}
+
+function parsePositiveMs(raw: string, flag: string): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${flag} value: ${raw} (expected positive milliseconds)`);
+  }
+  return Math.trunc(parsed);
+}
+
+function parseTimestampOrMs(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("Invalid --at value: must be non-empty");
+  if (/^\d+$/.test(trimmed)) {
+    const ms = Number(trimmed);
+    if (!Number.isFinite(ms)) throw new Error(`Invalid --at value: ${raw}`);
+    return Math.trunc(ms);
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) {
+    throw new Error(`Invalid --at value: ${raw} (expected ISO timestamp or epoch ms)`);
+  }
+  return Math.trunc(parsed);
+}
+
+function setEnabledOption(opts: DaemonSubOptions, enabled: boolean): void {
+  if (opts.enabled !== undefined && opts.enabled !== enabled) {
+    throw new Error("Cannot combine --enabled and --disabled");
+  }
+  opts.enabled = enabled;
+}
+
+const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = {
+  "--json": (opts) => { opts.json = true; },
+  "--all": (opts) => { opts.all = true; },
+  "--dry-run": (opts) => { opts.dryRun = true; },
+  "--prune-legacy-dirs": (opts) => { opts.pruneLegacyDirs = true; },
+  "--prune-parked-worktrees": (opts) => { opts.pruneParkedWorktrees = true; },
+  "--prune-closed-breakers": (opts) => { opts.pruneClosedBreakers = true; },
+  "--cascade": (opts) => { opts.cascade = true; },
+  "--delete-branch": (opts) => { opts.deleteBranch = true; },
+  "--enabled": (opts) => setEnabledOption(opts, true),
+  "--disabled": (opts) => setEnabledOption(opts, false),
+  "--no-enable": (opts) => { opts.noEnable = true; },
+  "--no-reload": (opts) => { opts.noReload = true; },
+  "--put-bar": (opts) => { opts.putBar = true; },
+  "--cleanup": (opts) => { opts.cleanup = true; },
+};
+
+const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) => void> = {
+  "--older-than-days": (opts, val) => { opts.olderThanDays = Number.parseFloat(val); },
+  "--depends-on": (opts, val) => pushCsvItems(opts.dependsOn, val),
+  "--on-dep-failure": (opts, val) => {
+    if (val !== "fail" && val !== "block" && val !== "skip") {
+      throw new Error(`Invalid --on-dep-failure value: ${val} (expected fail, block, or skip)`);
+    }
+    opts.onDepFailure = val;
+  },
+  "--parent-job-id": (opts, val) => {
+    const id = val.trim();
+    if (!id) throw new Error("--parent-job-id must be non-empty");
+    opts.parentJobId = id;
+  },
+  "--pool": (opts, val) => {
+    const pool = val.trim();
+    if (!pool) throw new Error("--pool must be non-empty");
+    opts.pool = pool;
+  },
+  "--cron": (opts, val) => {
+    const cron = val.trim();
+    if (!cron) throw new Error("--cron must be non-empty");
+    opts.cron = cron;
+  },
+  "--every": (opts, val) => { opts.every = parsePositiveMs(val, "--every"); },
+  "--at": (opts, val) => { opts.at = parseTimestampOrMs(val); },
+  "--prompt": (opts, val) => { opts.prompt = val; },
+  "--task": (opts, val) => { opts.task = val; },
+  "--model": (opts, val) => {
+    const model = val.trim();
+    if (!model) throw new Error("--model must be non-empty");
+    opts.model = model;
+  },
+  "--thinking": (opts, val) => {
+    if (!isFabricThinking(val)) {
+      throw new Error(`Invalid --thinking value: ${val} (expected ${THINKING_LEVELS.join(", ")})`);
+    }
+    opts.thinking = val;
+  },
+  "--system-prompt": (opts, val) => { opts.systemPrompt = val; },
+  "--topics": (opts, val) => pushCsvItems(opts.topics, val),
+  "--timeout-ms": (opts, val) => { opts.timeoutMs = parsePositiveMs(val, "--timeout-ms"); },
+  "--data": (opts, val) => {
+    try {
+      opts.data = JSON.parse(val);
+    } catch (error) {
+      throw new Error(`Invalid --data JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  },
+  "--max-shards": (opts, val) => { opts.maxShards = Number.parseInt(val, 10); },
+  "--idle-exit-ms": (opts, val) => { opts.idleExitMs = Number.parseInt(val, 10); },
+  "--context-retention-ms": (opts, val) => { opts.contextRetentionMs = Number.parseInt(val, 10); },
+  "--document-retention-ms": (opts, val) => { opts.documentRetentionMs = Number.parseInt(val, 10); },
+  "--bridge-pi-extensions": (opts, val) => {
+    if (val !== "true" && val !== "false") {
+      throw new Error(`Invalid --bridge-pi-extensions value: ${val} (expected true or false)`);
+    }
+    opts.bridgePiExtensions = val === "true";
+  },
+  "--section": (opts, val) => {
+    if (val !== "left" && val !== "center" && val !== "right") {
+      throw new Error(`Invalid --section value: ${val} (expected left, center, or right)`);
+    }
+    opts.section = val;
+  },
+  "--unit-dir": (opts, val) => { opts.unitDir = path.resolve(val); },
+  "--target-dir": (opts, val) => { opts.targetDir = path.resolve(val); },
+  "--mesh-root": (opts, val) => { opts.meshRoot = path.resolve(val); },
+  "--cwd": (opts, val) => { opts.cwd = path.resolve(val); },
+  "--kind": (opts, val) => { opts.kind = val as DaemonConversationKind; },
+  "--status": (opts, val) => { opts.status = val as DaemonConversationStatus; },
+  "--strategy": (opts, val) => {
+    if (val !== "ff-only" && val !== "merge" && val !== "squash") {
+      throw new Error("--strategy must be ff-only, merge, or squash");
+    }
+    opts.strategy = val;
+  },
+  "--max-chars": (opts, val) => { opts.maxChars = Number.parseInt(val, 10); },
+  "--commit-message": (opts, val) => { opts.commitMessage = val; },
+  "--verify": (opts, val) => {
+    const cmd = val.trim();
+    if (!cmd) throw new Error("--verify must be a non-empty command");
+    opts.verify = cmd;
+  },
+  "--limit": (opts, val) => { opts.limit = Number.parseInt(val, 10); },
+  "--lines": (opts, val) => { opts.lines = Number.parseInt(val, 10); },
+  "--agent-dir": (opts, val) => { opts.agentDir = path.resolve(val); },
+  "--state-dir": (opts, val) => { opts.stateDir = path.resolve(val); },
+  "--runtime-dir": (opts, val) => { opts.runtimeDir = path.resolve(val); },
+};
+
 function parseDaemonOptions(argv: string[]): DaemonSubOptions {
   const opts: DaemonSubOptions = {
     json: false,
@@ -173,6 +355,9 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     pruneParkedWorktrees: false,
     pruneClosedBreakers: false,
     dependsOn: [],
+    cascade: false,
+    deleteBranch: false,
+    topics: [],
     positionalArgs: [],
     noEnable: false,
     noReload: false,
@@ -183,178 +368,109 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    const take = (): string => {
+    const boolHandler = BOOLEAN_FLAG_HANDLERS[arg];
+    if (boolHandler) {
+      boolHandler(opts);
+      continue;
+    }
+    const valueHandler = VALUE_FLAG_HANDLERS[arg];
+    if (valueHandler) {
       const next = argv[++i];
       if (next === undefined) throw new Error(`Missing value for ${arg}`);
-      return next;
-    };
-    switch (arg) {
-      case "--json":
-        opts.json = true;
-        break;
-      case "--all":
-        opts.all = true;
-        break;
-      case "--dry-run":
-        opts.dryRun = true;
-        break;
-      case "--older-than-days":
-        opts.olderThanDays = Number.parseFloat(take());
-        break;
-      case "--prune-legacy-dirs":
-        opts.pruneLegacyDirs = true;
-        break;
-      case "--prune-parked-worktrees":
-        opts.pruneParkedWorktrees = true;
-        break;
-      case "--prune-closed-breakers":
-        opts.pruneClosedBreakers = true;
-        break;
-      case "--depends-on": {
-        const raw = take();
-        for (const item of raw.split(",")) {
-          const id = item.trim();
-          if (id) opts.dependsOn.push(id);
-        }
-        break;
-      }
-      case "--on-dep-failure": {
-        const policy = take();
-        if (policy !== "fail" && policy !== "block" && policy !== "skip") {
-          throw new Error(`Invalid --on-dep-failure value: ${policy} (expected fail, block, or skip)`);
-        }
-        opts.onDepFailure = policy;
-        break;
-      }
-      case "--parent-job-id": {
-        const id = take().trim();
-        if (!id) throw new Error("--parent-job-id must be non-empty");
-        opts.parentJobId = id;
-        break;
-      }
-      case "--pool": {
-        const pool = take().trim();
-        if (!pool) throw new Error("--pool must be non-empty");
-        opts.pool = pool;
-        break;
-      }
-      case "--max-shards":
-        opts.maxShards = Number.parseInt(take(), 10);
-        break;
-      case "--idle-exit-ms":
-        opts.idleExitMs = Number.parseInt(take(), 10);
-        break;
-      case "--context-retention-ms":
-        opts.contextRetentionMs = Number.parseInt(take(), 10);
-        break;
-      case "--document-retention-ms":
-        opts.documentRetentionMs = Number.parseInt(take(), 10);
-        break;
-      case "--bridge-pi-extensions": {
-        const val = take();
-        if (val !== "true" && val !== "false") {
-          throw new Error(`Invalid --bridge-pi-extensions value: ${val} (expected true or false)`);
-        }
-        opts.bridgePiExtensions = val === "true";
-        break;
-      }
-      case "--desktop-notifications": {
-        const next = argv[i + 1];
-        if (next === "true" || next === "false") {
-          opts.desktopNotifications = next === "true";
-          i += 1;
-        } else if (!next || next.startsWith("-")) {
-          opts.desktopNotifications = true;
-        } else {
-          throw new Error(`Invalid --desktop-notifications value: ${next} (expected true or false)`);
-        }
-        break;
-      }
-      case "--no-enable":
-        opts.noEnable = true;
-        break;
-      case "--no-reload":
-        opts.noReload = true;
-        break;
-      case "--put-bar":
-        opts.putBar = true;
-        break;
-      case "--section": {
-        const section = take();
-        if (section !== "left" && section !== "center" && section !== "right") {
-          throw new Error(`Invalid --section value: ${section} (expected left, center, or right)`);
-        }
-        opts.section = section;
-        break;
-      }
-      case "--unit-dir":
-        opts.unitDir = path.resolve(take());
-        break;
-      case "--target-dir":
-        opts.targetDir = path.resolve(take());
-        break;
-      case "--mesh-root":
-        opts.meshRoot = path.resolve(take());
-        break;
-      case "--cwd":
-        opts.cwd = path.resolve(take());
-        break;
-      case "--kind":
-        opts.kind = take() as DaemonConversationKind;
-        break;
-      case "--status":
-        opts.status = take() as DaemonConversationStatus;
-        break;
-      case "--strategy": {
-        const strategy = take();
-        if (strategy !== "ff-only" && strategy !== "merge" && strategy !== "squash") {
-          throw new Error("--strategy must be ff-only, merge, or squash");
-        }
-        opts.strategy = strategy;
-        break;
-      }
-      case "--cleanup":
-        opts.cleanup = true;
-        break;
-      case "--max-chars":
-        opts.maxChars = Number.parseInt(take(), 10);
-        break;
-      case "--commit-message":
-        opts.commitMessage = take();
-        break;
-      case "--verify": {
-        const cmd = take().trim();
-        if (!cmd) throw new Error("--verify must be a non-empty command");
-        opts.verify = cmd;
-        break;
-      }
-      case "--limit":
-        opts.limit = Number.parseInt(take(), 10);
-        break;
-      case "--lines":
-        opts.lines = Number.parseInt(take(), 10);
-        break;
-      case "--agent-dir":
-        opts.agentDir = path.resolve(take());
-        break;
-      case "--state-dir":
-        opts.stateDir = path.resolve(take());
-        break;
-      case "--runtime-dir":
-        opts.runtimeDir = path.resolve(take());
-        break;
-      default:
-        if (!arg.startsWith("-")) {
-          if (opts.targetId === undefined) {
-            opts.targetId = arg;
-          }
-          opts.positionalArgs.push(arg);
-          break;
-        }
-        throw new Error(`Unknown daemon option: ${arg}`);
+      valueHandler(opts, next);
+      continue;
     }
+    if (arg === "--desktop-notifications") {
+      const next = argv[i + 1];
+      if (next === "true" || next === "false") {
+        opts.desktopNotifications = next === "true";
+        i += 1;
+      } else if (!next || next.startsWith("-")) {
+        opts.desktopNotifications = true;
+      } else {
+        throw new Error(`Invalid --desktop-notifications value: ${next} (expected true or false)`);
+      }
+      continue;
+    }
+    if (!arg.startsWith("-")) {
+      if (opts.targetId === undefined) {
+        opts.targetId = arg;
+      }
+      opts.positionalArgs.push(arg);
+      continue;
+    }
+    throw new Error(`Unknown daemon option: ${arg}`);
   }
   return opts;
+}
+
+type DaemonPathOpts = { agentDir?: string; stateDir?: string; runtimeDir?: string };
+
+async function connectExistingOrFail(
+  opts: { json: boolean },
+  pathOpts: DaemonPathOpts,
+): Promise<FabricDaemonClient | undefined> {
+  const client = await FabricDaemonClient.connectExisting(pathOpts);
+  if (client) return client;
+  if (opts.json) process.stdout.write(`${JSON.stringify({ running: false })}\n`);
+  else process.stderr.write("pi-fabric daemon is not running.\n");
+  return undefined;
+}
+
+async function connectExistingOrEmptyList(
+  opts: { json: boolean },
+  pathOpts: DaemonPathOpts,
+): Promise<FabricDaemonClient | undefined> {
+  const client = await FabricDaemonClient.connectExisting(pathOpts);
+  if (client) return client;
+  if (opts.json) process.stdout.write("[]\n");
+  else process.stdout.write("pi-fabric daemon is not running.\n");
+  return undefined;
+}
+
+function writeWorktreeDiff(result: AgentWorktreeDiffResult, json: boolean): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return 0;
+  }
+  const files = result.changedFiles.length > 0 ? result.changedFiles.join(", ") : "none";
+  process.stdout.write(
+    `${result.branch ?? "(detached)"} (${result.baseRef ?? "HEAD"}): files=${files}` +
+      (result.stat ? `\n${result.stat.trim()}` : "") +
+      `\n${result.patch || "(no diff)"}\n`,
+  );
+  return 0;
+}
+
+function writeWorktreeMerge(
+  result: AgentWorktreeMergeResult,
+  opts: { json: boolean; verify?: string },
+): number {
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.merged ? 0 : 1;
+  }
+  const postVerify = readPostMergeVerify(result);
+  if (result.merged) {
+    const verifyNote = postVerify?.passed === true
+      ? ` [verified: ${postVerify.command ?? "ok"}]`
+      : "";
+    process.stdout.write(`Merged ${result.branch} -> ${result.targetBranch} (${result.strategy})${verifyNote}\n`);
+    return 0;
+  }
+  const parkReason: string | undefined = result.parkReason;
+  const reason = result.parked ? `parked (${parkReason ?? "blocked"})` : "not merged";
+  const conflicts = result.conflicts?.length ? `: ${result.conflicts.join(", ")}` : "";
+  process.stdout.write(`${result.branch} -> ${result.targetBranch} ${reason}${conflicts}\n`);
+  if (parkReason === "post_merge_verify_failed" || postVerify?.passed === false) {
+    const cmd = postVerify?.command ?? opts.verify ?? "(unknown)";
+    const exitPart = postVerify?.exitCode !== undefined ? ` (exit ${postVerify.exitCode})` : "";
+    process.stdout.write(`post-merge verify failed: ${cmd}${exitPart}\n`);
+    if (postVerify?.outputTail) {
+      process.stdout.write(`${postVerify.outputTail.trimEnd()}\n`);
+    }
+  }
+  return 1;
 }
 
 async function runDaemonBreakersCli(
@@ -428,57 +544,133 @@ async function runDaemonBreakersCli(
   }
 }
 
+function printJobHuman(job: DaemonFactoryJob): void {
+  const lines = [
+    `Job: ${job.id}`,
+    `  Kind:      ${job.kind}`,
+    `  Status:    ${job.status}`,
+    `  Pool:      ${job.pool}`,
+    `  Attempts:  ${job.attempts}/${job.maxAttempts}`,
+    `  Cwd:       ${job.cwd}`,
+  ];
+  if (job.conversationId) lines.push(`  Conv:      ${job.conversationId}`);
+  if (job.parentJobId) lines.push(`  Parent:    ${job.parentJobId}`);
+  if (job.dependsOn?.length) lines.push(`  DependsOn: ${job.dependsOn.join(", ")}`);
+  if (job.onDependencyFailure) lines.push(`  OnDepFail: ${job.onDependencyFailure}`);
+  if (job.error) lines.push(`  Error:     ${job.error}`);
+  if (job.result !== undefined) lines.push(`  Result:    ${typeof job.result === "string" ? job.result : JSON.stringify(job.result)}`);
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const prompt = opts.positionalArgs.slice(1).join(" ").trim();
+  if (!prompt) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--json]\n",
+    );
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const job = await client.factoryEnqueueJob({
+      kind: "prompt",
+      prompt,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.pool ? { pool: opts.pool } : {}),
+      ...(opts.dependsOn.length > 0 ? { dependsOn: opts.dependsOn } : {}),
+      ...(opts.onDepFailure ? { onDependencyFailure: opts.onDepFailure } : {}),
+      ...(opts.parentJobId ? { parentJobId: opts.parentJobId } : {}),
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
+    } else {
+      const depsPart = job.dependsOn?.length ? ` dependsOn=${job.dependsOn.join(",")}` : "";
+      process.stdout.write(`Enqueued job ${job.id} (status=${job.status}, pool=${job.pool}${depsPart})\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runJobsGet(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon jobs get <id> [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const job = await client.factoryGetJob(id);
+    if (!job) throw new Error(`Factory job not found: ${id}`);
+    if (opts.json) process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
+    else printJobHuman(job);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runJobsRetry(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon jobs retry <id> [--cascade] [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const result = await client.factoryRetryJob(id, opts.cascade ? { cascade: true } : undefined);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      const descPart = result.retriedDescendants?.length
+        ? ` retriedDescendants=${result.retriedDescendants.join(",")}`
+        : "";
+      process.stdout.write(`Retried job ${result.id} (status=${result.status}, pool=${result.pool}${descPart})\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runJobsCancel(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon jobs cancel <id> [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const job = await client.factoryCancelJob(id);
+    if (opts.json) process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
+    else process.stdout.write(`Cancelled job ${job.id} (status=${job.status}, pool=${job.pool})\n`);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
 async function runDaemonJobsCli(
   opts: DaemonSubOptions,
-  pathOpts: { agentDir?: string; stateDir?: string; runtimeDir?: string },
+  pathOpts: DaemonPathOpts,
 ): Promise<number> {
   const action = opts.positionalArgs[0];
-  if (action === "enqueue") {
-    const prompt = opts.positionalArgs.slice(1).join(" ").trim();
-    if (!prompt) {
-      process.stderr.write(
-        "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--json]\n",
-      );
-      return 2;
-    }
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      if (opts.json) process.stdout.write(`${JSON.stringify({ running: false })}\n`);
-      else process.stderr.write("pi-fabric daemon is not running.\n");
-      return 1;
-    }
-    try {
-      const job = await client.factoryEnqueueJob({
-        kind: "prompt",
-        prompt,
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        ...(opts.pool ? { pool: opts.pool } : {}),
-        ...(opts.dependsOn.length > 0 ? { dependsOn: opts.dependsOn } : {}),
-        ...(opts.onDepFailure ? { onDependencyFailure: opts.onDepFailure } : {}),
-        ...(opts.parentJobId ? { parentJobId: opts.parentJobId } : {}),
-      });
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
-      } else {
-        const depsPart = job.dependsOn?.length ? ` dependsOn=${job.dependsOn.join(",")}` : "";
-        process.stdout.write(`Enqueued job ${job.id} (status=${job.status}, pool=${job.pool}${depsPart})\n`);
-      }
-      return 0;
-    } finally {
-      client.close();
-    }
-  }
+  if (action === "enqueue") return runJobsEnqueue(opts, pathOpts);
+  if (action === "get") return runJobsGet(opts, pathOpts);
+  if (action === "retry") return runJobsRetry(opts, pathOpts);
+  if (action === "cancel") return runJobsCancel(opts, pathOpts);
   if (action !== undefined) {
-    process.stderr.write(`pi-fabric daemon jobs: unknown action ${JSON.stringify(action)} (expected enqueue <prompt>)\n`);
+    process.stderr.write(`pi-fabric daemon jobs: unknown action ${JSON.stringify(action)} (expected enqueue|get|retry|cancel)\n`);
     return 2;
   }
 
-  const client = await FabricDaemonClient.connectExisting(pathOpts);
-  if (!client) {
-    if (opts.json) process.stdout.write("[]\n");
-    else process.stdout.write("pi-fabric daemon is not running.\n");
-    return 0;
-  }
+  const client = await connectExistingOrEmptyList(opts, pathOpts);
+  if (!client) return 0;
   try {
     const { jobs } = await client.factoryListJobs({
       ...(opts.status ? { status: opts.status as DaemonFactoryJobStatus } : {}),
@@ -501,6 +693,421 @@ async function runDaemonJobsCli(
   } finally {
     client.close();
   }
+}
+
+function resolveScheduleTrigger(opts: DaemonSubOptions): {
+  kind: DaemonFactoryScheduleKind;
+  cronExpr?: string;
+  intervalMs?: number;
+  runAt?: number;
+} {
+  const count =
+    (opts.cron !== undefined ? 1 : 0) +
+    (opts.every !== undefined ? 1 : 0) +
+    (opts.at !== undefined ? 1 : 0);
+  if (count !== 1) {
+    throw new Error("schedules upsert requires exactly one of --cron, --every, or --at");
+  }
+  if (opts.cron !== undefined) return { kind: "cron", cronExpr: opts.cron };
+  if (opts.every !== undefined) return { kind: "interval", intervalMs: opts.every };
+  if (opts.at !== undefined) return { kind: "once", runAt: opts.at };
+  throw new Error("schedules upsert requires exactly one of --cron, --every, or --at");
+}
+
+function resolveSchedulePayload(opts: DaemonSubOptions): {
+  jobKind: DaemonFactoryJobKind;
+  payload: Record<string, unknown>;
+} {
+  if (opts.prompt !== undefined && opts.task !== undefined) {
+    throw new Error("schedules upsert accepts either --prompt or --task, not both");
+  }
+  if (opts.prompt !== undefined) {
+    const prompt = opts.prompt.trim();
+    if (!prompt) throw new Error("schedules upsert requires a non-empty --prompt");
+    return { jobKind: "prompt", payload: { prompt } };
+  }
+  if (opts.task !== undefined) {
+    const task = opts.task.trim();
+    if (!task) throw new Error("schedules upsert requires a non-empty --task");
+    return { jobKind: "agent", payload: { task } };
+  }
+  throw new Error("schedules upsert requires non-empty --prompt or --task");
+}
+
+async function runSchedulesUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon schedules upsert <id> (--cron <expr> | --every <ms> | --at <iso-or-ms>) (--prompt <text> | --task <text>) [--pool <p>] [--cwd <dir>] [--enabled|--disabled] [--json]\n",
+    );
+    return 2;
+  }
+  const trigger = resolveScheduleTrigger(opts);
+  const { jobKind, payload } = resolveSchedulePayload(opts);
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const schedule = await client.factoryUpsertSchedule({
+      id,
+      name: id,
+      ...trigger,
+      jobKind,
+      payload,
+      ...(opts.pool ? { pool: opts.pool } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(schedule, null, 2)}\n`);
+    } else {
+      const triggerText = schedule.cronExpr ?? (schedule.intervalMs ? `${schedule.intervalMs}ms` : String(schedule.runAt ?? "-"));
+      process.stdout.write(
+        `Upserted schedule ${schedule.id} (kind=${schedule.kind}, trigger=${triggerText}, enabled=${schedule.enabled}, pool=${schedule.pool})\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runSchedulesDelete(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon schedules delete <id> [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const result = await client.factoryDeleteSchedule(id);
+    if (opts.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else process.stdout.write(result.deleted ? `Deleted schedule ${id}.\n` : `Schedule not found: ${id}.\n`);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDaemonSchedulesCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "upsert") return runSchedulesUpsert(opts, pathOpts);
+  if (action === "delete") return runSchedulesDelete(opts, pathOpts);
+  if (action !== undefined) {
+    process.stderr.write(`pi-fabric daemon schedules: unknown action ${JSON.stringify(action)} (expected upsert|delete)\n`);
+    return 2;
+  }
+
+  const client = await connectExistingOrEmptyList(opts, pathOpts);
+  if (!client) return 0;
+  try {
+    const { schedules } = await client.factoryListSchedules();
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(schedules, null, 2)}\n`);
+      return 0;
+    }
+    if (schedules.length === 0) {
+      process.stdout.write("No factory schedules found.\n");
+      return 0;
+    }
+    for (const sched of schedules) {
+      const trigger = sched.cronExpr ?? (sched.intervalMs ? `${sched.intervalMs}ms` : String(sched.runAt ?? "-"));
+      process.stdout.write(
+        `${sched.id.padEnd(20)} ${sched.kind.padEnd(9)} ${sched.enabled ? "enabled " : "disabled"} trigger=${trigger} name=${sched.name}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runActorsGet(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const idOrName = opts.positionalArgs[1]?.trim();
+  if (!idOrName || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon actors get <id-or-name> [--cwd <dir>] [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const actor = await client.factoryGetActor(idOrName, opts.cwd);
+    if (!actor) throw new Error(`Factory actor not found: ${idOrName}`);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(actor, null, 2)}\n`);
+    } else {
+      const lines = [
+        `Actor: ${actor.name} (${actor.id})`,
+        `  Status:  ${actor.status} (${actor.enabled ? "enabled" : "disabled"})`,
+        `  Cwd:     ${actor.cwd}`,
+        `  Topics:  ${(actor.definition.topics ?? []).join(", ") || "-"}`,
+      ];
+      if (actor.definition.model) lines.push(`  Model:   ${actor.definition.model}`);
+      if (actor.definition.thinking) lines.push(`  Think:   ${actor.definition.thinking}`);
+      if (actor.lastError) lines.push(`  Error:   ${actor.lastError}`);
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runActorsUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const name = opts.positionalArgs[1]?.trim();
+  if (!name || opts.positionalArgs.length > 2) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon actors upsert <name> --system-prompt <p> [--cwd <dir>] [--model <m>] [--thinking <t>] [--topics <csv>] [--enabled|--disabled] [--json]\n",
+    );
+    return 2;
+  }
+  const instructions = opts.systemPrompt?.trim();
+  if (!instructions) {
+    throw new Error("actors upsert requires non-empty --system-prompt <text>");
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const definition: DaemonFactoryActorDefinition = {
+      instructions,
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.thinking ? { thinking: opts.thinking } : {}),
+      ...(opts.topics.length > 0 ? { topics: opts.topics } : {}),
+    };
+    const actor = await client.factoryUpsertActor({
+      name,
+      cwd: opts.cwd ?? process.cwd(),
+      definition,
+      ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(actor, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Upserted actor ${actor.id} (name=${actor.name}, enabled=${actor.enabled}, cwd=${actor.cwd})\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runActorsDelete(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const idOrName = opts.positionalArgs[1]?.trim();
+  if (!idOrName || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon actors delete <id-or-name> [--cwd <dir>] [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const result = await client.factoryDeleteActor(idOrName, opts.cwd);
+    if (opts.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else process.stdout.write(result.deleted ? `Deleted actor ${idOrName}.\n` : `Actor not found: ${idOrName}.\n`);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runActorsMessage(
+  mode: "ask" | "tell",
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const idOrName = opts.positionalArgs[1]?.trim();
+  const message = opts.positionalArgs.slice(2).join(" ").trim();
+  if (!idOrName || !message) {
+    const extra = mode === "ask" ? " [--timeout-ms <ms>]" : "";
+    process.stderr.write(
+      `Usage: pi-fabric daemon actors ${mode} <id-or-name> <message...> [--cwd <dir>]${extra} [--data <json>] [--json]\n`,
+    );
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    if (mode === "ask") {
+      const res = await client.factoryAskActor(idOrName, message, opts.data, opts.timeoutMs, opts.cwd);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        const text = typeof res.result === "string" ? res.result : JSON.stringify(res.result, null, 2);
+        process.stdout.write(`${text}\n`);
+      }
+      return 0;
+    }
+    const res = await client.factoryTellActor(idOrName, message, opts.data, opts.cwd);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Enqueued turn for actor ${res.actor.name} (${res.actor.id}): job=${res.job.id} status=${res.job.status}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDaemonActorsCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "get") return runActorsGet(opts, pathOpts);
+  if (action === "upsert") return runActorsUpsert(opts, pathOpts);
+  if (action === "delete") return runActorsDelete(opts, pathOpts);
+  if (action === "ask" || action === "tell") return runActorsMessage(action, opts, pathOpts);
+  if (action !== undefined) {
+    process.stderr.write(`pi-fabric daemon actors: unknown action ${JSON.stringify(action)} (expected get|upsert|delete|ask|tell)\n`);
+    return 2;
+  }
+
+  const client = await connectExistingOrEmptyList(opts, pathOpts);
+  if (!client) return 0;
+  try {
+    const { actors } = await client.factoryListActors(opts.cwd);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(actors, null, 2)}\n`);
+      return 0;
+    }
+    if (actors.length === 0) {
+      process.stdout.write("No factory actors found.\n");
+      return 0;
+    }
+    for (const actor of actors) {
+      process.stdout.write(
+        `${actor.id.padEnd(20)} ${actor.status.padEnd(8)} ${actor.enabled ? "enabled " : "disabled"} topics=${(actor.definition.topics ?? []).join(",") || "-"} name=${actor.name} cwd=${actor.cwd}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDaemonParkedCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  if (opts.positionalArgs.length > 0) {
+    process.stderr.write("Usage: pi-fabric daemon parked [--all] [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrEmptyList(opts, pathOpts);
+  if (!client) return 0;
+  try {
+    const { worktrees } = await client.factoryListParkedWorktrees(opts.all ? { includeUnparked: true } : {});
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(worktrees, null, 2)}\n`);
+      return 0;
+    }
+    if (worktrees.length === 0) {
+      process.stdout.write("No parked worktrees found.\n");
+      return 0;
+    }
+    for (const item of worktrees) {
+      const wt = item.worktree;
+      const parts = [
+        item.conversationId,
+        ...(item.jobId ? [`job=${item.jobId}`] : []),
+        `reason=${wt.parkReason ?? "-"}`,
+        `branch=${wt.branch}`,
+        `base=${wt.baseRef ?? "-"}`,
+        ...(wt.parkedAt !== undefined ? [`parkedAt=${new Date(wt.parkedAt).toISOString()}`] : []),
+        `path=${wt.path}`,
+        ...(!item.existsOnDisk ? ["[missing]"] : []),
+      ];
+      process.stdout.write(`${parts.join(" ")}\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runWorktreeDiff(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon worktree diff <conversationId> [--max-chars <n>] [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const result = await client.diffConversation(
+      id,
+      opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {},
+    );
+    return writeWorktreeDiff(result, opts.json);
+  } finally {
+    client.close();
+  }
+}
+
+async function runWorktreeMerge(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon worktree merge <conversationId> [--strategy <ff-only|merge|squash>] [--cleanup] [--delete-branch] [--dry-run] [--commit-message <msg>] [--verify <cmd>] [--json]\n",
+    );
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const result = await client.mergeConversation(id, {
+      autoCommit: true,
+      parkOnDirtyParent: true,
+      ...(opts.strategy ? { strategy: opts.strategy } : {}),
+      ...(opts.cleanup ? { cleanup: true } : {}),
+      ...(opts.deleteBranch ? { deleteBranch: true } : {}),
+      ...(opts.dryRun ? { dryRun: true } : {}),
+      ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
+      ...(opts.verify ? { verify: opts.verify } : {}),
+    });
+    return writeWorktreeMerge(result, opts);
+  } finally {
+    client.close();
+  }
+}
+
+async function runWorktreeCleanup(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write("Usage: pi-fabric daemon worktree cleanup <conversationId> [--delete-branch] [--json]\n");
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const result = await client.cleanupConversationWorktree(id, opts.deleteBranch);
+    if (opts.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else process.stdout.write(result.cleanedUp ? `Cleaned up worktree for ${id}.\n` : `No worktree found for ${id}.\n`);
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDaemonWorktreeCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "diff") return runWorktreeDiff(opts, pathOpts);
+  if (action === "merge") return runWorktreeMerge(opts, pathOpts);
+  if (action === "cleanup") return runWorktreeCleanup(opts, pathOpts);
+  process.stderr.write(
+    "Usage: pi-fabric daemon worktree <diff|merge|cleanup> <conversationId> [options]\n",
+  );
+  return 2;
 }
 
 async function runDaemonWidgetCli(
@@ -776,6 +1383,13 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         lines.push(
           `  Factory:        jobs=${f.activeJobs}/${f.maxConcurrent} active (${f.totalJobs} total${waitingDepsPart}), schedules=${f.enabledSchedules}/${f.schedules}, actors=${f.enabledActors}/${f.actors}, pins=${f.pins}${breakerPart}${spendPart}${parkedPart}`,
         );
+        if (f.rssBackpressure) {
+          const rssMib = f.rssBytes !== undefined ? `${(f.rssBytes / (1024 * 1024)).toFixed(1)} MiB` : "unknown";
+          const limitMib = f.rssLimitBytes !== undefined ? `${(f.rssLimitBytes / (1024 * 1024)).toFixed(1)} MiB` : "unknown";
+          lines.push(
+            `  WARNING:        RSS backpressure active (${rssMib} / ${limitMib} limit); new factory jobs paused`,
+          );
+        }
       }
       const uiLines = formatUiHostLines();
       if (uiLines.length > 0) {
@@ -922,27 +1536,14 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
 
   if (sub === "job-diff") {
     if (!opts.targetId) throw new Error("daemon job-diff requires <jobId>");
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      process.stderr.write("pi-fabric daemon is not running.\n");
-      return 1;
-    }
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
     try {
       const result = await client.factoryDiffJob(
         opts.targetId,
         opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {},
       );
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-        return 0;
-      }
-      const files = result.changedFiles.length > 0 ? result.changedFiles.join(", ") : "none";
-      process.stdout.write(
-        `${result.branch ?? "(detached)"} (${result.baseRef ?? "HEAD"}): files=${files}` +
-          (result.stat ? `\n${result.stat.trim()}` : "") +
-          `\n${result.patch || "(no diff)"}\n`,
-      );
-      return 0;
+      return writeWorktreeDiff(result, opts.json);
     } finally {
       client.close();
     }
@@ -950,106 +1551,39 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
 
   if (sub === "job-merge") {
     if (!opts.targetId) throw new Error("daemon job-merge requires <jobId>");
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      process.stderr.write("pi-fabric daemon is not running.\n");
-      return 1;
-    }
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
     try {
       const result = await client.factoryMergeJob(opts.targetId, {
         autoCommit: true,
         parkOnDirtyParent: true,
         ...(opts.strategy ? { strategy: opts.strategy } : {}),
         ...(opts.cleanup ? { cleanup: true } : {}),
+        ...(opts.deleteBranch ? { deleteBranch: true } : {}),
         ...(opts.dryRun ? { dryRun: true } : {}),
         ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
         ...(opts.verify ? { verify: opts.verify } : {}),
       });
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-        return result.merged ? 0 : 1;
-      }
-      const postVerify = readPostMergeVerify(result);
-      if (result.merged) {
-        const verifyNote = postVerify?.passed === true
-          ? ` [verified: ${postVerify.command ?? "ok"}]`
-          : "";
-        process.stdout.write(`Merged ${result.branch} -> ${result.targetBranch} (${result.strategy})${verifyNote}\n`);
-        return 0;
-      }
-      const parkReason: string | undefined = result.parkReason;
-      const reason = result.parked ? `parked (${parkReason ?? "blocked"})` : "not merged";
-      const conflicts = result.conflicts?.length ? `: ${result.conflicts.join(", ")}` : "";
-      process.stdout.write(`${result.branch} -> ${result.targetBranch} ${reason}${conflicts}\n`);
-      if (parkReason === "post_merge_verify_failed" || postVerify?.passed === false) {
-        const cmd = postVerify?.command ?? opts.verify ?? "(unknown)";
-        const exitPart = postVerify?.exitCode !== undefined ? ` (exit ${postVerify.exitCode})` : "";
-        process.stdout.write(`post-merge verify failed: ${cmd}${exitPart}\n`);
-        if (postVerify?.outputTail) {
-          process.stdout.write(`${postVerify.outputTail.trimEnd()}\n`);
-        }
-      }
-      return 1;
+      return writeWorktreeMerge(result, opts);
     } finally {
       client.close();
     }
+  }
+
+  if (sub === "parked") {
+    return runDaemonParkedCli(opts, pathOpts);
+  }
+
+  if (sub === "worktree") {
+    return runDaemonWorktreeCli(opts, pathOpts);
   }
 
   if (sub === "schedules") {
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      if (opts.json) process.stdout.write("[]\n");
-      else process.stdout.write("pi-fabric daemon is not running.\n");
-      return 0;
-    }
-    try {
-      const { schedules } = await client.factoryListSchedules();
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(schedules, null, 2)}\n`);
-        return 0;
-      }
-      if (schedules.length === 0) {
-        process.stdout.write("No factory schedules found.\n");
-        return 0;
-      }
-      for (const sched of schedules) {
-        const trigger = sched.cronExpr ?? (sched.intervalMs ? `${sched.intervalMs}ms` : String(sched.runAt ?? "-"));
-        process.stdout.write(
-          `${sched.id.padEnd(20)} ${sched.kind.padEnd(9)} ${sched.enabled ? "enabled " : "disabled"} trigger=${trigger} name=${sched.name}\n`,
-        );
-      }
-      return 0;
-    } finally {
-      client.close();
-    }
+    return runDaemonSchedulesCli(opts, pathOpts);
   }
 
   if (sub === "actors") {
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      if (opts.json) process.stdout.write("[]\n");
-      else process.stdout.write("pi-fabric daemon is not running.\n");
-      return 0;
-    }
-    try {
-      const { actors } = await client.factoryListActors(opts.cwd);
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(actors, null, 2)}\n`);
-        return 0;
-      }
-      if (actors.length === 0) {
-        process.stdout.write("No factory actors found.\n");
-        return 0;
-      }
-      for (const actor of actors) {
-        process.stdout.write(
-          `${actor.id.padEnd(20)} ${actor.status.padEnd(8)} ${actor.enabled ? "enabled " : "disabled"} topics=${(actor.definition.topics ?? []).join(",") || "-"} name=${actor.name} cwd=${actor.cwd}\n`,
-        );
-      }
-      return 0;
-    } finally {
-      client.close();
-    }
+    return runDaemonActorsCli(opts, pathOpts);
   }
 
   if (sub === "breakers") {
