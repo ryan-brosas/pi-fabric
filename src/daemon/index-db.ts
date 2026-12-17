@@ -272,6 +272,25 @@ export class DaemonIndexDb {
     return row ? rowToSummary(row) : undefined;
   }
 
+  listTerminalWithWorktrees(options: { maxAgeMs?: number; now?: number } = {}): DaemonConversationSummary[] {
+    const maxAgeMs = options.maxAgeMs;
+    const now = options.now ?? Date.now();
+    if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ? ORDER BY updated_at ASC`,
+        )
+        .all(now - maxAgeMs) as unknown as ConversationRow[];
+      return rows.map(rowToSummary);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND status IN ${TERMINAL_STATUSES_SQL} ORDER BY updated_at ASC`,
+      )
+      .all() as unknown as ConversationRow[];
+    return rows.map(rowToSummary);
+  }
+
   list(params: DaemonListConversationsParams = {}): DaemonConversationSummary[] {
     const clauses: string[] = [];
     const values: Array<string | number> = [];
