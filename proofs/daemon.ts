@@ -10,6 +10,7 @@
 //   - daemonMergeAutoRebaseDecision: worktree auto-rebase pre-step before the merge queue
 //   - daemonCircuitBreakerStep: Closed/HalfOpen/Open factory breaker statechart
 //   - daemonRssBackpressureStep: RSS backpressure hysteresis (high/low watermark)
+//   - daemonFactoryHealerDecision: self-healing dispatch & escalation budget policy
 //
 // Each law restates its requirement apart from the rule body. Broken variants
 // must be refuted with a concrete counterexample (stuck: 'sat').
@@ -83,6 +84,21 @@ export const BREAKER_STEP_ACTIONS = [
   "AllowHalfOpenProbe",
   "Close",
 ] as const;
+export const FACTORY_HEALER_TRIGGERS = [
+  "DirtyParent",
+  "Diverged",
+  "Conflicts",
+  "PostMergeVerifyFailed",
+  "DeadLetterTransient",
+  "DeadLetterCode",
+] as const;
+export const FACTORY_HEALER_ACTIONS = [
+  "RetryDeterministic",
+  "EnqueueLlmHeal",
+  "EscalateDecision",
+  "DeferBreakerOpen",
+  "SuppressRecursive",
+] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -130,6 +146,13 @@ const [
   CBS_ALLOW_HALF_OPEN_PROBE,
   CBS_CLOSE,
 ] = [0, 1, 2, 3, 4, 5, 6, 7];
+const [
+  FHA_RETRY_DETERMINISTIC,
+  FHA_ENQUEUE_LLM_HEAL,
+  FHA_ESCALATE_DECISION,
+  FHA_DEFER_BREAKER_OPEN,
+  FHA_SUPPRESS_RECURSIVE,
+] = [0, 1, 2, 3, 4];
 
 export type DaemonBug =
   // Eligibility
@@ -231,7 +254,13 @@ export type DaemonBug =
   // RSS backpressure hysteresis
   | "rss flaps inside band"
   | "rss never releases"
-  | "rss ignores high watermark";
+  | "rss ignores high watermark"
+  // Factory self-healer policy
+  | "healer allows recursive heal"
+  | "healer ignores open breaker"
+  | "healer uses llm on dirty parent"
+  | "healer exceeds maxLlmAttempts"
+  | "healer ignores allowLlmHeal false";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -1349,7 +1378,54 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
       return { nextActive, changed };
     });
 
-  // 16. Factory circuit breaker lifecycle statechart.
+  // 16. Factory self-healer bounded dispatch and escalation policy.
+  const factoryHealerDecision = fun("daemon factory healer decision")
+    .inputs({
+      trigger: oneOf(...FACTORY_HEALER_TRIGGERS),
+      isHealerJob: bool,
+      deterministicAttempts: nat,
+      maxDeterministicAttempts: nat,
+      llmAttempts: nat,
+      maxLlmAttempts: nat,
+      breakerOpen: bool,
+      allowLlmHeal: bool,
+    })
+    .returns((e) => {
+      const recursive = bug === "healer allows recursive heal" ? no : e.isHealerJob;
+      const breakerBlocked = bug === "healer ignores open breaker" ? no : e.breakerOpen;
+      const detRoom = e.deterministicAttempts.lt(e.maxDeterministicAttempts);
+      const llmRoom =
+        bug === "healer exceeds maxLlmAttempts"
+          ? e.llmAttempts.atMost(e.maxLlmAttempts)
+          : e.llmAttempts.lt(e.maxLlmAttempts);
+      const llmPermitted = bug === "healer ignores allowLlmHeal false" ? yes : e.allowLlmHeal;
+      const canLlmHeal = llmPermitted.and(llmRoom);
+      const isDetOnly = e.trigger.is("DirtyParent").or(e.trigger.is("DeadLetterTransient"));
+      const isDiverged = e.trigger.is("Diverged");
+      const dirtyBugLlm = bug === "healer uses llm on dirty parent" ? e.trigger.is("DirtyParent").and(canLlmHeal) : no;
+
+      const action = when(
+        recursive,
+        FHA_SUPPRESS_RECURSIVE,
+        when(
+          breakerBlocked,
+          FHA_DEFER_BREAKER_OPEN,
+          when(
+            isDetOnly,
+            when(detRoom, FHA_RETRY_DETERMINISTIC, when(dirtyBugLlm, FHA_ENQUEUE_LLM_HEAL, FHA_ESCALATE_DECISION)),
+            when(
+              isDiverged,
+              when(detRoom, FHA_RETRY_DETERMINISTIC, when(canLlmHeal, FHA_ENQUEUE_LLM_HEAL, FHA_ESCALATE_DECISION)),
+              when(canLlmHeal, FHA_ENQUEUE_LLM_HEAL, FHA_ESCALATE_DECISION),
+            ),
+          ),
+        ),
+      );
+      const usesLlm = action.eq(FHA_ENQUEUE_LLM_HEAL);
+      return { action, usesLlm };
+    });
+
+  // 17. Factory circuit breaker lifecycle statechart.
   const breakerC = circuitBreakerChart(bug);
   const breakerRule = breakerC.rule;
   const onBreaker = (name: (typeof BREAKER_EVENTS)[number]) => ({ event }: any) => event.is(name);
@@ -2650,6 +2726,78 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonFactoryHealerDecision",
+      fun: factoryHealerDecision,
+      decisions: [
+        factoryHealerDecision.law(
+          "healer_recursive_always_suppressed: healer-origin jobs never re-trigger healing or invoke an LLM",
+          (e) => e.isHealerJob,
+          (o) => o.action.eq(FHA_SUPPRESS_RECURSIVE).and(o.usesLlm.not()),
+        ),
+        factoryHealerDecision.law(
+          "healer_open_breaker_defers: non-recursive triggers defer without LLM calls while a breaker is open",
+          (e) => all(e.isHealerJob.not(), e.breakerOpen),
+          (o) => o.action.eq(FHA_DEFER_BREAKER_OPEN).and(o.usesLlm.not()),
+        ),
+        factoryHealerDecision.law(
+          "healer_dirty_and_transient_never_use_llm: dirty-parent and transient dead-letter triggers never dispatch LLM heals",
+          (e) => e.trigger.is("DirtyParent").or(e.trigger.is("DeadLetterTransient")),
+          (o) => o.usesLlm.not(),
+        ),
+        factoryHealerDecision.law(
+          "healer_dirty_and_transient_retry_then_escalate: eligible dirty-parent and transient triggers retry deterministically up to cap then escalate",
+          (e) => all(e.isHealerJob.not(), e.breakerOpen.not(), e.trigger.is("DirtyParent").or(e.trigger.is("DeadLetterTransient"))),
+          (o, e) => when(e.deterministicAttempts.lt(e.maxDeterministicAttempts), o.action.eq(FHA_RETRY_DETERMINISTIC), o.action.eq(FHA_ESCALATE_DECISION)),
+        ),
+        factoryHealerDecision.law(
+          "healer_diverged_deterministic_first: diverged branches try deterministic rebase before escalating or invoking LLM",
+          (e) => all(e.isHealerJob.not(), e.breakerOpen.not(), e.trigger.is("Diverged"), e.deterministicAttempts.lt(e.maxDeterministicAttempts)),
+          (o) => o.action.eq(FHA_RETRY_DETERMINISTIC).and(o.usesLlm.not()),
+        ),
+        factoryHealerDecision.law(
+          "healer_llm_requires_guard_and_budget: EnqueueLlmHeal requires non-recursive job, closed breaker, allowLlmHeal, llmAttempts below max, and non-deterministic trigger",
+          () => [],
+          (o, e) =>
+            o.action.eq(FHA_ENQUEUE_LLM_HEAL).implies(
+              all(
+                e.isHealerJob.not(),
+                e.breakerOpen.not(),
+                e.allowLlmHeal,
+                e.llmAttempts.lt(e.maxLlmAttempts),
+                e.trigger.is("DirtyParent").not(),
+                e.trigger.is("DeadLetterTransient").not(),
+              ),
+            ),
+        ),
+        factoryHealerDecision.law(
+          "healer_code_or_verify_or_exhausted_diverged_enqueues_or_escalates: conflicts, post-merge failures, code dead-letters, and exhausted diverged triggers enqueue bounded LLM repair only when allowed and budgeted, otherwise escalate",
+          (e) =>
+            all(
+              e.isHealerJob.not(),
+              e.breakerOpen.not(),
+              e.trigger
+                .is("Conflicts")
+                .or(
+                  e.trigger.is("PostMergeVerifyFailed"),
+                  e.trigger.is("DeadLetterCode"),
+                  e.trigger.is("Diverged").and(e.deterministicAttempts.atLeast(e.maxDeterministicAttempts)),
+                ),
+            ),
+          (o, e) =>
+            when(
+              e.allowLlmHeal.and(e.llmAttempts.lt(e.maxLlmAttempts)),
+              o.action.eq(FHA_ENQUEUE_LLM_HEAL).and(o.usesLlm),
+              o.action.eq(FHA_ESCALATE_DECISION).and(o.usesLlm.not()),
+            ),
+        ),
+        factoryHealerDecision.law(
+          "healer_uses_llm_matches_action: usesLlm is true if and only if action is EnqueueLlmHeal",
+          () => [],
+          (o) => condEq(o.usesLlm, o.action.eq(FHA_ENQUEUE_LLM_HEAL)),
+        ),
+      ],
+    },
   ];
 };
 
@@ -2738,4 +2886,9 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "rss flaps inside band",
   "rss never releases",
   "rss ignores high watermark",
+  "healer allows recursive heal",
+  "healer ignores open breaker",
+  "healer uses llm on dirty parent",
+  "healer exceeds maxLlmAttempts",
+  "healer ignores allowLlmHeal false",
 ];

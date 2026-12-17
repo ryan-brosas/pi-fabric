@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { FabricDaemonClient } from "../daemon/client.js";
+import { readLogTail } from "../daemon/log-rotation.js";
 import { DecisionStore } from "../decisions/store.js";
 import { MeshStore } from "../mesh/store.js";
 import {
@@ -68,11 +69,13 @@ function readPostMergeVerify(result: object): PostMergeVerifySummary | undefined
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|events|decisions|service|omarchy|widget> [options]",
+    "Usage: pi-fabric daemon <start|stop|reload|restart|status|ls|logs|abort|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|events|decisions|repos|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
     "  stop             Gracefully shut down the shared daemon and all shards",
+    "  reload           Drain and exit with code 75 for supervised systemd restart",
+    "  restart          Gracefully stop and restart the shared daemon",
     "  status           Show daemon PID, uptime, sockets, shards, RSS, and conversation counts",
     "  ls               List conversations across all shards",
     "  logs             Show recent daemon log output",
@@ -88,18 +91,22 @@ function daemonUsage(): string {
     "  breakers         List or reset daemon factory circuit breakers (breakers [reset <scopeKey>])",
     "  events           List or follow factory events (events [--topic <pattern>] [--after <seq>] [--limit <n>] [--follow])",
     "  decisions        List, answer, or cancel factory decisions (decisions [list|answer|cancel])",
+    "  repos            Watch, unwatch, list, or sync repo .pi/factory.json manifests (repos [list|watch|unwatch|sync])",
     "  service          Manage systemd --user unit (<install|uninstall|status>)",
     "  omarchy          Manage Omarchy integration & widget (<status|install-plugin|uninstall-plugin>)",
     "  widget           Emit a compact snapshot for bar widgets (daemon + factory + open decisions)",
     "",
     "Options:",
     "  --json                        Emit JSON output",
-    "  --all                         Abort every active run (abort) or include unparked worktrees (parked)",
+    "  --all                         Abort every active run (abort), include unparked worktrees (parked), or list decisions across all repos (decisions)",
     "  --dry-run                     Preview GC, worktree merge, or service/plugin changes without writing",
     "  --older-than-days <n>         Prune terminal items older than N days (gc, default 30)",
     "  --prune-legacy-dirs           Remove non-v1 sibling directories in state parent (gc)",
     "  --prune-parked-worktrees      Remove parked worktrees on terminal conversations (gc)",
     "  --prune-closed-breakers       Remove stale closed non-global circuit breakers (gc)",
+    "  --prune-sessions              Also prune aged terminal user session rows (gc)",
+    "  --checkpoint-wal              Checkpoint SQLite WAL files with TRUNCATE (gc)",
+    "  --rotate-log                  Rotate oversized daemon.log in place if over limit (gc)",
     "  --depends-on <ids>            Comma-separated or repeatable upstream job IDs (jobs enqueue)",
     "  --on-dep-failure <policy>     DAG failure policy: fail, block, or skip (jobs enqueue)",
     "  --parent-job-id <id>          Parent factory job ID for DAG lineage (jobs enqueue)",
@@ -172,6 +179,9 @@ interface DaemonSubOptions {
   pruneLegacyDirs: boolean;
   pruneParkedWorktrees: boolean;
   pruneClosedBreakers: boolean;
+  pruneSessions: boolean;
+  checkpointWal: boolean;
+  rotateLog: boolean;
   dependsOn: string[];
   onDepFailure?: DaemonFactoryDependencyFailurePolicy;
   parentJobId?: string;
@@ -294,6 +304,9 @@ const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = 
   "--prune-legacy-dirs": (opts) => { opts.pruneLegacyDirs = true; },
   "--prune-parked-worktrees": (opts) => { opts.pruneParkedWorktrees = true; },
   "--prune-closed-breakers": (opts) => { opts.pruneClosedBreakers = true; },
+  "--prune-sessions": (opts) => { opts.pruneSessions = true; },
+  "--checkpoint-wal": (opts) => { opts.checkpointWal = true; },
+  "--rotate-log": (opts) => { opts.rotateLog = true; },
   "--cascade": (opts) => { opts.cascade = true; },
   "--delete-branch": (opts) => { opts.deleteBranch = true; },
   "--enabled": (opts) => setEnabledOption(opts, true),
@@ -443,6 +456,9 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     pruneLegacyDirs: false,
     pruneParkedWorktrees: false,
     pruneClosedBreakers: false,
+    pruneSessions: false,
+    checkpointWal: false,
+    rotateLog: false,
     dependsOn: [],
     fallbackModels: [],
     skills: [],
@@ -645,6 +661,8 @@ function printJobHuman(job: DaemonFactoryJob): void {
     `  Attempts:  ${job.attempts}/${job.maxAttempts}`,
     `  Cwd:       ${job.cwd}`,
   ];
+  if (job.repoRoot) lines.push(`  RepoRoot:  ${job.repoRoot}`);
+  if (job.mergeOutcome) lines.push(`  Merge:     ${job.mergeOutcome}`);
   if (job.conversationId) lines.push(`  Conv:      ${job.conversationId}`);
   if (job.parentJobId) lines.push(`  Parent:    ${job.parentJobId}`);
   if (job.dependsOn?.length) lines.push(`  DependsOn: ${job.dependsOn.join(", ")}`);
@@ -776,6 +794,7 @@ async function runDaemonJobsCli(
   if (!client) return 0;
   try {
     const { jobs } = await client.factoryListJobs({
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.status ? { status: opts.status as DaemonFactoryJobStatus } : {}),
       limit: opts.limit,
     });
@@ -788,8 +807,9 @@ async function runDaemonJobsCli(
       return 0;
     }
     for (const job of jobs) {
+      const mergeBadge = job.mergeOutcome ? ` [${job.mergeOutcome}]` : "";
       process.stdout.write(
-        `${job.id.padEnd(22)} ${job.kind.padEnd(11)} ${job.status.padEnd(11)} pool=${job.pool} attempts=${job.attempts}/${job.maxAttempts} cwd=${job.cwd}\n`,
+        `${job.id.padEnd(22)} ${job.kind.padEnd(11)} ${job.status.padEnd(11)} pool=${job.pool} attempts=${job.attempts}/${job.maxAttempts}${mergeBadge} cwd=${job.cwd}\n`,
       );
     }
     return 0;
@@ -1294,7 +1314,7 @@ async function runDaemonDecisionsCli(
   }
   if (action === "list" && opts.positionalArgs.length > 1) {
     process.stderr.write(
-      "Usage: pi-fabric daemon decisions [list] [--cwd <dir>] [--status <status>] [--limit <n>] [--json]\n",
+      "Usage: pi-fabric daemon decisions [list] [--cwd <dir>|--all] [--status <status>] [--limit <n>] [--json]\n",
     );
     return 2;
   }
@@ -1303,7 +1323,9 @@ async function runDaemonDecisionsCli(
   if (!client) return 0;
   try {
     const { decisions } = await client.factoryDecisionsList({
-      cwd: opts.cwd ?? process.cwd(),
+      ...(opts.all
+        ? { allRepos: true, ...(opts.cwd ? { cwd: opts.cwd } : {}) }
+        : { cwd: opts.cwd ?? process.cwd() }),
       ...(opts.status ? { status: opts.status } : {}),
       limit: opts.limit,
     });
@@ -1328,6 +1350,100 @@ async function runDaemonDecisionsCli(
   } finally {
     client.close();
   }
+}
+
+async function runDaemonReposCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const action = opts.positionalArgs[0] ?? "list";
+  if (action === "list") {
+    if (opts.positionalArgs.length > 1) {
+      process.stderr.write("Usage: pi-fabric daemon repos [list] [--json]\n");
+      return 2;
+    }
+    const client = await connectExistingOrEmptyList(opts, pathOpts);
+    if (!client) return 0;
+    try {
+      const { repos } = await client.factoryReposList();
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(repos, null, 2)}\n`);
+      } else if (repos.length === 0) {
+        process.stdout.write("No watched factory repos configured.\n");
+      } else {
+        for (const repo of repos) {
+          const hashPart = repo.manifestHash ? ` hash=${repo.manifestHash.slice(0, 12)}` : "";
+          const errPart = repo.lastError ? ` error=${JSON.stringify(repo.lastError)}` : "";
+          process.stdout.write(
+            `${repo.repoRoot} enabled=${repo.enabled}${hashPart}${errPart}\n`,
+          );
+        }
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (action === "watch") {
+    const target = opts.positionalArgs[1] ?? opts.cwd ?? process.cwd();
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
+    try {
+      const res = await client.factoryReposWatch(target);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Watching repo ${res.repo.repoRoot} (synced=${res.sync.synced}, schedules+${res.sync.schedulesUpserted}/-${res.sync.schedulesRemoved}, actors+${res.sync.actorsUpserted}/-${res.sync.actorsRemoved})\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (action === "unwatch") {
+    const target = opts.positionalArgs[1] ?? opts.cwd ?? process.cwd();
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
+    try {
+      const res = await client.factoryReposUnwatch(target);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          res.removed ? `Unwatched repo ${path.resolve(target)}\n` : `Repo was not watched: ${path.resolve(target)}\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (action === "sync") {
+    const target = opts.positionalArgs[1] ?? opts.cwd;
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
+    try {
+      const res = await client.factoryReposSync(target);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else if (res.results.length === 0) {
+        process.stdout.write("No watched factory repos to sync.\n");
+      } else {
+        for (const item of res.results) {
+          process.stdout.write(
+            `${item.repoRoot}: synced=${item.synced}${item.skipped ? " (unchanged)" : ""} schedules=+${item.schedulesUpserted}/-${item.schedulesRemoved} actors=+${item.actorsUpserted}/-${item.actorsRemoved}${item.error ? ` error=${item.error}` : ""}\n`,
+          );
+        }
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  process.stderr.write("Usage: pi-fabric daemon repos <list|watch|unwatch|sync> [dir] [--json]\n");
+  return 2;
 }
 
 async function runDaemonParkedCli(
@@ -1471,6 +1587,8 @@ async function runDaemonWidgetCli(
   let openBreakers = 0;
   let rollingSpendUsd = 0;
   let parkedWorktrees = 0;
+  let openDecisions = 0;
+  let fetchedDecisions = false;
   if (client) {
     try {
       const status = await client.status();
@@ -1493,26 +1611,41 @@ async function runDaemonWidgetCli(
         rollingSpendUsd = status.factory.rollingSpendUsd ?? 0;
         parkedWorktrees = status.factory.parkedWorktrees ?? 0;
       }
+      if (!opts.meshRoot && !opts.cwd && !process.env.PI_FABRIC_MESH_ROOT) {
+        try {
+          const { decisions } = await client.factoryDecisionsList({
+            allRepos: true,
+            cwd: process.cwd(),
+            status: "open",
+            limit: 200,
+          });
+          openDecisions = decisions.length;
+          fetchedDecisions = true;
+        } catch {
+          fetchedDecisions = false;
+        }
+      }
     } finally {
       client.close();
     }
   }
 
-  const meshRootCandidate =
-    opts.meshRoot ??
-    process.env.PI_FABRIC_MESH_ROOT ??
-    path.join(opts.cwd ?? process.cwd(), ".pi", "fabric", "mesh");
-  let openDecisions = 0;
-  if (fs.statSync(meshRootCandidate, { throwIfNoEntry: false })?.isDirectory()) {
-    try {
-      const decisionStore = new DecisionStore(
-        new MeshStore(path.resolve(meshRootCandidate), 256 * 1024, 500),
-        { id: "widget:reader", name: "widget", kind: "main" },
-      );
-      const open = await decisionStore.list({ status: "open", limit: 200 });
-      openDecisions = open.length;
-    } catch {
-      openDecisions = 0;
+  if (!fetchedDecisions) {
+    const meshRootCandidate =
+      opts.meshRoot ??
+      process.env.PI_FABRIC_MESH_ROOT ??
+      path.join(opts.cwd ?? process.cwd(), ".pi", "fabric", "mesh");
+    if (fs.statSync(meshRootCandidate, { throwIfNoEntry: false })?.isDirectory()) {
+      try {
+        const decisionStore = new DecisionStore(
+          new MeshStore(path.resolve(meshRootCandidate), 256 * 1024, 500),
+          { id: "widget:reader", name: "widget", kind: "main" },
+        );
+        const open = await decisionStore.list({ status: "open", limit: 200 });
+        openDecisions = open.length;
+      } catch {
+        openDecisions = 0;
+      }
     }
   }
 
@@ -1570,16 +1703,18 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     ...(opts.runtimeDir ? { runtimeDir: opts.runtimeDir } : {}),
   };
 
+  const buildConnectOptions = () => ({
+    ...pathOpts,
+    ...(opts.maxShards !== undefined ? { maxShards: opts.maxShards } : {}),
+    ...(opts.idleExitMs !== undefined ? { idleExitMs: opts.idleExitMs } : {}),
+    ...(opts.contextRetentionMs !== undefined ? { contextRetentionMs: opts.contextRetentionMs } : {}),
+    ...(opts.documentRetentionMs !== undefined ? { documentRetentionMs: opts.documentRetentionMs } : {}),
+    ...(opts.bridgePiExtensions !== undefined ? { bridgePiExtensions: opts.bridgePiExtensions } : {}),
+    ...(opts.desktopNotifications !== undefined ? { desktopNotifications: opts.desktopNotifications } : {}),
+  });
+
   if (sub === "start") {
-    const client = await FabricDaemonClient.ensureConnected({
-      ...pathOpts,
-      ...(opts.maxShards !== undefined ? { maxShards: opts.maxShards } : {}),
-      ...(opts.idleExitMs !== undefined ? { idleExitMs: opts.idleExitMs } : {}),
-      ...(opts.contextRetentionMs !== undefined ? { contextRetentionMs: opts.contextRetentionMs } : {}),
-      ...(opts.documentRetentionMs !== undefined ? { documentRetentionMs: opts.documentRetentionMs } : {}),
-      ...(opts.bridgePiExtensions !== undefined ? { bridgePiExtensions: opts.bridgePiExtensions } : {}),
-      ...(opts.desktopNotifications !== undefined ? { desktopNotifications: opts.desktopNotifications } : {}),
-    });
+    const client = await FabricDaemonClient.ensureConnected(buildConnectOptions());
     try {
       const status = await client.status();
       if (opts.json) {
@@ -1587,6 +1722,58 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       } else {
         process.stdout.write(
           `pi-fabric daemon running (pid ${status.pid}, ${status.shards.length}/${status.maxShards} shards, socket ${status.socketPath})\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "reload") {
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
+    try {
+      const result = await client.reload();
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Daemon reload requested (exitCode=${result.exitCode}, drainedJobs=${result.drainedJobs}).\n`,
+        );
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  if (sub === "restart") {
+    const existing = await FabricDaemonClient.connectExisting(pathOpts);
+    if (existing) {
+      try {
+        await existing.shutdown();
+      } catch {
+        // Socket may close as server exits.
+      } finally {
+        existing.close();
+      }
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const probe = await FabricDaemonClient.connectExisting(pathOpts);
+        if (!probe) break;
+        probe.close();
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    const client = await FabricDaemonClient.ensureConnected(buildConnectOptions());
+    try {
+      const status = await client.status();
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ restarted: true, running: true, ...status }, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `pi-fabric daemon restarted (pid ${status.pid}, ${status.shards.length}/${status.maxShards} shards, socket ${status.socketPath})\n`,
         );
       }
       return 0;
@@ -1785,9 +1972,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       process.stdout.write(`No daemon log at ${paths.logPath}\n`);
       return 0;
     }
-    const content = fs.readFileSync(paths.logPath, "utf8");
-    const lines = content.split(/\r?\n/);
-    const tail = lines.slice(-Math.max(1, opts.lines)).join("\n");
+    const tail = readLogTail(paths.logPath, Math.max(1, opts.lines));
     process.stdout.write(`${tail}\n`);
     return 0;
   }
@@ -1840,7 +2025,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     if (!client) {
       if (opts.json) {
         process.stdout.write(
-          `${JSON.stringify({ running: false, dryRun: opts.dryRun, prunedConversations: 0, prunedFactoryJobs: 0, prunedLegacyDirs: [], prunedParkedWorktrees: 0, prunedClosedBreakers: 0, freedBytes: 0 })}\n`,
+          `${JSON.stringify({ running: false, dryRun: opts.dryRun, prunedConversations: 0, prunedSessions: 0, prunedFactoryJobs: 0, prunedLegacyDirs: [], prunedParkedWorktrees: 0, prunedClosedBreakers: 0, prunedStaleMergeTrials: 0, walCheckpointed: false, logRotated: false, freedBytes: 0 })}\n`,
         );
       } else {
         process.stdout.write("pi-fabric daemon is not running.\n");
@@ -1854,13 +2039,16 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         pruneLegacyDirs: opts.pruneLegacyDirs,
         pruneParkedWorktrees: opts.pruneParkedWorktrees,
         pruneClosedBreakers: opts.pruneClosedBreakers,
+        pruneTerminalSessions: opts.pruneSessions,
+        checkpointWal: opts.checkpointWal,
+        rotateLog: opts.rotateLog,
       });
       if (opts.json) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       } else {
         const mode = result.dryRun ? " (dry-run)" : "";
         process.stdout.write(
-          `Daemon GC${mode}: conversations=${result.prunedConversations}, factoryJobs=${result.prunedFactoryJobs}, legacyDirs=${result.prunedLegacyDirs.length}, parkedWorktrees=${result.prunedParkedWorktrees ?? 0}, closedBreakers=${result.prunedClosedBreakers ?? 0}, freed=${formatBytes(result.freedBytes)}\n`,
+          `Daemon GC${mode}: conversations=${result.prunedConversations}, sessions=${result.prunedSessions ?? 0}, factoryJobs=${result.prunedFactoryJobs}, legacyDirs=${result.prunedLegacyDirs.length}, parkedWorktrees=${result.prunedParkedWorktrees ?? 0}, closedBreakers=${result.prunedClosedBreakers ?? 0}, mergeTrials=${result.prunedStaleMergeTrials ?? 0}, wal=${Boolean(result.walCheckpointed)}, logRotated=${Boolean(result.logRotated)}, freed=${formatBytes(result.freedBytes)}\n`,
         );
       }
       return 0;
@@ -1936,6 +2124,10 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
 
   if (sub === "decisions") {
     return runDaemonDecisionsCli(opts, pathOpts);
+  }
+
+  if (sub === "repos") {
+    return runDaemonReposCli(opts, pathOpts);
   }
 
   if (sub === "service") {

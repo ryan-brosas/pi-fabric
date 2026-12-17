@@ -12,6 +12,7 @@ import {
   tryAcquireShortLock,
 } from "../core/atomic-write.js";
 import { resolveScriptRuntime } from "../agents/transports/process-utils.js";
+import { readLogTail, rotateLogFileIfNeeded } from "./log-rotation.js";
 import {
   DAEMON_PROTOCOL_VERSION,
   encodeWireMessage,
@@ -49,6 +50,8 @@ import {
   type DaemonFactoryJobDiffParams,
   type DaemonFactoryJobMergeParams,
   type DaemonFactoryJobsFilter,
+  type DaemonFactoryRepoRecord,
+  type DaemonFactoryRepoSyncResult,
   type DaemonFactoryRetryParams,
   type DaemonFactoryRetryResult,
   type DaemonFactorySchedule,
@@ -63,6 +66,7 @@ import {
   type DaemonParkedWorktreeSummary,
   type DaemonPaths,
   type DaemonPendingApproval,
+  type DaemonReloadResult,
   type DaemonRpcEvent,
   type DaemonRpcResponse,
   type DaemonRunCommandParams,
@@ -272,13 +276,7 @@ export class FabricDaemonClient {
     const lateReady = await FabricDaemonClient.connectExisting(options);
     if (lateReady) return lateReady;
 
-    const logTail = (() => {
-      try {
-        return fs.readFileSync(paths.logPath, "utf8").slice(-1_000).trim();
-      } catch {
-        return "";
-      }
-    })();
+    const logTail = readLogTail(paths.logPath, 25, 16 * 1024).trim();
     throw new Error(
       `Timed out waiting for pi-fabric daemon at ${paths.socketPath}${logTail ? `:\n${logTail}` : ""}`,
     );
@@ -302,6 +300,7 @@ export class FabricDaemonClient {
     if (options.bridgePiExtensions !== undefined) args.push("--bridge-pi-extensions", String(options.bridgePiExtensions));
     if (options.desktopNotifications !== undefined) args.push("--desktop-notifications", String(options.desktopNotifications));
 
+    rotateLogFileIfNeeded(paths.logPath, 10 * 1024 * 1024, { inPlace: false });
     const logFd = fs.openSync(paths.logPath, "a", 0o600);
     try {
       return spawn(runtime, args, {
@@ -458,6 +457,10 @@ export class FabricDaemonClient {
 
   shutdown(): Promise<{ ok: boolean }> {
     return this.call("shutdown");
+  }
+
+  reload(): Promise<DaemonReloadResult> {
+    return this.call("daemon.reload");
   }
 
   listModels(refresh = false): Promise<{ models: DaemonModelSummary[]; defaultModel?: string }> {
@@ -816,6 +819,24 @@ export class FabricDaemonClient {
       enabled,
       ...(cwd ? { cwd } : {}),
     });
+  }
+
+  factoryReposList(): Promise<{ repos: DaemonFactoryRepoRecord[] }> {
+    return this.call("factory.repos.list");
+  }
+
+  factoryReposWatch(
+    repoRoot: string,
+  ): Promise<{ repo: DaemonFactoryRepoRecord; sync: DaemonFactoryRepoSyncResult }> {
+    return this.call("factory.repos.watch", { repoRoot });
+  }
+
+  factoryReposUnwatch(repoRoot: string): Promise<{ removed: boolean }> {
+    return this.call("factory.repos.unwatch", { repoRoot });
+  }
+
+  factoryReposSync(repoRoot?: string): Promise<{ results: DaemonFactoryRepoSyncResult[] }> {
+    return this.call("factory.repos.sync", repoRoot ? { repoRoot } : {});
   }
 
   gc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {

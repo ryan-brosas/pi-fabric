@@ -26,6 +26,11 @@ export const FACTORY_EVENT_TOPICS = [
   "factory.decision.created",
   "factory.decision.answered",
   "factory.decision.cancelled",
+  "factory.decision.expired",
+  "factory.decision.escalated",
+  "factory.healer.action",
+  "factory.repo.synced",
+  "factory.gc.completed",
 ] as const;
 
 type FactoryEventTopic = (typeof FACTORY_EVENT_TOPICS)[number];

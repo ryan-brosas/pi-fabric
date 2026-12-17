@@ -718,7 +718,7 @@ describe("FabricDaemonServer Wave 6 integration", () => {
           { stopReason: "toolUse" },
         );
       }
-      if (prompt.includes("actor-a") && prompt.includes("topic: factory.job.completed") && !ranA) {
+      if (prompt.includes("for actor actor-a (") && prompt.includes("topic: factory.job.completed") && !ranA) {
         ranA = true;
         return fauxAssistantMessage(
           [
@@ -753,7 +753,7 @@ describe("FabricDaemonServer Wave 6 integration", () => {
           { stopReason: "toolUse" },
         );
       }
-      if (prompt.includes("actor-c") && prompt.includes("topic: factory.actor_turn.completed") && !ranC) {
+      if (prompt.includes("for actor actor-c (") && prompt.includes("topic: factory.actor_turn.completed") && !ranC) {
         ranC = true;
         return fauxAssistantMessage(
           [

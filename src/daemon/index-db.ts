@@ -25,6 +25,12 @@ function isValidParkReason(value: unknown): value is DaemonWorktreeParkReason {
   return typeof value === "string" && VALID_PARK_REASONS.has(value as DaemonWorktreeParkReason);
 }
 
+/** Truncate SQLite WAL into main database frames when no writers hold locks. */
+export function checkpointSqliteWal(db: DatabaseSync): boolean {
+  const rows = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all() as Array<{ busy?: number }>;
+  return rows.length > 0 && Number(rows[0]?.busy ?? 1) === 0;
+}
+
 interface ConversationRow {
   id: string;
   shard_id: number;
@@ -434,43 +440,110 @@ export class DaemonIndexDb {
   /**
    * Bound index growth by deleting terminal (completed/failed/stopped) rows
    * beyond `maxTerminalRows` (newest by updated_at are kept) and/or older than
-   * `maxAgeMs`. Non-terminal rows (idle/running/sleeping/waiting/...) are never
-   * deleted. Returns the number of rows removed.
+   * `maxAgeMs`. Non-terminal rows (idle/running/sleeping/waiting/...) and rows
+   * still holding worktrees are never deleted.
    */
-  pruneTerminal(options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number } = {}): number {
+  pruneTerminal(
+    options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number; includeSessions?: boolean } = {},
+  ): number {
+    return this.pruneTerminalDetailed(options).total;
+  }
+
+  /**
+   * Same pruning semantics as `pruneTerminal`, returning separate counts for
+   * agent and session rows removed. Never deletes `actor` or active rows.
+   */
+  pruneTerminalDetailed(
+    options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number; includeSessions?: boolean } = {},
+  ): { total: number; prunedAgents: number; prunedSessions: number } {
     const maxTerminalRows = Math.max(0, Math.floor(options.maxTerminalRows ?? DEFAULT_MAX_TERMINAL_ROWS));
     const maxAgeMs = options.maxAgeMs;
     const now = options.now ?? Date.now();
+    const includeSessions = options.includeSessions === true;
     return this.#transaction(() => {
-      let removed = 0;
-      if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
-        const res = this.#db
-          .prepare(
-            `DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL AND updated_at < ?`,
-          )
-          .run(now - maxAgeMs);
-        removed += Number(res.changes ?? 0);
-      }
-      const res = this.#db
-        .prepare(
-          `DELETE FROM conversations WHERE id IN (
-            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL
-            ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
-          )`,
-        )
-        .run(maxTerminalRows);
-      removed += Number(res.changes ?? 0);
-      return removed;
+      const prunedAgents = this.#pruneKindInTx("agent", maxTerminalRows, maxAgeMs, now);
+      const prunedSessions = includeSessions
+        ? this.#pruneKindInTx("session", maxTerminalRows, maxAgeMs, now)
+        : 0;
+      return {
+        total: prunedAgents + prunedSessions,
+        prunedAgents,
+        prunedSessions,
+      };
     });
   }
 
-  countPrunableTerminal(
-    options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number; clearedWorktreeIds?: ReadonlySet<string> } = {},
+  #pruneKindInTx(
+    kind: "agent" | "session",
+    maxTerminalRows: number,
+    maxAgeMs: number | undefined,
+    now: number,
   ): number {
+    let removed = 0;
+    if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
+      const res = this.#db
+        .prepare(
+          `DELETE FROM conversations WHERE kind = ? AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL AND updated_at < ?`,
+        )
+        .run(kind, now - maxAgeMs);
+      removed += Number(res.changes ?? 0);
+    }
+    const res = this.#db
+      .prepare(
+        `DELETE FROM conversations WHERE id IN (
+          SELECT id FROM conversations WHERE kind = ? AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL
+          ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
+        )`,
+      )
+      .run(kind, maxTerminalRows);
+    removed += Number(res.changes ?? 0);
+    return removed;
+  }
+
+  countPrunableTerminal(
+    options: {
+      maxTerminalRows?: number;
+      maxAgeMs?: number;
+      now?: number;
+      clearedWorktreeIds?: ReadonlySet<string>;
+      includeSessions?: boolean;
+    } = {},
+  ): number {
+    return this.countPrunableTerminalDetailed(options).total;
+  }
+
+  countPrunableTerminalDetailed(
+    options: {
+      maxTerminalRows?: number;
+      maxAgeMs?: number;
+      now?: number;
+      clearedWorktreeIds?: ReadonlySet<string>;
+      includeSessions?: boolean;
+    } = {},
+  ): { total: number; prunedAgents: number; prunedSessions: number } {
     const maxTerminalRows = Math.max(0, Math.floor(options.maxTerminalRows ?? DEFAULT_MAX_TERMINAL_ROWS));
     const maxAgeMs = options.maxAgeMs;
     const now = options.now ?? Date.now();
     const clearedIds = options.clearedWorktreeIds ? [...options.clearedWorktreeIds] : [];
+    const prunedAgents = this.#countPrunableKind("agent", maxTerminalRows, maxAgeMs, now, clearedIds);
+    const prunedSessions =
+      options.includeSessions === true
+        ? this.#countPrunableKind("session", maxTerminalRows, maxAgeMs, now, clearedIds)
+        : 0;
+    return {
+      total: prunedAgents + prunedSessions,
+      prunedAgents,
+      prunedSessions,
+    };
+  }
+
+  #countPrunableKind(
+    kind: "agent" | "session",
+    maxTerminalRows: number,
+    maxAgeMs: number | undefined,
+    now: number,
+    clearedIds: readonly string[],
+  ): number {
     const worktreeClearedSql =
       clearedIds.length > 0
         ? `(worktree_json IS NULL OR id IN (${clearedIds.map(() => "?").join(", ")}))`
@@ -479,19 +552,24 @@ export class DaemonIndexDb {
     if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
       const aged = this.#db
         .prepare(
-          `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql} AND updated_at < ?`,
+          `SELECT id FROM conversations WHERE kind = ? AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql} AND updated_at < ?`,
         )
-        .all(...clearedIds, now - maxAgeMs) as unknown as Array<{ id: string }>;
+        .all(kind, ...clearedIds, now - maxAgeMs) as unknown as Array<{ id: string }>;
       for (const row of aged) ids.add(row.id);
     }
     const overflow = this.#db
       .prepare(
-        `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql}
+        `SELECT id FROM conversations WHERE kind = ? AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql}
          ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?`,
       )
-      .all(...clearedIds, maxTerminalRows) as unknown as Array<{ id: string }>;
+      .all(kind, ...clearedIds, maxTerminalRows) as unknown as Array<{ id: string }>;
     for (const row of overflow) ids.add(row.id);
     return ids.size;
+  }
+
+  /** Truncate SQLite WAL into main database frames when no writers hold locks. */
+  checkpointWal(): boolean {
+    return checkpointSqliteWal(this.#db);
   }
 
   /**

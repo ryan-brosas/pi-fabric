@@ -28,6 +28,8 @@ export const DEFAULT_DAEMON_SHARD_SOFT_LIMIT = 64;
 export const DEFAULT_DAEMON_IDLE_EXIT_MS = 120_000;
 export const DEFAULT_DAEMON_CONTEXT_RETENTION_MS = 60_000;
 export const DEFAULT_DAEMON_DOCUMENT_RETENTION_MS = 60_000;
+/** Exit code signaling a supervisor (systemd RestartForceExitStatus=75) to respawn on reload. */
+export const DAEMON_RELOAD_EXIT_CODE = 75 as const;
 
 export type DaemonConversationKind = "session" | "agent" | "actor";
 
@@ -191,6 +193,8 @@ export interface DaemonFactoryJob {
   dependsOn?: string[];
   onDependencyFailure?: DaemonFactoryDependencyFailurePolicy;
   cwd: string;
+  repoRoot?: string;
+  mergeOutcome?: "merged" | "parked";
   costUsd?: number;
   triggerSource?: string;
   /** Crash-resume checkpoint for coding pipeline jobs. Cleared on settle, retry, and cancel. */
@@ -274,6 +278,7 @@ export interface DaemonFactoryDecisionListParams {
   cwd?: string;
   status?: string;
   limit?: number;
+  allRepos?: boolean;
 }
 
 export interface DaemonFactoryDecisionAnswerParams {
@@ -299,6 +304,7 @@ export interface DaemonFactoryEnqueueParams {
   payload?: Record<string, unknown>;
   pool?: string;
   cwd?: string;
+  repoRoot?: string;
   model?: string;
   thinking?: FabricThinking;
   tools?: readonly string[];
@@ -342,6 +348,7 @@ export interface DaemonFactoryJobsFilter {
   status?: DaemonFactoryJobStatus;
   pool?: string;
   kind?: DaemonFactoryJobKind;
+  cwd?: string;
   limit?: number;
   offset?: number;
 }
@@ -477,16 +484,50 @@ export interface DaemonGcParams {
   pruneLegacyDirs?: boolean;
   pruneParkedWorktrees?: boolean;
   pruneClosedBreakers?: boolean;
+  pruneTerminalSessions?: boolean;
+  checkpointWal?: boolean;
+  rotateLog?: boolean;
 }
 
 export interface DaemonGcResult {
   dryRun: boolean;
   prunedConversations: number;
+  prunedSessions?: number;
   prunedFactoryJobs: number;
   prunedLegacyDirs: string[];
   freedBytes: number;
   prunedParkedWorktrees?: number;
   prunedClosedBreakers?: number;
+  prunedStaleMergeTrials?: number;
+  walCheckpointed?: boolean;
+  logRotated?: boolean;
+}
+
+export interface DaemonFactoryRepoRecord {
+  repoRoot: string;
+  enabled: boolean;
+  manifestHash?: string;
+  lastSyncedAt?: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DaemonFactoryRepoSyncResult {
+  repoRoot: string;
+  synced: boolean;
+  skipped?: boolean;
+  schedulesUpserted: number;
+  schedulesRemoved: number;
+  actorsUpserted: number;
+  actorsRemoved: number;
+  error?: string;
+}
+
+export interface DaemonReloadResult {
+  reloading: boolean;
+  exitCode: number;
+  drainedJobs: number;
 }
 
 export interface DaemonStatusSnapshot {

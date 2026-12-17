@@ -17,3 +17,4 @@ export declare const daemonFactoryCascadeRetryDecision: Machine;
 export declare const daemonMergeAutoRebaseDecision: Machine;
 export declare const daemonCircuitBreakerStep: Machine;
 export declare const daemonRssBackpressureStep: Machine;
+export declare const daemonFactoryHealerDecision: Machine;

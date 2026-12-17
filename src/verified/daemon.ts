@@ -7,6 +7,7 @@ import {
   daemonExtensionBridge as extensionBridgeMachine,
   daemonFactoryCascadeRetryDecision as cascadeRetryMachine,
   daemonFactoryDagStep as factoryDagMachine,
+  daemonFactoryHealerDecision as factoryHealerMachine,
   daemonFactoryJobStep as factoryJobMachine,
   daemonCircuitBreakerStep as circuitBreakerStepMachine,
   daemonIdleStep as idleMachine,
@@ -85,6 +86,21 @@ const VERIFIED_BREAKER_STEP_ACTIONS = [
   "AllowHalfOpenProbe",
   "Close",
 ] as const;
+const VERIFIED_FACTORY_HEALER_TRIGGERS = [
+  "DirtyParent",
+  "Diverged",
+  "Conflicts",
+  "PostMergeVerifyFailed",
+  "DeadLetterTransient",
+  "DeadLetterCode",
+] as const;
+const VERIFIED_FACTORY_HEALER_ACTIONS = [
+  "RetryDeterministic",
+  "EnqueueLlmHeal",
+  "EscalateDecision",
+  "DeferBreakerOpen",
+  "SuppressRecursive",
+] as const;
 
 type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
@@ -109,6 +125,8 @@ type VerifiedCascadeRetryAction = (typeof VERIFIED_CASCADE_RETRY_ACTIONS)[number
 type VerifiedMergeAutoRebaseAction = (typeof VERIFIED_MERGE_AUTO_REBASE_ACTIONS)[number];
 type VerifiedBreakerPhase = (typeof VERIFIED_BREAKER_PHASES)[number];
 type VerifiedBreakerStepAction = (typeof VERIFIED_BREAKER_STEP_ACTIONS)[number];
+export type VerifiedFactoryHealerTrigger = (typeof VERIFIED_FACTORY_HEALER_TRIGGERS)[number];
+type VerifiedFactoryHealerAction = (typeof VERIFIED_FACTORY_HEALER_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -751,5 +769,39 @@ export function stepDaemonRssBackpressure(input: VerifiedRssBackpressureInput): 
   return {
     active: flag(out["out.nextActive"], "nextActive"),
     changed: flag(out["out.changed"], "changed"),
+  };
+}
+
+export interface VerifiedFactoryHealerInput {
+  trigger: VerifiedFactoryHealerTrigger;
+  isHealerJob: boolean;
+  deterministicAttempts: number;
+  maxDeterministicAttempts: number;
+  llmAttempts: number;
+  maxLlmAttempts: number;
+  breakerOpen: boolean;
+  allowLlmHeal: boolean;
+}
+
+export interface VerifiedFactoryHealerDecision {
+  action: VerifiedFactoryHealerAction;
+  usesLlm: boolean;
+}
+
+/** Authoritative compiled bounded factory self-healing dispatch & escalation policy. */
+export function decideDaemonFactoryHealer(input: VerifiedFactoryHealerInput): VerifiedFactoryHealerDecision {
+  const out = factoryHealerMachine.step({}, factoryHealerMachine.init({}), {
+    trigger: indexOf(VERIFIED_FACTORY_HEALER_TRIGGERS, input.trigger, "factory healer trigger"),
+    isHealerJob: bit(input.isHealerJob),
+    deterministicAttempts: safeNat(input.deterministicAttempts, "deterministicAttempts"),
+    maxDeterministicAttempts: safeNat(input.maxDeterministicAttempts, "maxDeterministicAttempts"),
+    llmAttempts: safeNat(input.llmAttempts, "llmAttempts"),
+    maxLlmAttempts: safeNat(input.maxLlmAttempts, "maxLlmAttempts"),
+    breakerOpen: bit(input.breakerOpen),
+    allowLlmHeal: bit(input.allowLlmHeal),
+  }).scalars;
+  return {
+    action: nameOf(VERIFIED_FACTORY_HEALER_ACTIONS, out["out.action"], "factory healer action"),
+    usesLlm: flag(out["out.usesLlm"], "usesLlm"),
   };
 }

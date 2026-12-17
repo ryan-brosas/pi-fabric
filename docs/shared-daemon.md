@@ -143,8 +143,23 @@ pi-fabric daemon status [--json]
 pi-fabric daemon ls [--cwd ...] [--kind session|agent|actor] [--json]
 pi-fabric daemon abort <id|--all>
 pi-fabric daemon logs [--lines 100]
+pi-fabric daemon gc [--older-than-days 30] [--prune-sessions] [--checkpoint-wal] [--rotate-log] [--prune-legacy-dirs]
+pi-fabric daemon repos [list|watch|unwatch|sync] [dir]
+pi-fabric daemon decisions [list] [--cwd <dir>|--all] [--status open]
+pi-fabric daemon reload          # drain and exit 75 for supervised restart
+pi-fabric daemon restart
 pi-fabric daemon stop
 ```
+
+### Self-sustaining 24/7 factory runtime & self-healing
+
+Configured under `agents.factory` in `~/.pi/agent/fabric.json`:
+
+- **Runtime hygiene (`DaemonIndexDb`, `DaemonFactoryStore`, `log-rotation.ts`)**: pool-fair claiming (`claimNextDueJobs`), per-repo circuit breaker isolation (`repo:<repoRoot>`), in-place size-capped `daemon.log` rotation (`autoGcLogMaxBytes`), bounded tail reads (`readLogTail`), aged terminal session pruning (`autoGcPruneTerminalSessions`, preserving `actor` rows and active conversations), SQLite WAL `TRUNCATE` checkpoints, and stale merge-trial cleanup across watched repos.
+- **Active decision sweeping (`DaemonDecisionSweeper`)**: sweeps `open` decision deadlines across pinned watched repos and recent roots (`decisionSweepIntervalMs`, default `30000` ms) to emit `factory.decision.expired` and `factory.decision.escalated`, aggregated via `daemon decisions --all` and `daemon widget`.
+- **Declarative `.pi/factory.json` manifests (`daemon repos`)**: watch git repos to reconcile repo-scoped schedules and actors fail-closed on startup or `daemon repos sync`, and load project `.pi/fabric.json` `agents.codingPipeline` defaults only for enabled watched repos.
+- **Supervised reload (`daemon reload` / `autoReloadOnBuildChange`)**: drains active runs and exits with code `75` (`DAEMON_RELOAD_EXIT_CODE`), paired with `RestartForceExitStatus=75` in the generated systemd `--user` unit.
+- **Built-in self-healer (`DaemonFactoryHealer`)**: listens for `factory.worktree.parked` (`dirty_parent`, `diverged`, `conflicts`, `post_merge_verify_failed`) and terminal `DeadLetter` events. Deterministic retries (dirty-parent re-merge once clean, auto-rebase, transient retries) execute with zero LLM calls; bounded LLM repair (`healerAllowLlm: true`) and decision escalation obey `daemonFactoryHealerDecision`, preserving `origin: "healer"` recursion suppression.
 
 ### Per-window identity in the shared UI host
 
@@ -328,8 +343,7 @@ verified `daemonExtensionBridge` policy kernel:
 
 ## Verified policy kernels
 
-Seven safety-critical daemon decisions and statecharts are formally proven with
-`gdp-wired` in [`proofs/daemon.ts`](../proofs/daemon.ts) and executed directly
+Seventeen proven daemon kernels in [`proofs/daemon.ts`](../proofs/daemon.ts) execute directly
 from their compiled machines in [`src/verified/daemon.ts`](../src/verified/daemon.ts):
 
 - `daemonEligibility`: Tier-1 vs Tier-2 routing, env precedence, `launchWrapper`
@@ -349,6 +363,9 @@ from their compiled machines in [`src/verified/daemon.ts`](../src/verified/daemo
 - `daemonUiPromptStep`: Daemon ↔ interactive TUI blocking UI prompt lifecycle
   (headless fail-closed never parks, owner-only `Answer`, immediate `Abort` on
   owner disconnect/cancel/timeout, and terminal `Resolved`/`Cancelled` finality).
+- `daemonRssBackpressureStep`: engages backpressure at `maxBytes` and releases only at the hysteresis low watermark.
+- `daemonFactoryHealerDecision`: enforces non-recursive `origin: "healer"` suppression, open-breaker deferral, strictly zero-LLM handling of `dirty_parent` and transient dead-letter retries, deterministic auto-rebase before escalation or LLM on `diverged` worktrees, and explicit opt-in/budget gating for single-shot LLM repairs.
+- Plus the factory lifecycle, verify gate, merge queue, auto-rebase, DAG dependency, cascade retry, and circuit-breaker kernels catalogued in [`docs/verified-kernels.md`](./verified-kernels.md).
 
 ## 2,000-agent scale benchmark
 

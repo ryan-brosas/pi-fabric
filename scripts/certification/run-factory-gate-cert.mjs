@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Offline deterministic certification of Wave 1 - Wave 6 factory gate, DAG, sandbox, GC, RSS, chaining, auto-rebase, learning, shard sandbox, events, crash-resume, verified kernels, and control-plane invariants.
+// Offline deterministic certification of Wave 1 - Wave 7 factory gate, DAG, sandbox, GC, RSS, chaining, auto-rebase, learning, shard sandbox, events, crash-resume, verified kernels, control-plane, and self-sustaining healer/hygiene invariants.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import {
   extractVerifyDiagnostics,
   recordPipelineObservations,
@@ -33,14 +33,20 @@ import {
   MAX_FACTORY_EVENT_HOPS,
   shouldDispatchFactoryEventToActor,
 } from "../../src/daemon/factory-events.js";
+import {
+  reconcileRepoManifest,
+  removeRepoManifestEntries,
+} from "../../src/daemon/factory-manifest.js";
 import { DaemonFactoryStore } from "../../src/daemon/factory-store.js";
+import { DaemonIndexDb } from "../../src/daemon/index-db.js";
+import { readLogTail, rotateLogFileIfNeeded } from "../../src/daemon/log-rotation.js";
 import {
   buildCheckpoint,
   canResumeCheckpoint,
   deserializeOracleBaseline,
   serializeOracleBaseline,
 } from "../../src/daemon/pipeline-checkpoint.js";
-import { DAEMON_STATE_SCHEMA_VERSION } from "../../src/daemon/protocol.js";
+import { DAEMON_RELOAD_EXIT_CODE, DAEMON_STATE_SCHEMA_VERSION } from "../../src/daemon/protocol.js";
 import { createDaemonExecutionEnv } from "../../src/daemon/sandbox-env.js";
 import { DecisionStore } from "../../src/decisions/store.js";
 import { MeshStore } from "../../src/mesh/store.js";
@@ -50,6 +56,7 @@ import {
 } from "../../src/memory/observations.js";
 import {
   decideDaemonFactoryCascadeRetry,
+  decideDaemonFactoryHealer,
   decideDaemonMergeAutoRebase,
   defaultRssLowWatermark,
   stepDaemonCircuitBreaker,
@@ -1402,6 +1409,19 @@ const waitForCondition = async (fn, timeoutMs = 10_000, label = "condition") => 
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
 };
 
+const makeOfflineFastModelList = () => () => [
+  {
+    provider: "offline",
+    id: "fast",
+    name: "Offline Fast",
+    key: "offline/fast",
+    reasoning: true,
+    contextWindow: 128_000,
+    maxTokens: 8_192,
+    input: ["text"],
+  },
+];
+
 const runWave6Checks = async (tempRoot, record) => {
   const isolatedTmp = path.join(tempRoot, "w6-tmp");
   fs.mkdirSync(isolatedTmp, { recursive: true });
@@ -1951,18 +1971,7 @@ const runWave6Checks = async (tempRoot, record) => {
       faux.setResponses(
         Array.from({ length: 40 }, () => () => fauxAssistantMessage("ops-cert-ack")),
       );
-      const listModels = () => [
-        {
-          provider: "offline",
-          id: "fast",
-          name: "Offline Fast",
-          key: "offline/fast",
-          reasoning: true,
-          contextWindow: 128_000,
-          maxTokens: 8_192,
-          input: ["text"],
-        },
-      ];
+      const listModels = makeOfflineFastModelList();
       const defaultModel = () => ({ provider: "offline", modelId: "fast" });
 
       const server = await FabricDaemonServer.start({
@@ -2137,6 +2146,515 @@ const runWave6Checks = async (tempRoot, record) => {
   }
 };
 
+const certWave7PoolFairness = (store, tempRoot, now) => {
+  for (let i = 0; i < 40; i += 1) {
+    store.enqueueJob(
+      {
+        kind: "prompt",
+        pool: "pool-a",
+        priority: 5,
+        cwd: path.join(tempRoot, "repo-busy"),
+        payload: { prompt: `busy-${i}` },
+      },
+      now + i,
+    );
+  }
+  for (let i = 0; i < 4; i += 1) {
+    store.enqueueJob(
+      {
+        kind: "prompt",
+        pool: `pool-b-${i}`,
+        priority: 1,
+        cwd: path.join(tempRoot, "repo-ready"),
+        payload: { prompt: `ready-${i}` },
+      },
+      now + 100 + i,
+    );
+  }
+  const claimed = store.claimNextDueJobs(4, now + 1_000, new Set(["pool-a"]));
+  const poolBCount = claimed.filter((job) => job.pool.startsWith("pool-b-")).length;
+  return { claimedLength: claimed.length, poolBCount };
+};
+
+const certWave7PerRepoBreakers = (store, tempRoot, now) => {
+  const repoA = path.join(tempRoot, "w7-repo-a");
+  const repoB = path.join(tempRoot, "w7-repo-b");
+  const repoPolicy = {
+    maxConsecutiveFailures: 2,
+    maxWindowSpendUsd: 0,
+    spendWindowMs: 3_600_000,
+    maxTriggersPerWindow: 0,
+    triggerWindowMs: 60_000,
+    cooldownMs: 60_000,
+  };
+  const permissivePolicy = { ...repoPolicy, maxConsecutiveFailures: 10 };
+  store.recordTriggerOutcome(`repo:${repoA}`, "failed", repoPolicy, now);
+  const tripRes = store.recordTriggerOutcome(`repo:${repoA}`, "failed", repoPolicy, now + 1);
+  const admA = store.enqueueTriggeredJob(
+    {
+      kind: "prompt",
+      cwd: repoA,
+      repoRoot: repoA,
+      triggerSource: "schedule:a",
+      payload: { prompt: "a" },
+    },
+    {
+      scopeKey: "schedule:a",
+      repoScopeKey: `repo:${repoA}`,
+      globalPolicy: permissivePolicy,
+      repoPolicy,
+      scopePolicy: permissivePolicy,
+    },
+    now + 2,
+  );
+  const admB = store.enqueueTriggeredJob(
+    {
+      kind: "prompt",
+      cwd: repoB,
+      repoRoot: repoB,
+      triggerSource: "schedule:b",
+      payload: { prompt: "b" },
+    },
+    {
+      scopeKey: "schedule:b",
+      repoScopeKey: `repo:${repoB}`,
+      globalPolicy: permissivePolicy,
+      repoPolicy,
+      scopePolicy: permissivePolicy,
+    },
+    now + 3,
+  );
+  return {
+    tripped: Boolean(tripRes.tripped),
+    repoABlocked: !admA.enqueued,
+    repoBAllowed: admB.enqueued,
+  };
+};
+
+const certWave7FairnessAndBreakers = async (tempRoot, record) => {
+  const store = await DaemonFactoryStore.open(path.join(tempRoot, "w7-pool-breaker.sqlite"));
+  try {
+    const now = 1_700_900_000_000;
+    const { claimedLength, poolBCount } = certWave7PoolFairness(store, tempRoot, now);
+    const { tripped, repoABlocked, repoBAllowed } = certWave7PerRepoBreakers(store, tempRoot, now);
+    const passed = claimedLength === 4 && poolBCount === 4 && tripped && repoABlocked && repoBAllowed;
+    record(
+      "wave7_pool_fairness_and_per_repo_breaker",
+      passed,
+      `poolBClaimed=${poolBCount}/4 repoABlocked=${repoABlocked} repoBAllowed=${repoBAllowed}`,
+    );
+    return { poolBCount, repoABlocked, repoBAllowed };
+  } finally {
+    store.close();
+  }
+};
+
+const setupWave7RuntimeFixture = async (baseDir) => {
+  const agentDir = path.join(baseDir, "agent");
+  const runtimeDir = path.join(baseDir, "run");
+  const stateParent = path.join(baseDir, "state");
+  const stateDir = path.join(stateParent, DAEMON_STATE_SCHEMA_VERSION);
+  const repoDir = path.join(baseDir, "repo-main");
+  const secondRepoDir = path.join(baseDir, "repo-second");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(secondRepoDir, { recursive: true });
+  fs.mkdirSync(path.join(stateParent, "legacy-v0"), { recursive: true });
+  fs.writeFileSync(path.join(stateParent, "legacy-v0", "stale.txt"), "stale", "utf8");
+  initGitRepo(repoDir, {
+    "app.mjs": "export const v = 1;\n",
+    "notes.txt": "baseline\n",
+  });
+  initGitRepo(secondRepoDir, {
+    "readme.txt": "second\n",
+  });
+  fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, ".pi", "factory.json"),
+    `${JSON.stringify(
+      {
+        version: 1,
+        schedules: [
+          {
+            id: "nightly-check",
+            name: "nightly-check",
+            kind: "cron",
+            cronExpr: "0 0 * * *",
+            jobKind: "prompt",
+            cwd: ".",
+            payload: { prompt: "nightly", worktree: false },
+            enabled: false,
+          },
+        ],
+        actors: [
+          {
+            id: "repo-watcher",
+            name: "repo-watcher",
+            cwd: ".",
+            definition: {
+              instructions: "Watch repo events.",
+              topics: ["factory.job.completed"],
+              timeoutMs: 10_000,
+            },
+            enabled: false,
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(repoDir, ".pi", "fabric.json"),
+    `${JSON.stringify({ agents: { codingPipeline: { defaultAutoRebase: false } } })}\n`,
+    "utf8",
+  );
+
+  // Seed an aged terminal session row and an actor row before server boots.
+  const preIndex = await DaemonIndexDb.open(path.join(stateDir, "index.sqlite"));
+  const oldTs = Date.now() - 2 * 24 * 60 * 60 * 1_000;
+  preIndex.upsert({
+    id: "w7-old-session",
+    shardId: 0,
+    durableId: "dur-w7-old-session",
+    kind: "session",
+    name: "old-session",
+    cwd: repoDir,
+    status: "completed",
+    fullCodeMode: true,
+    turns: 1,
+    toolCalls: 0,
+    createdAt: oldTs,
+    updatedAt: oldTs,
+  });
+  preIndex.upsert({
+    id: "actor:keep-me",
+    shardId: 0,
+    durableId: "dur-actor-keep-me",
+    kind: "actor",
+    name: "keep-actor",
+    cwd: repoDir,
+    status: "completed",
+    fullCodeMode: true,
+    turns: 1,
+    toolCalls: 0,
+    createdAt: oldTs,
+    updatedAt: oldTs,
+  });
+  preIndex.close();
+  return { agentDir, runtimeDir, stateDir, repoDir, secondRepoDir };
+};
+
+const certWave7DecisionSweeper = async (client, repoDir) => {
+  const dStore = new DecisionStore(
+    new MeshStore(path.join(repoDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000),
+    { id: "cert-w7-agent", name: "cert-w7-agent", kind: "agent" },
+  );
+  const dec = await dStore.raise({
+    kind: "question",
+    title: "Cert expiring decision",
+    deadline: Date.now() + 90,
+    onExpire: "cancel",
+  });
+  return waitForCondition(async () => {
+    const { events } = await client.factoryEventsList({ topic: "factory.decision.expired", limit: 10 });
+    return events.find((e) => e.payload.id === dec.id);
+  }, 8_000, "active decision expiry sweep");
+};
+
+const certWave7StorageHygiene = async (client, server, repoDir, record) => {
+  const expiredEvent = await certWave7DecisionSweeper(client, repoDir);
+  fs.mkdirSync(path.dirname(server.paths.logPath), { recursive: true });
+  fs.writeFileSync(
+    server.paths.logPath,
+    Array.from({ length: 40 }, (_, i) => `log-line-${i} ${"x".repeat(40)}`).join("\n") + "\n",
+    "utf8",
+  );
+  const gcRes = await client.gc({
+    olderThanDays: 1,
+    pruneTerminalSessions: true,
+    checkpointWal: true,
+    rotateLog: true,
+    pruneLegacyDirs: true,
+  });
+  const logTail = readLogTail(`${server.paths.logPath}.1`, 5);
+  const gcEvent = await waitForCondition(async () => {
+    const { events } = await client.factoryEventsList({ topic: "factory.gc.completed", limit: 10 });
+    return events[0];
+  }, 5_000, "factory.gc.completed event");
+
+  const gcPassed =
+    Boolean(expiredEvent) &&
+    (gcRes.prunedSessions ?? 0) >= 1 &&
+    gcRes.walCheckpointed === true &&
+    gcRes.logRotated === true &&
+    gcRes.prunedLegacyDirs.length === 1 &&
+    fs.existsSync(`${server.paths.logPath}.1`) &&
+    logTail.split("\n").length === 5 &&
+    Boolean(gcEvent);
+
+  record(
+    "wave7_active_decision_sweep_and_gc_hygiene",
+    gcPassed,
+    `expiredDec=${Boolean(expiredEvent)} prunedSessions=${gcRes.prunedSessions ?? 0} wal=${Boolean(gcRes.walCheckpointed)} logRotated=${Boolean(gcRes.logRotated)} legacy=${gcRes.prunedLegacyDirs.length}`,
+  );
+  return {
+    expiredEventId: expiredEvent?.payload?.id,
+    prunedSessions: gcRes.prunedSessions ?? 0,
+    walCheckpointed: Boolean(gcRes.walCheckpointed),
+    logRotated: Boolean(gcRes.logRotated),
+    legacyRemoved: gcRes.prunedLegacyDirs.length,
+  };
+};
+
+const certWave7HealerAndZeroLlmRecovery = async (client, repoDir, getLlmCalls, record) => {
+  const baseHealerInput = {
+    deterministicAttempts: 0,
+    maxDeterministicAttempts: 3,
+    llmAttempts: 0,
+    maxLlmAttempts: 1,
+    breakerOpen: false,
+  };
+  const dSuppress = decideDaemonFactoryHealer({
+    ...baseHealerInput,
+    trigger: "DirtyParent",
+    isHealerJob: true,
+    allowLlmHeal: true,
+  });
+  const dDirtyRetry = decideDaemonFactoryHealer({
+    ...baseHealerInput,
+    trigger: "DirtyParent",
+    isHealerJob: false,
+    allowLlmHeal: false,
+  });
+  const dCodeEsc = decideDaemonFactoryHealer({
+    ...baseHealerInput,
+    trigger: "DeadLetterCode",
+    isHealerJob: false,
+    allowLlmHeal: false,
+  });
+  const dCodeLlm = decideDaemonFactoryHealer({
+    ...baseHealerInput,
+    trigger: "DeadLetterCode",
+    isHealerJob: false,
+    allowLlmHeal: true,
+  });
+
+  fs.writeFileSync(path.join(repoDir, "notes.txt"), "uncommitted-parent-edit\n", "utf8");
+  const job = await client.factoryEnqueueJob({
+    kind: "prompt",
+    prompt: "update app.mjs",
+    cwd: repoDir,
+    worktree: true,
+    autoCommit: true,
+    autoMerge: { cleanup: true, parkOnDirtyParent: true },
+  });
+  await waitForCondition(async () => {
+    const { events } = await client.factoryEventsList({ topic: "factory.worktree.parked", limit: 20 });
+    return events.find((e) => e.jobId === job.id && e.payload.parkReason === "dirty_parent");
+  }, 15_000, "dirty_parent park event");
+  const llmCallsAtPark = getLlmCalls();
+
+  runGit(repoDir, ["checkout", "--", "notes.txt"]);
+  const healedJob = await waitForCondition(async () => {
+    const cur = await client.factoryGetJob(job.id);
+    return cur?.mergeOutcome === "merged" ? cur : undefined;
+  }, 10_000, "zero-LLM dirty_parent auto-heal");
+  const healerEvents = (await client.factoryEventsList({ topic: "factory.healer.action", limit: 20 })).events;
+  const appContentAfterHeal = fs.readFileSync(path.join(repoDir, "app.mjs"), "utf8");
+  const llmCallsAfter = getLlmCalls();
+
+  const healerPassed =
+    dSuppress.action === "SuppressRecursive" &&
+    !dSuppress.usesLlm &&
+    dDirtyRetry.action === "RetryDeterministic" &&
+    !dDirtyRetry.usesLlm &&
+    dCodeEsc.action === "EscalateDecision" &&
+    !dCodeEsc.usesLlm &&
+    dCodeLlm.action === "EnqueueLlmHeal" &&
+    dCodeLlm.usesLlm &&
+    llmCallsAfter === llmCallsAtPark &&
+    healedJob.mergeOutcome === "merged" &&
+    appContentAfterHeal.includes("export const v = 2;") &&
+    healerEvents.some((e) => e.payload.action === "RetryDeterministic");
+
+  record(
+    "wave7_verified_healer_and_zero_llm_recovery",
+    healerPassed,
+    `llmCallsAtPark=${llmCallsAtPark} llmCallsAfterHeal=${llmCallsAfter} mergeOutcome=${healedJob.mergeOutcome} healerEvents=${healerEvents.length}`,
+  );
+  return {
+    llmCallsBefore: llmCallsAtPark,
+    llmCallsAfter,
+    zeroExtraLlmCalls: llmCallsAfter === llmCallsAtPark,
+    mergeOutcome: healedJob.mergeOutcome,
+    healerActions: healerEvents.length,
+  };
+};
+
+const certWave7ManifestHealerAndReload = async (
+  client,
+  tempRoot,
+  repoDir,
+  secondRepoDir,
+  manifestCheck,
+  reloadCodes,
+  record,
+) => {
+  const reloadRes = await client.reload();
+  await waitForCondition(() => (reloadCodes.length > 0 ? reloadCodes[0] : undefined), 5_000, "reload exit code 75");
+
+  const unwatchCleanupStore = await DaemonFactoryStore.open(path.join(tempRoot, "w7-unwatch-unit.sqlite"));
+  try {
+    reconcileRepoManifest(unwatchCleanupStore, secondRepoDir);
+    removeRepoManifestEntries(unwatchCleanupStore, secondRepoDir);
+  } finally {
+    unwatchCleanupStore.close();
+  }
+  const logRotatedHelper = rotateLogFileIfNeeded(path.join(tempRoot, "nonexistent.log"), 100);
+
+  const repoReloadPassed =
+    manifestCheck.watchRes.sync.synced === true &&
+    manifestCheck.watchRes.sync.schedulesUpserted === 1 &&
+    manifestCheck.watchRes.sync.actorsUpserted === 1 &&
+    manifestCheck.actorsAfterWatch.length >= 1 &&
+    manifestCheck.badFailedClosed &&
+    reloadRes.reloading === true &&
+    reloadRes.exitCode === DAEMON_RELOAD_EXIT_CODE &&
+    reloadCodes[0] === DAEMON_RELOAD_EXIT_CODE &&
+    logRotatedHelper === false;
+
+  record(
+    "wave7_repo_manifest_and_supervised_reload",
+    repoReloadPassed,
+    `schedulesUpserted=${manifestCheck.watchRes.sync.schedulesUpserted} badFailedClosed=${manifestCheck.badFailedClosed} reloadExit=${reloadCodes[0]}`,
+  );
+  return {
+    schedulesUpserted: manifestCheck.watchRes.sync.schedulesUpserted,
+    actorsUpserted: manifestCheck.watchRes.sync.actorsUpserted,
+    badFailedClosed: manifestCheck.badFailedClosed,
+    reloadExitCode: reloadCodes[0],
+  };
+};
+
+const runWave7Checks = async (tempRoot, record) => {
+  const isolatedTmp = path.join(tempRoot, "w7-tmp");
+  fs.mkdirSync(isolatedTmp, { recursive: true });
+  const prevTmp = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
+  process.env.TMPDIR = isolatedTmp;
+  process.env.TMP = isolatedTmp;
+  process.env.TEMP = isolatedTmp;
+
+  const summary = {};
+  try {
+    summary.fairnessAndBreaker = await certWave7FairnessAndBreakers(tempRoot, record);
+
+    const { agentDir, runtimeDir, stateDir, repoDir, secondRepoDir } = await setupWave7RuntimeFixture(
+      path.join(tempRoot, "w7-runtime"),
+    );
+
+    let llmCalls = 0;
+    let turnStep = 0;
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: true, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 24 }, () => () => {
+        turnStep += 1;
+        llmCalls += 1;
+        if (turnStep === 1) {
+          return fauxAssistantMessage(
+            [
+              fauxToolCall("fabric_exec", {
+                code: 'return await pi.write({ path: "app.mjs", content: "export const v = 2;\\n" });',
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        }
+        return fauxAssistantMessage("done");
+      }),
+    );
+
+    const reloadCodes = [];
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "certw7",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      factoryDecisionSweepIntervalMs: 40,
+      factoryAutoGcLogMaxBytes: 512,
+      factoryHealerEnabled: true,
+      factoryHealerAllowLlm: false,
+      factoryHealerMaxDeterministicAttempts: 3,
+      factoryHealerBaseRetryDelayMs: 50,
+      onReloadRequested: (code) => {
+        reloadCodes.push(code);
+      },
+      models,
+      listModels: makeOfflineFastModelList(),
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+    });
+    let client;
+    try {
+      client = await FabricDaemonClient.connectExisting({
+        agentDir,
+        runtimeDir,
+        stateDir,
+        buildHash: "certw7",
+      });
+      if (!client) throw new Error("Failed to connect Wave 7 client");
+
+      const watchRes = await client.factoryReposWatch(repoDir);
+      await client.factoryReposWatch(secondRepoDir);
+      const schedulesAfterWatch = (await client.factoryListSchedules()).schedules;
+      const actorsAfterWatch = (await client.factoryListActors()).actors;
+
+      fs.writeFileSync(path.join(repoDir, ".pi", "factory.json"), "{ invalid json", "utf8");
+      const badSyncRes = await client.factoryReposSync(repoDir);
+      const repoAfterBad = (await client.factoryReposList()).repos.find((r) => r.repoRoot === repoDir);
+      const schedulesAfterBad = (await client.factoryListSchedules()).schedules;
+      const badFailedClosed =
+        badSyncRes.results[0]?.synced === false &&
+        Boolean(repoAfterBad?.lastError) &&
+        schedulesAfterBad.length === schedulesAfterWatch.length;
+      await client.factoryReposUnwatch(secondRepoDir);
+
+      summary.sweepAndGc = await certWave7StorageHygiene(client, server, repoDir, record);
+      summary.healer = await certWave7HealerAndZeroLlmRecovery(client, repoDir, () => llmCalls, record);
+      summary.repoAndReload = await certWave7ManifestHealerAndReload(
+        client,
+        tempRoot,
+        repoDir,
+        secondRepoDir,
+        { watchRes, actorsAfterWatch, badFailedClosed },
+        reloadCodes,
+        record,
+      );
+    } finally {
+      client?.close();
+      await server.close();
+    }
+
+    return summary;
+  } finally {
+    for (const [key, value] of Object.entries(prevTmp)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+};
+
 export const runFactoryGateCert = async () => {
   const tempRoot = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-factory-cert-")),
@@ -2156,6 +2674,7 @@ export const runFactoryGateCert = async () => {
     const rssBackpressure = await runRssBackpressureChecks(tempRoot, record);
     const wave5 = await runWave5Checks(tempRoot, record);
     const wave6 = await runWave6Checks(tempRoot, record);
+    const wave7 = await runWave7Checks(tempRoot, record);
 
     const evaluation = {
       passed: checks.every((entry) => entry.passed),
@@ -2179,6 +2698,7 @@ export const runFactoryGateCert = async () => {
         rssBackpressure,
         wave5,
         wave6,
+        wave7,
       },
       evaluation,
     };

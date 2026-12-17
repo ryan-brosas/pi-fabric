@@ -54,6 +54,7 @@ export interface DaemonFactoryEngineOptions {
   autoGcIntervalMs?: number;
   runAutoGc?: () => Promise<void>;
   isClosing?: () => boolean;
+  isClaimPaused?: () => boolean;
 }
 
 export type FactoryEventListener = (event: DaemonFactoryEvent) => void;
@@ -243,6 +244,15 @@ export class DaemonFactoryEngine {
     const res = this.#store.resetBreakerDetailed(scopeKey, this.#now());
     if (res.recovered) this.#emitBreakerRecovered(res.recovered);
     return res.reset;
+  }
+
+  isBreakerOpen(scopeKey: string): boolean {
+    return this.#store.isBreakerOpen(scopeKey, this.#now());
+  }
+
+  refreshExternalChanges(): void {
+    this.#syncMeshMonitors();
+    this.#emitPins();
   }
 
   /** Subscribes to persisted factory events. Listener exceptions are swallowed. Returns an unsubscribe. */
@@ -580,12 +590,14 @@ export class DaemonFactoryEngine {
       if (event.cwd && actor.meshRoot && path.resolve(event.cwd) !== actor.cwd) continue;
       if (!shouldDispatchFactoryEventToActor(event, actor).dispatch) continue;
       const scopeKey = `factory:${actor.id}`;
+      const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(actor.cwd);
       const triggered = this.#store.enqueueTriggeredJob(
         {
           kind: "actor_turn",
           actorId: actor.id,
           pool: `actor:${actor.id}`,
           cwd: actor.cwd,
+          repoRoot,
           message: formatFactoryEventPrompt(event, actor),
           data: { topic: event.topic, factoryEventSeq: event.seq, factoryEventId: event.id },
           payload: { originActorId: actor.id, hopDepth: nextHopDepth(event) },
@@ -594,6 +606,7 @@ export class DaemonFactoryEngine {
         },
         {
           scopeKey,
+          ...(repoScopeKey ? { repoScopeKey, repoPolicy: this.#globalPolicy } : {}),
           globalPolicy: this.#globalPolicy,
           scopePolicy: mergeBreakerPolicy(this.#globalPolicy, actor.definition.limits),
         },
@@ -627,13 +640,27 @@ export class DaemonFactoryEngine {
     for (const waiter of waiters) waiter.resolve(job);
   }
 
+  #resolveRepoScopeForCwd(cwd: string): { repoRoot: string; repoScopeKey?: string } {
+    const matched = this.#store.findEnabledRepoForCwd(cwd);
+    const repoRoot = matched?.repoRoot ?? path.resolve(cwd);
+    return matched ? { repoRoot, repoScopeKey: `repo:${matched.repoRoot}` } : { repoRoot };
+  }
+
+  #repoBreakerScopeForRoot(repoRoot: string): string | undefined {
+    return this.#resolveRepoScopeForCwd(repoRoot).repoScopeKey;
+  }
+
+  #repoBreakerScopeForJob(job: DaemonFactoryJob): string | undefined {
+    return this.#repoBreakerScopeForRoot(job.repoRoot ?? job.cwd);
+  }
+
   #policyForScope(scopeKey: string): ResolvedFactoryBreakerPolicy {
     if (scopeKey.startsWith("schedule:")) {
       const schedule = this.#store.getSchedule(scopeKey.slice("schedule:".length));
       return mergeBreakerPolicy(this.#globalPolicy, schedule?.limits);
     }
     if (scopeKey.startsWith("mesh:") || scopeKey.startsWith("factory:")) {
-      const actor = this.#store.getActor(scopeKey.slice(scopeKey.indexOf(":") + 1));
+      const actor = this.#store.getActorById(scopeKey.slice(scopeKey.indexOf(":") + 1));
       return mergeBreakerPolicy(this.#globalPolicy, actor?.definition.limits);
     }
     return this.#globalPolicy;
@@ -747,9 +774,11 @@ export class DaemonFactoryEngine {
     this.#ticking = true;
     try {
       const now = this.#now();
-      const dueSchedules = this.#store.claimDueSchedules(now);
+      const claimPaused = this.#options.isClaimPaused?.() === true;
+      const dueSchedules = claimPaused ? [] : this.#store.claimDueSchedules(now);
       for (const { schedule, dueAt } of dueSchedules) {
         const scopeKey = `schedule:${schedule.id}`;
+        const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(schedule.cwd);
         const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, schedule.limits);
         const triggered = this.#store.enqueueTriggeredJob(
           {
@@ -759,11 +788,13 @@ export class DaemonFactoryEngine {
             priority: schedule.priority,
             maxAttempts: schedule.maxAttempts,
             cwd: schedule.cwd,
+            repoRoot,
             idempotencyKey: `sched:${schedule.id}:${dueAt}`,
             triggerSource: scopeKey,
           },
           {
             scopeKey,
+            ...(repoScopeKey ? { repoScopeKey, repoPolicy: this.#globalPolicy } : {}),
             globalPolicy: this.#globalPolicy,
             scopePolicy,
           },
@@ -786,7 +817,7 @@ export class DaemonFactoryEngine {
       if (this.#isShuttingDown()) return;
       if (rssThrottled) {
         this.#maybeRunAutoGc(now, true);
-      } else {
+      } else if (this.#options.isClaimPaused?.() !== true) {
         const availableSlots = this.#maxConcurrent - this.#activeJobs.size;
         if (availableSlots > 0) {
           const claimed = this.#store.claimNextDueJobs(availableSlots, now, this.#activePools);
@@ -812,7 +843,7 @@ export class DaemonFactoryEngine {
         let outcome: { conversationId?: string; result: unknown; costUsd?: number };
         if (running.kind === "actor_turn") {
           const actorId = typeof running.payload.actorId === "string" ? running.payload.actorId : "";
-          const actor = this.#store.getActor(actorId);
+          const actor = this.#store.getActorById(actorId);
           if (!actor) throw new Error(`Missing daemon factory actor ${actorId}`);
           this.#store.updateActorStatus(actor.id, "running", null, this.#now(), this.#now());
           try {
@@ -840,7 +871,11 @@ export class DaemonFactoryEngine {
           costUsd,
         );
         if (completed) {
+          const repoScopeKey = this.#repoBreakerScopeForJob(completed);
           this.#recordScopeOutcome("global", "completed", this.#globalPolicy, settledAt);
+          if (repoScopeKey) {
+            this.#recordScopeOutcome(repoScopeKey, "completed", this.#globalPolicy, settledAt);
+          }
           if (completed.triggerSource) {
             this.#recordScopeOutcome(
               completed.triggerSource,
@@ -874,8 +909,19 @@ export class DaemonFactoryEngine {
           costUsd,
         );
         if (failed) {
+          const repoScopeKey = this.#repoBreakerScopeForJob(failed);
           if (failed.status === "DeadLetter") {
-            this.#recordScopeOutcome("global", "failed", this.#globalPolicy, settledAt);
+            if (repoScopeKey) {
+              const globalSpend = this.#store.checkSpendBreaker("global", this.#globalPolicy, settledAt);
+              if (globalSpend.tripped) {
+                this.#emitBreakerTripped(globalSpend.tripped);
+              } else if (globalSpend.breaker.state === "half_open") {
+                this.#recordScopeOutcome("global", "failed", this.#globalPolicy, settledAt);
+              }
+              this.#recordScopeOutcome(repoScopeKey, "failed", this.#globalPolicy, settledAt);
+            } else {
+              this.#recordScopeOutcome("global", "failed", this.#globalPolicy, settledAt);
+            }
             if (failed.triggerSource) {
               this.#recordScopeOutcome(
                 failed.triggerSource,
@@ -889,6 +935,9 @@ export class DaemonFactoryEngine {
           } else if (failed.status === "RetryWait") {
             this.#emitJobEvent(failed, "failed");
             this.#checkScopeSpend("global", this.#globalPolicy, settledAt);
+            if (repoScopeKey) {
+              this.#checkScopeSpend(repoScopeKey, this.#globalPolicy, settledAt);
+            }
             if (failed.triggerSource) {
               this.#checkScopeSpend(
                 failed.triggerSource,
@@ -981,18 +1030,20 @@ export class DaemonFactoryEngine {
       if (event.from.id === actor.id || event.from.id === `actor:${actor.id}`) continue;
       if (!actor.definition.topics.some((pattern) => matchFactoryTopic(pattern, event.topic))) continue;
       const scopeKey = `mesh:${actor.id}`;
-      const currentActor = this.#store.getActor(actor.id) ?? actor;
+      const currentActor = this.#store.getActorById(actor.id) ?? actor;
       if (currentActor.cursorSeq !== undefined && event.sequence <= currentActor.cursorSeq) {
         continue;
       }
       const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, actor.definition.limits);
       const message = event.text ?? `Mesh event on ${event.topic} from ${event.from.name}`;
+      const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(actor.cwd);
       const triggered = this.#store.enqueueTriggeredJob(
         {
           kind: "actor_turn",
           actorId: actor.id,
           pool: `actor:${actor.id}`,
           cwd: actor.cwd,
+          repoRoot,
           message,
           data: event.data !== undefined ? { topic: event.topic, data: event.data, from: event.from } : { topic: event.topic, from: event.from },
           idempotencyKey: `mesh:${actor.id}:${event.sequence}`,
@@ -1000,6 +1051,7 @@ export class DaemonFactoryEngine {
         },
         {
           scopeKey,
+          ...(repoScopeKey ? { repoScopeKey, repoPolicy: this.#globalPolicy } : {}),
           globalPolicy: this.#globalPolicy,
           scopePolicy,
         },
