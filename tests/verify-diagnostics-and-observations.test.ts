@@ -9,7 +9,8 @@ import {
   recordPipelineObservations,
   runVerifyFixLoop,
 } from "../src/agents/coding-pipeline.js";
-import { createDaemonMemoryProvider, formatDaemonObservationsSection } from "../src/daemon/memory-bridge.js";
+import { createDaemonMemoryProvider } from "../src/daemon/memory-bridge.js";
+import { formatDaemonObservationsSection } from "../src/daemon/observations-section.js";
 import { createDaemonPolicyExtension, FabricMetaDoc } from "../src/daemon/policy-extension.js";
 import { appendObservation, listObservations } from "../src/memory/observations.js";
 import type { CodingPipelineVerifyAttempt } from "../src/core/verify-types.js";

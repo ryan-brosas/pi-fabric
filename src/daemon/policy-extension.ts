@@ -16,7 +16,7 @@ import {
 import { writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard.js";
 import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
-import { formatDaemonObservationsSection } from "./memory-bridge.js";
+import { formatDaemonObservationsSection } from "./observations-section.js";
 import { stepDaemonApproval } from "../verified/daemon.js";
 import type { DaemonBashSandboxMode, DaemonConversationKind, DaemonPendingApproval } from "./protocol.js";
 import type { DaemonWorkspaceCache } from "./repo-index.js";
