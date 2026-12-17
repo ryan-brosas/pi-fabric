@@ -944,16 +944,28 @@ interface FabricAgentsApi {
     runAt?: number;
     idempotencyKey?: string;
     name?: string;
+    rootId?: string;
+    parentJobId?: string;
+    dependsOn?: string[];
+    onDependencyFailure?: "fail" | "block" | "skip";
+    worktree?: boolean;
+    worktreeSetup?: string;
+    verify?: unknown;
+    autoCommit?: boolean;
+    autoMerge?: unknown;
+    commitMessage?: string;
+    seed?: "context-pack";
+    injectUpstream?: boolean;
   }): Promise<Record<string, unknown>>;
   jobs(args?: {
-    status?: "Queued" | "Claimed" | "Running" | "Completed" | "RetryWait" | "DeadLetter" | "Cancelled";
+    status?: "WaitingDeps" | "Queued" | "Claimed" | "Running" | "Completed" | "RetryWait" | "DeadLetter" | "Cancelled";
     pool?: string;
     kind?: "prompt" | "agent" | "actor_turn";
     limit?: number;
     offset?: number;
   }): Promise<Array<Record<string, unknown>>>;
   job(args: { id: string }): Promise<Record<string, unknown> | null>;
-  retryJob(args: { id: string }): Promise<Record<string, unknown>>;
+  retryJob(args: { id: string; cascade?: boolean }): Promise<Record<string, unknown>>;
   cancelJob(args: { id: string }): Promise<Record<string, unknown>>;
   schedule(args: {
     id?: string;

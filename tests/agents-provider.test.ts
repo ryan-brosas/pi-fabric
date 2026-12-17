@@ -32,6 +32,8 @@ import type {
 import type { FabricInvocationContext } from "../src/protocol.js";
 import { FabricControlPlane } from "../src/topology/control-plane.js";
 import { AgentsProvider, collectAgentToolPreviewNodes } from "../src/providers/agents-provider.js";
+import { AGENTS_ACTION_DESCRIPTORS } from "../src/providers/agents-actions.js";
+import { FabricDaemonClient } from "../src/daemon/client.js";
 import { ResidencyClient } from "../src/residency/client.js";
 import { RESIDENT_HOST_FORMAT, residentRoot } from "../src/residency/protocol.js";
 import { Value } from "typebox/value";
@@ -3418,6 +3420,73 @@ describe("AgentsProvider durable runs from an earlier session", () => {
       await expect(provider.invoke("wait", { id: "8".repeat(32) }, context)).rejects.toThrow(/Unknown Fabric agent/);
     } finally {
       await residency.close();
+    }
+  });
+});
+
+describe("AgentsProvider factory DAG schemas and retryJob cascade", () => {
+  it("exposes enqueue DAG/pipeline fields, WaitingDeps job status filter, and retryJob cascade schema", () => {
+    const enqueueDesc = AGENTS_ACTION_DESCRIPTORS.find((d) => d.name === "enqueue")!;
+    const jobsDesc = AGENTS_ACTION_DESCRIPTORS.find((d) => d.name === "jobs")!;
+    const retryDesc = AGENTS_ACTION_DESCRIPTORS.find((d) => d.name === "retryJob")!;
+
+    expect(
+      Value.Check(enqueueDesc.inputSchema, {
+        prompt: "downstream step",
+        rootId: "root-1",
+        parentJobId: "job-parent",
+        dependsOn: ["job-a", "job-b"],
+        onDependencyFailure: "skip",
+        worktree: true,
+        worktreeSetup: "bun install",
+        verify: { command: "bun run typecheck" },
+        autoCommit: true,
+        autoMerge: { strategy: "ff-only", verifyAfterMerge: true },
+        commitMessage: "feat: step",
+        seed: "context-pack",
+        injectUpstream: false,
+      }),
+    ).toBe(true);
+    expect(Value.Check(enqueueDesc.inputSchema, { prompt: "bad", unknownExtra: 1 })).toBe(false);
+
+    expect(Value.Check(jobsDesc.inputSchema, { status: "WaitingDeps" })).toBe(true);
+    expect(Value.Check(retryDesc.inputSchema, { id: "job-1", cascade: true })).toBe(true);
+    expect(Value.Check(retryDesc.inputSchema, { id: "job-1", extra: true })).toBe(false);
+  });
+
+  it("forwards retryJob cascade: true to FabricDaemonClient.factoryRetryJob", async () => {
+    const { provider } = setup();
+    const factoryRetryJob = vi.fn(async (id: string, opts?: { cascade?: boolean }) => ({
+      id,
+      pool: "default",
+      kind: "prompt" as const,
+      payload: { prompt: "x" },
+      status: "Queued" as const,
+      priority: 0,
+      attempts: 0,
+      maxAttempts: 1,
+      nextRunAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      cwd: process.cwd(),
+      ...(opts?.cascade ? { retriedDescendants: ["child-1"] } : {}),
+    }));
+    const close = vi.fn();
+    const spy = vi.spyOn(FabricDaemonClient, "ensureConnected").mockResolvedValue({
+      factoryRetryJob,
+      close,
+    } as unknown as FabricDaemonClient);
+
+    try {
+      const cascaded = await provider.invoke("retryJob", { id: "job-root", cascade: true }, context);
+      expect(factoryRetryJob).toHaveBeenNthCalledWith(1, "job-root", { cascade: true });
+      expect(cascaded).toMatchObject({ id: "job-root", retriedDescendants: ["child-1"] });
+
+      await provider.invoke("retryJob", { id: "job-single" }, context);
+      expect(factoryRetryJob).toHaveBeenNthCalledWith(2, "job-single", undefined);
+      expect(close).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
     }
   });
 });

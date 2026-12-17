@@ -90,7 +90,7 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       factoryEnqueueJob: (params) => callBridge("factoryEnqueueJob", params),
       factoryGetJob: (id) => callBridge("factoryGetJob", { id }),
       factoryListJobs: (filter) => callBridge("factoryListJobs", filter),
-      factoryRetryJob: (id) => callBridge("factoryRetryJob", { id }),
+      factoryRetryJob: (id, options) => callBridge("factoryRetryJob", { id, ...(options?.cascade ? { cascade: true } : {}) }),
       factoryCancelJob: (id) => callBridge("factoryCancelJob", { id }),
       factoryDiffJob: (id, options) => callBridge("factoryDiffJob", { id, ...(options ?? {}) }),
       factoryMergeJob: (id, options) => callBridge("factoryMergeJob", { id, ...(options ?? {}) }),

@@ -53,8 +53,9 @@ import {
   type VerifiedUiPromptPhase,
 } from "../verified/daemon.js";
 import { budgetAdmits } from "../verified/budget.js";
-import { loadFabricConfigForScope } from "../config.js";
+import { DEFAULT_FABRIC_CONFIG, loadFabricConfigForScope, type FabricAgentConfig } from "../config.js";
 import { loadRunnerModules } from "../agents/runner-modules.js";
+import { buildUpstreamDagHandoff } from "./dag-handoff.js";
 import { DaemonFactoryEngine } from "./factory-engine.js";
 import { DaemonFactoryStore } from "./factory-store.js";
 import { DaemonIndexDb } from "./index-db.js";
@@ -87,7 +88,6 @@ import {
   type DaemonEntriesParams,
   type DaemonFactoryActor,
   type DaemonFactoryActorUpsertParams,
-  type DaemonFactoryBreakerLimits,
   type DaemonFactoryEnqueueParams,
   type DaemonFactoryJob,
   type DaemonFactoryJobDiffParams,
@@ -97,8 +97,10 @@ import {
   type DaemonGcParams,
   type DaemonGcResult,
   type DaemonListConversationsParams,
+  type DaemonListParkedWorktreesParams,
   type DaemonModelSummary,
   type DaemonOwnerRecord,
+  type DaemonParkedWorktreeSummary,
   type DaemonPaths,
   type DaemonPendingApproval,
   type DaemonRpcEvent,
@@ -159,6 +161,14 @@ export interface DaemonServerOptions {
   durableExtensionPaths?: readonly string[];
   /** Max concurrent daemon factory jobs (default 4). */
   factoryMaxConcurrent?: number;
+  /** Soft RSS ceiling in MiB before factory job claims pause (0 disables). */
+  factoryMaxRssMb?: number;
+  /** Periodic auto-GC interval in ms for the daemon factory (0 disables). */
+  factoryAutoGcIntervalMs?: number;
+  /** Retention window in days for factory auto-GC. */
+  factoryAutoGcOlderThanDays?: number;
+  /** Whether factory auto-GC prunes aged parked worktrees on terminal conversations. */
+  factoryAutoGcPruneParkedWorktrees?: boolean;
   /** Max active nested child agents per root conversation (0 disables, default 0). */
   maxConcurrentAgents?: number;
   /** Max nested child agent recursion depth (0 disables, default 4). */
@@ -512,7 +522,7 @@ async function spawnRemoteShard(options: {
           case "factoryListJobs":
             return options.bridge.factoryListJobs?.(p as DaemonFactoryJobsFilter);
           case "factoryRetryJob":
-            return options.bridge.factoryRetryJob?.(String(p.id));
+            return options.bridge.factoryRetryJob?.(String(p.id), p.cascade === true ? { cascade: true } : undefined);
           case "factoryCancelJob":
             return options.bridge.factoryCancelJob?.(String(p.id));
           case "factoryDiffJob":
@@ -701,6 +711,22 @@ const isLiveUnixSocket = (socketPath: string): Promise<boolean> =>
     });
   });
 
+const isTerminalConversationStatus = (status: DaemonConversationSummary["status"]): boolean =>
+  status === "completed" || status === "failed" || status === "stopped";
+
+const parseNonNegInt = (raw: unknown): number | undefined => {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : undefined;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  }
+  return undefined;
+};
+
 /**
  * Shared sharded `pi-durable` daemon coordinator server.
  *
@@ -761,6 +787,7 @@ export class FabricDaemonServer {
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
   #closing = false;
+  readonly #activeGcRuns = new Set<Promise<unknown>>();
   #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
   #desktopNotificationsEnabled = false;
@@ -772,7 +799,7 @@ export class FabricDaemonServer {
     factoryStore: DaemonFactoryStore,
     server: net.Server,
     options: DaemonServerOptions,
-    breakerPolicy?: DaemonFactoryBreakerLimits,
+    factoryConfig?: FabricAgentConfig["factory"],
   ) {
     this.paths = paths;
     this.token = token;
@@ -792,11 +819,33 @@ export class FabricDaemonServer {
       process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === "1" ||
       process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS?.toLowerCase() === "true";
     this.#desktopNotificationsEnabled = options.desktopNotifications ?? envDesktopNotify;
+    const factoryDefaults = DEFAULT_FABRIC_CONFIG.agents.factory!;
+    const maxRssMb =
+      parseNonNegInt(options.factoryMaxRssMb) ??
+      parseNonNegInt(process.env.PI_FABRIC_DAEMON_MAX_RSS_MB) ??
+      parseNonNegInt(factoryConfig?.maxRssMb) ??
+      factoryDefaults.maxRssMb ??
+      4096;
+    const autoGcIntervalMs =
+      parseNonNegInt(options.factoryAutoGcIntervalMs) ??
+      parseNonNegInt(factoryConfig?.autoGcIntervalMs) ??
+      factoryDefaults.autoGcIntervalMs ??
+      3_600_000;
+    const autoGcOlderThanDays =
+      parseNonNegInt(options.factoryAutoGcOlderThanDays) ??
+      parseNonNegInt(factoryConfig?.autoGcOlderThanDays) ??
+      factoryDefaults.autoGcOlderThanDays ??
+      30;
+    const autoGcPruneParkedWorktrees =
+      options.factoryAutoGcPruneParkedWorktrees ??
+      factoryConfig?.autoGcPruneParkedWorktrees ??
+      factoryDefaults.autoGcPruneParkedWorktrees ??
+      false;
     this.#factoryEngine = new DaemonFactoryEngine({
       store: factoryStore,
       stateDir: paths.stateDir,
       maxConcurrent: options.factoryMaxConcurrent ?? 4,
-      ...(breakerPolicy ? { breakerPolicy } : {}),
+      ...(factoryConfig ? { breakerPolicy: factoryConfig } : {}),
       runPromptJob: (job) => this.#runFactoryPromptJob(job),
       runActorTurn: (actor, job) => this.#runFactoryActorTurn(actor, job),
       deleteActorConversation: async (actorId) => {
@@ -823,6 +872,44 @@ export class FabricDaemonServer {
         });
       },
       countParkedWorktrees: () => this.#countParkedWorktrees(),
+      maxRssBytes: maxRssMb > 0 ? maxRssMb * 1024 * 1024 : 0,
+      measureRssBytes: () => this.#measureTotalRssBytes(),
+      onRssBackpressureChanged: (event) => {
+        const rssMb = (event.rssBytes / (1024 * 1024)).toFixed(1);
+        const limitMb = (event.limitBytes / (1024 * 1024)).toFixed(1);
+        if (event.active) {
+          process.stderr.write(
+            `[pi-fabric] factory RSS backpressure active (${rssMb} MiB >= ${limitMb} MiB): pausing new job claims\n`,
+          );
+          void this.#sendAlertNotification({
+            title: "Factory RSS backpressure active",
+            body: `Daemon RSS ${rssMb} MiB reached limit ${limitMb} MiB; pausing new job claims`,
+            category: "factory.rss_backpressure",
+            urgency: "critical",
+            glyph: "󰀪",
+          });
+        } else {
+          process.stderr.write(
+            `[pi-fabric] factory RSS backpressure cleared (${rssMb} MiB < ${limitMb} MiB): resuming job claims\n`,
+          );
+        }
+      },
+      autoGcIntervalMs,
+      runAutoGc: async () => {
+        if (this.#closing) return;
+        if (autoGcIntervalMs > 0 && Date.now() - this.startedAt < autoGcIntervalMs) {
+          const maxRssBytes = maxRssMb > 0 ? maxRssMb * 1024 * 1024 : 0;
+          if (maxRssBytes <= 0 || (await this.#measureTotalRssBytes()) < maxRssBytes) {
+            return;
+          }
+        }
+        if (this.#closing) return;
+        await this.runGc({
+          olderThanDays: autoGcOlderThanDays,
+          pruneClosedBreakers: true,
+          pruneParkedWorktrees: autoGcPruneParkedWorktrees,
+        });
+      },
     });
   }
 
@@ -1171,7 +1258,7 @@ export class FabricDaemonServer {
       factoryEnqueueJob: async (params) => this.#factoryEngine.enqueueJob(params),
       factoryGetJob: async (id) => this.#factoryEngine.getJob(id) ?? null,
       factoryListJobs: async (filter) => this.#factoryEngine.listJobs(filter),
-      factoryRetryJob: async (id) => this.#factoryEngine.retryJob(id),
+      factoryRetryJob: async (id, options) => this.#factoryEngine.retryJob(id, options),
       factoryCancelJob: async (id) => this.#factoryEngine.cancelJob(id),
       factoryDiffJob: async (id, options) => this.factoryDiffJob(id, options),
       factoryMergeJob: async (id, options) => this.factoryMergeJob(id, options),
@@ -1540,9 +1627,12 @@ export class FabricDaemonServer {
       ...(postMergeVerify ? { verify: postMergeVerify } : {}),
       ...(onlyWhenBaseMoved !== undefined ? { onlyWhenBaseMoved } : {}),
     });
-    if (result.cleanedUp) {
-      this.#indexDb.setWorktree(resolved.conversationId, null);
-    }
+    this.#updateWorktreeParkState(
+      resolved.conversationId,
+      summary?.worktree ?? leaseToWorktreeMeta(resolved.lease),
+      result,
+      options.dryRun === true,
+    );
     if (
       result.parked &&
       (result.parkReason === "conflicts" || result.parkReason === "post_merge_verify_failed")
@@ -1571,7 +1661,14 @@ export class FabricDaemonServer {
     deleteBranch = false,
   ): Promise<{ cleanedUp: boolean }> {
     const resolved = this.#resolveWorktreeLease(idOrPrefix);
-    if (!resolved) return { cleanedUp: false };
+    if (!resolved) {
+      const summary = this.#indexDb.resolve(idOrPrefix);
+      if (summary?.worktree && !fs.existsSync(summary.worktree.path)) {
+        this.#indexDb.setWorktree(summary.id, null);
+        return { cleanedUp: true };
+      }
+      return { cleanedUp: false };
+    }
     const cleanedUp = await this.#worktrees.cleanup(resolved.conversationId, deleteBranch);
     if (cleanedUp) {
       this.#indexDb.setWorktree(resolved.conversationId, null);
@@ -1883,10 +1980,13 @@ export class FabricDaemonServer {
             : {}),
         });
         pipeline.merge = mergeRes;
-        if (mergeRes.cleanedUp) {
-          this.#indexDb.setWorktree(conversationId, null);
-          activeWorktree = undefined;
-        } else if (mergeRes.parked && mergeRes.parkReason === "post_merge_verify_failed") {
+        activeWorktree = this.#updateWorktreeParkState(
+          conversationId,
+          activeWorktree,
+          mergeRes,
+          false,
+        );
+        if (mergeRes.parked && mergeRes.parkReason === "post_merge_verify_failed") {
           void this.#sendAlertNotification({
             title: "Post-merge verification failed",
             body: `${conversationId}: ${mergeRes.branch} -> ${mergeRes.targetBranch} (worktree parked)`,
@@ -2119,6 +2219,7 @@ export class FabricDaemonServer {
         // Best-effort root context pack: fall back to raw job text.
       }
     }
+    effectiveText = this.#applyUpstreamDagHandoff(job, effectiveText);
 
     const verifyCfg = normalizeVerifyConfig(
       payload.verify as any,
@@ -2155,12 +2256,13 @@ export class FabricDaemonServer {
       ...(worktreeMeta ? { worktree: worktreeMeta } : {}),
     });
     this.#factoryStore.markJobRunning(job.id, conversation.id);
+    const requestId = `${job.id}:a${job.attempts}:${randomUUID().slice(0, 8)}`;
     if (verifyCfg || (worktreeMeta && (autoCommit || autoMergeCfg))) {
       await this.#startConversationWithPipeline({
         conversationId: conversation.id,
         cwd: effectiveCwd,
         content: effectiveText,
-        requestId: job.id,
+        requestId,
         hasWorktree: Boolean(worktreeMeta),
         autoCommit,
         ...(worktreeMeta ? { worktreeMeta } : {}),
@@ -2169,7 +2271,7 @@ export class FabricDaemonServer {
         ...(commitMessage ? { commitMessage } : {}),
       });
     } else {
-      await this.#submitRaw({ conversationId: conversation.id, content: effectiveText, requestId: job.id });
+      await this.#submitRaw({ conversationId: conversation.id, content: effectiveText, requestId });
     }
     const settled = await this.waitForSettlement(conversation.id);
     const costUsd =
@@ -2221,11 +2323,13 @@ export class FabricDaemonServer {
     });
     this.#factoryStore.markJobRunning(job.id, conversation.id);
     const message = typeof job.payload.message === "string" ? job.payload.message : "";
-    const content =
+    const rawContent =
       job.payload.data !== undefined
         ? `${message}\n\n[Actor Event Data]\n${JSON.stringify(job.payload.data, null, 2)}`
         : message;
-    await this.submit({ conversationId: conversation.id, content, requestId: job.id, whenBusy: "followUp" });
+    const content = this.#applyUpstreamDagHandoff(job, rawContent);
+    const requestId = `${job.id}:a${job.attempts}:${randomUUID().slice(0, 8)}`;
+    await this.submit({ conversationId: conversation.id, content, requestId, whenBusy: "followUp" });
     const settled = await this.waitForSettlement(conversation.id, def.timeoutMs);
     const costUsd =
       typeof settled.usage?.cost === "number" && Number.isFinite(settled.usage.cost) && settled.usage.cost > 0
@@ -2252,51 +2356,176 @@ export class FabricDaemonServer {
     };
   }
 
-  #countParkedWorktrees(): number {
-    let count = 0;
-    for (const item of this.#indexDb.listTerminalWithWorktrees()) {
-      if (item.worktree && fs.existsSync(item.worktree.path)) {
-        count += 1;
-      }
+  #applyUpstreamDagHandoff(job: DaemonFactoryJob, text: string): string {
+    if (!job.dependsOn?.length || job.payload.injectUpstream === false) {
+      return text;
     }
-    return count;
+    const upstreams = job.dependsOn.map((depId) => {
+      const depJob = this.#factoryStore.getJob(depId);
+      return {
+        jobId: depId,
+        job: depJob,
+        fallbackWorktree: depJob?.conversationId
+          ? this.#indexDb.get(depJob.conversationId)?.worktree
+          : undefined,
+      };
+    });
+    return buildUpstreamDagHandoff(job, upstreams, text);
   }
 
-  async runGc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
+  #updateWorktreeParkState(
+    conversationId: string,
+    fallbackMeta: DaemonConversationWorktreeMeta | undefined,
+    mergeRes: AgentWorktreeMergeResult,
+    dryRun = false,
+  ): DaemonConversationWorktreeMeta | undefined {
+    if (dryRun) return fallbackMeta;
+    if (mergeRes.cleanedUp) {
+      this.#indexDb.setWorktree(conversationId, null);
+      return undefined;
+    }
+    const current = this.#indexDb.get(conversationId)?.worktree ?? fallbackMeta;
+    if (!current) return undefined;
+    if (mergeRes.parked && mergeRes.parkReason) {
+      const next: DaemonConversationWorktreeMeta = {
+        ...current,
+        parkReason: mergeRes.parkReason,
+        parkedAt: Date.now(),
+      };
+      this.#indexDb.setWorktree(conversationId, next);
+      return next;
+    }
+    if (mergeRes.merged) {
+      const { parkReason: _parkReason, parkedAt: _parkedAt, ...cleared } = current;
+      this.#indexDb.setWorktree(conversationId, cleared);
+      return cleared;
+    }
+    return current;
+  }
+
+  listParkedWorktrees(params: DaemonListParkedWorktreesParams = {}): DaemonParkedWorktreeSummary[] {
+    const includeUnparked = params.includeUnparked === true;
+    const entries: DaemonParkedWorktreeSummary[] = [];
+    for (const item of this.#indexDb.listWithWorktrees()) {
+      const worktree = item.worktree;
+      if (!worktree) continue;
+      const existsOnDisk = fs.existsSync(worktree.path);
+      const isExplicitlyParked = worktree.parkReason !== undefined;
+      if (
+        !includeUnparked &&
+        !isExplicitlyParked &&
+        !(isTerminalConversationStatus(item.status) && existsOnDisk)
+      ) {
+        continue;
+      }
+      entries.push({
+        conversationId: item.id,
+        ...(item.id.startsWith("job:") ? { jobId: item.id.slice(4) } : {}),
+        name: item.name,
+        kind: item.kind,
+        status: item.status,
+        cwd: item.cwd,
+        worktree,
+        existsOnDisk,
+        updatedAt: item.updatedAt,
+      });
+    }
+    entries.sort((a, b) => {
+      const aParked = a.worktree.parkReason !== undefined;
+      const bParked = b.worktree.parkReason !== undefined;
+      if (aParked !== bParked) return aParked ? -1 : 1;
+      if (aParked && bParked) {
+        return (b.worktree.parkedAt ?? b.updatedAt) - (a.worktree.parkedAt ?? a.updatedAt);
+      }
+      return b.updatedAt - a.updatedAt;
+    });
+    return entries;
+  }
+
+  #countParkedWorktrees(): number {
+    return this.listParkedWorktrees().filter((item) => item.existsOnDisk).length;
+  }
+
+  async #measureTotalRssBytes(): Promise<number> {
+    let total = process.memoryUsage().rss;
+    const remoteShards = [...this.#shards.values()].filter((s) => !s.inProcess);
+    if (remoteShards.length === 0) return total;
+    const results = await Promise.all(
+      remoteShards.map((shard) => shard.status().catch(() => undefined)),
+    );
+    for (const snap of results) {
+      if (snap && typeof snap.rssBytes === "number" && Number.isFinite(snap.rssBytes)) {
+        total += snap.rssBytes;
+      }
+    }
+    return total;
+  }
+
+  runGc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
+    const run = this.#runGcInner(params);
+    this.#activeGcRuns.add(run);
+    const untrack = (): void => {
+      this.#activeGcRuns.delete(run);
+    };
+    run.then(untrack, untrack);
+    return run;
+  }
+
+  async #runGcInner(params: DaemonGcParams): Promise<DaemonGcResult> {
+    if (this.#closing) {
+      return {
+        dryRun: params.dryRun === true,
+        prunedConversations: 0,
+        prunedFactoryJobs: 0,
+        prunedLegacyDirs: [],
+        prunedParkedWorktrees: 0,
+        prunedClosedBreakers: 0,
+        freedBytes: 0,
+      };
+    }
     const dryRun = params.dryRun === true;
     const olderThanDays = typeof params.olderThanDays === "number" && Number.isFinite(params.olderThanDays)
       ? Math.max(0, params.olderThanDays)
       : 30;
     const maxAgeMs = olderThanDays * 24 * 60 * 60 * 1000;
     const prunedLegacyDirs: string[] = [];
+    const dryRunClearedWorktreeIds = new Set<string>();
     let prunedParkedWorktrees = 0;
     let freedBytes = 0;
 
     if (params.pruneParkedWorktrees === true) {
-      for (const summary of this.#indexDb.listTerminalWithWorktrees({ maxAgeMs })) {
+      for (const summary of this.#indexDb.listWorktreesForGc({ maxAgeMs })) {
+        if (this.#closing) break;
         if (!summary.worktree) continue;
         if (fs.existsSync(summary.worktree.path)) {
           const wtBytes = measurePathBytes(summary.worktree.path);
           if (dryRun) {
             prunedParkedWorktrees += 1;
             freedBytes += wtBytes;
+            dryRunClearedWorktreeIds.add(summary.id);
           } else {
             this.#worktrees.rehydrateLease(summary.id, summary.worktree);
             const cleaned = await this.#worktrees.cleanup(summary.id, true).catch(() => false);
+            if (this.#closing) break;
             if (cleaned) {
               this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
               prunedParkedWorktrees += 1;
               freedBytes += wtBytes;
             }
           }
-        } else if (!dryRun) {
+        } else if (dryRun) {
+          dryRunClearedWorktreeIds.add(summary.id);
+        } else {
           this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
         }
       }
     }
 
     const prunedConversations = dryRun
-      ? this.#indexDb.countPrunableTerminal({ maxAgeMs })
+      ? this.#indexDb.countPrunableTerminal({
+          maxAgeMs,
+          clearedWorktreeIds: dryRunClearedWorktreeIds,
+        })
       : this.#indexDb.pruneTerminal({ maxAgeMs });
     const prunedFactoryJobs = this.#factoryStore.pruneTerminalJobs(maxAgeMs, dryRun);
 
@@ -3058,7 +3287,13 @@ export class FabricDaemonServer {
           result: { jobs: this.#factoryEngine.listJobs(params as DaemonFactoryJobsFilter) },
         };
       case "factory.jobs.retry":
-        return { handled: true, result: this.#factoryEngine.retryJob(String(params.id ?? "")) };
+        return {
+          handled: true,
+          result: this.#factoryEngine.retryJob(
+            String(params.id ?? ""),
+            params.cascade === true ? { cascade: true } : undefined,
+          ),
+        };
       case "factory.jobs.cancel":
         return { handled: true, result: this.#factoryEngine.cancelJob(String(params.id ?? "")) };
       case "factory.jobs.diff": {
@@ -3130,6 +3365,11 @@ export class FabricDaemonServer {
         if (!scopeKey) throw new Error("factory.breakers.reset requires scopeKey");
         return { handled: true, result: { reset: this.#factoryEngine.resetBreaker(scopeKey) } };
       }
+      case "factory.parked.list":
+        return {
+          handled: true,
+          result: { worktrees: this.listParkedWorktrees(params as DaemonListParkedWorktreesParams) },
+        };
       case "daemon.gc":
         return { handled: true, result: await this.runGc(params as DaemonGcParams) };
       default:
@@ -3248,6 +3488,7 @@ export class FabricDaemonServer {
       });
 
       await this.#factoryEngine.stop().catch(() => undefined);
+      await Promise.allSettled([...this.#activeGcRuns]);
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));
       this.#shards.clear();
       this.#factoryStore.close();

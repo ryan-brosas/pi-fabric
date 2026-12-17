@@ -83,6 +83,12 @@ export interface DaemonModelSummary {
   cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
 
+export type DaemonWorktreeParkReason =
+  | "dirty_parent"
+  | "conflicts"
+  | "diverged"
+  | "post_merge_verify_failed";
+
 export interface DaemonConversationWorktreeMeta {
   gitRoot: string;
   path: string;
@@ -91,6 +97,24 @@ export interface DaemonConversationWorktreeMeta {
   baseRef?: string;
   backend?: "git" | "ovnfs";
   ovnfsName?: string;
+  parkReason?: DaemonWorktreeParkReason;
+  parkedAt?: number;
+}
+
+export interface DaemonParkedWorktreeSummary {
+  conversationId: string;
+  jobId?: string;
+  name: string;
+  kind: DaemonConversationKind;
+  status: DaemonConversationStatus;
+  cwd: string;
+  worktree: DaemonConversationWorktreeMeta;
+  existsOnDisk: boolean;
+  updatedAt: number;
+}
+
+export interface DaemonListParkedWorktreesParams {
+  includeUnparked?: boolean;
 }
 
 export interface DaemonConversationSummary {
@@ -200,7 +224,17 @@ export interface DaemonFactoryEnqueueParams {
   autoMerge?: CodingPipelineAutoMergeInput;
   commitMessage?: string;
   seed?: "context-pack";
+  injectUpstream?: boolean;
 }
+
+export interface DaemonFactoryRetryParams {
+  id: string;
+  cascade?: boolean;
+}
+
+export type DaemonFactoryRetryResult = DaemonFactoryJob & {
+  retriedDescendants?: string[];
+};
 
 export interface DaemonFactoryJobsFilter {
   status?: DaemonFactoryJobStatus;
@@ -328,6 +362,9 @@ export interface DaemonFactoryStatusSnapshot {
   openBreakers?: number;
   rollingSpendUsd?: number;
   parkedWorktrees?: number;
+  rssBytes?: number;
+  rssLimitBytes?: number;
+  rssBackpressure?: boolean;
 }
 
 export interface DaemonGcParams {

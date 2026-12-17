@@ -8,11 +8,22 @@ import type {
   DaemonConversationSummary,
   DaemonConversationWorktreeMeta,
   DaemonListConversationsParams,
+  DaemonWorktreeParkReason,
 } from "./protocol.js";
 
 const EMPTY_USAGE: AgentUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 const TERMINAL_STATUSES_SQL = "('completed', 'failed', 'stopped')";
 const DEFAULT_MAX_TERMINAL_ROWS = 10_000;
+const VALID_PARK_REASONS = new Set<DaemonWorktreeParkReason>([
+  "dirty_parent",
+  "conflicts",
+  "diverged",
+  "post_merge_verify_failed",
+]);
+
+function isValidParkReason(value: unknown): value is DaemonWorktreeParkReason {
+  return typeof value === "string" && VALID_PARK_REASONS.has(value as DaemonWorktreeParkReason);
+}
 
 interface ConversationRow {
   id: string;
@@ -72,6 +83,13 @@ const rowToSummary = (row: ConversationRow): DaemonConversationSummary => {
           ...(typeof parsed.baseRef === "string" && parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
           ...(parsed.backend === "git" || parsed.backend === "ovnfs" ? { backend: parsed.backend } : {}),
           ...(typeof parsed.ovnfsName === "string" && parsed.ovnfsName ? { ovnfsName: parsed.ovnfsName } : {}),
+          ...(isValidParkReason(parsed.parkReason) ? { parkReason: parsed.parkReason } : {}),
+          ...(typeof parsed.parkedAt === "number" &&
+          Number.isFinite(parsed.parkedAt) &&
+          Number.isInteger(parsed.parkedAt) &&
+          parsed.parkedAt >= 0
+            ? { parkedAt: parsed.parkedAt }
+            : {}),
         };
       }
     } catch {
@@ -302,6 +320,38 @@ export class DaemonIndexDb {
     return rows.map(rowToSummary);
   }
 
+  listWorktreesForGc(options: { maxAgeMs?: number; now?: number } = {}): DaemonConversationSummary[] {
+    const maxAgeMs = options.maxAgeMs;
+    const now = options.now ?? Date.now();
+    const hasMaxAge = maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0;
+    const rows = hasMaxAge
+      ? (this.#db
+          .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND updated_at < ? ORDER BY updated_at ASC")
+          .all(now - maxAgeMs) as unknown as ConversationRow[])
+      : (this.#db
+          .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL ORDER BY updated_at ASC")
+          .all() as unknown as ConversationRow[]);
+    return rows
+      .map(rowToSummary)
+      .filter(
+        (item) =>
+          item.status === "completed" ||
+          item.status === "failed" ||
+          item.status === "stopped" ||
+          (item.worktree?.parkReason !== undefined &&
+            item.status !== "running" &&
+            item.status !== "waiting" &&
+            item.status !== "sleeping"),
+      );
+  }
+
+  listWithWorktrees(): DaemonConversationSummary[] {
+    const rows = this.#db
+      .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL ORDER BY updated_at DESC")
+      .all() as unknown as ConversationRow[];
+    return rows.map(rowToSummary);
+  }
+
   list(params: DaemonListConversationsParams = {}): DaemonConversationSummary[] {
     const clauses: string[] = [];
     const values: Array<string | number> = [];
@@ -395,14 +445,16 @@ export class DaemonIndexDb {
       let removed = 0;
       if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
         const res = this.#db
-          .prepare(`DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
+          .prepare(
+            `DELETE FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL AND updated_at < ?`,
+          )
           .run(now - maxAgeMs);
         removed += Number(res.changes ?? 0);
       }
       const res = this.#db
         .prepare(
           `DELETE FROM conversations WHERE id IN (
-            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
+            SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND worktree_json IS NULL
             ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
           )`,
         )
@@ -412,23 +464,32 @@ export class DaemonIndexDb {
     });
   }
 
-  countPrunableTerminal(options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number } = {}): number {
+  countPrunableTerminal(
+    options: { maxTerminalRows?: number; maxAgeMs?: number; now?: number; clearedWorktreeIds?: ReadonlySet<string> } = {},
+  ): number {
     const maxTerminalRows = Math.max(0, Math.floor(options.maxTerminalRows ?? DEFAULT_MAX_TERMINAL_ROWS));
     const maxAgeMs = options.maxAgeMs;
     const now = options.now ?? Date.now();
+    const clearedIds = options.clearedWorktreeIds ? [...options.clearedWorktreeIds] : [];
+    const worktreeClearedSql =
+      clearedIds.length > 0
+        ? `(worktree_json IS NULL OR id IN (${clearedIds.map(() => "?").join(", ")}))`
+        : "worktree_json IS NULL";
     const ids = new Set<string>();
     if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
       const aged = this.#db
-        .prepare(`SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ?`)
-        .all(now - maxAgeMs) as unknown as Array<{ id: string }>;
+        .prepare(
+          `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql} AND updated_at < ?`,
+        )
+        .all(...clearedIds, now - maxAgeMs) as unknown as Array<{ id: string }>;
       for (const row of aged) ids.add(row.id);
     }
     const overflow = this.#db
       .prepare(
-        `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL}
+        `SELECT id FROM conversations WHERE kind = 'agent' AND status IN ${TERMINAL_STATUSES_SQL} AND ${worktreeClearedSql}
          ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?`,
       )
-      .all(maxTerminalRows) as unknown as Array<{ id: string }>;
+      .all(...clearedIds, maxTerminalRows) as unknown as Array<{ id: string }>;
     for (const row of overflow) ids.add(row.id);
     return ids.size;
   }

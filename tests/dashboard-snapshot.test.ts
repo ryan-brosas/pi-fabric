@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
 import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import type { FabricActivityRun } from "../src/activity/types.js";
 import type { FabricState } from "../src/fabric-state.js";
@@ -11,6 +12,10 @@ import type { FabricParticipantInfo } from "../src/topology/types.js";
 import { FabricUiController } from "../src/ui/controller.js";
 import { createDashboardSnapshot } from "../src/ui/snapshot.js";
 import { NativeConversationReader } from "../src/ui/conversation-native-reader.js";
+import type { FabricUiDaemonFactorySummary } from "../src/ui/types.js";
+import "../src/ui/dashboard.js";
+import "../src/ui/model-picker.js";
+import "../src/ui/image-overlays.js";
 
 const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0 };
 
@@ -571,6 +576,208 @@ describe("FabricUiController factory ops and agent alert enrichment", () => {
       });
     } finally {
       controller.stop();
+    }
+  });
+
+  it("polls daemonFactory only while dashboard is open, re-polls on intervalMs, and ignores stale fetches after close/stop", async () => {
+    vi.useFakeTimers();
+    const state = {
+      ...fakeState([], []),
+      initialized: true,
+      config: {
+        ui: { enabled: true, refreshMs: 60_000, eventHistory: 80, widget: "hidden" },
+        mesh: { enabled: false },
+      },
+      activity: { subscribe: vi.fn(() => () => {}), runs: vi.fn(() => []) },
+      agents: { list: () => [], subscribeUi: vi.fn(() => () => {}) },
+      actors: {
+        list: () => [],
+        instructions: () => "",
+        messages: () => [],
+        subscribe: vi.fn(() => () => {}),
+      },
+      mesh: { read: vi.fn(() => []), latestOffset: vi.fn(() => 0), list: vi.fn(() => []) },
+    } as unknown as FabricState;
+
+    const theme = {
+      fg: (_color: string, text: string) => text,
+      bg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as unknown as Theme;
+    const tui = { requestRender: vi.fn() } as unknown as TUI;
+
+    type Deferred<T> = {
+      promise: Promise<T>;
+      resolve: (value: T) => void;
+      reject: (reason?: unknown) => void;
+    };
+    const deferred = <T,>(): Deferred<T> => {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const requests: Array<Deferred<FabricUiDaemonFactorySummary | undefined>> = [];
+    const fetch = vi.fn(() => {
+      const next = deferred<FabricUiDaemonFactorySummary | undefined>();
+      requests.push(next);
+      return next.promise;
+    });
+
+    const controller = new FabricUiController(state, undefined, undefined, undefined, {
+      fetch,
+      intervalMs: 400,
+    });
+
+    let closeOverlay: (() => void) | undefined;
+    let dashboardComponent: { dispose?: () => void } | undefined;
+    const custom = vi.fn(
+      (
+        factory: (
+          ui: TUI,
+          uiTheme: Theme,
+          keys: unknown,
+          done: () => void,
+        ) => { dispose?: () => void },
+      ) =>
+        new Promise<void>((resolve) => {
+          closeOverlay = () => resolve();
+          dashboardComponent = factory(tui, theme, {}, () => resolve());
+        }),
+    );
+    const context = {
+      mode: "tui",
+      modelRegistry: { getAvailable: () => [] },
+      ui: {
+        custom,
+        setWidget: vi.fn(),
+        notify: vi.fn(),
+        setStatus: vi.fn(),
+        onTerminalInput: vi.fn(() => () => {}),
+      },
+    } as unknown as ExtensionContext;
+
+    try {
+      controller.start(context);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fetch).not.toHaveBeenCalled();
+
+      // Open dashboard #1: starts immediate poll and schedules re-poll after intervalMs.
+      const open1 = controller.openDashboard(context);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(0);
+
+      requests[0]!.resolve({
+        openBreakers: 1,
+        rollingSpendUsd: 3.25,
+        parkedWorktrees: 2,
+        waitingDepsJobs: 4,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.snapshot().daemonFactory).toEqual({
+        openBreakers: 1,
+        rollingSpendUsd: 3.25,
+        parkedWorktrees: 2,
+        waitingDepsJobs: 4,
+      });
+
+      // Re-polls after intervalMs (400ms).
+      await vi.advanceTimersByTimeAsync(399);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      // Rejected fetch keeps last known summary silently.
+      requests[1]!.reject(new Error("daemon busy"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.snapshot().daemonFactory).toEqual({
+        openBreakers: 1,
+        rollingSpendUsd: 3.25,
+        parkedWorktrees: 2,
+        waitingDepsJobs: 4,
+      });
+
+      // Resolving undefined (daemon offline) clears daemonFactory summary.
+      await vi.advanceTimersByTimeAsync(400);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      requests[2]!.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.snapshot().daemonFactory).toBeUndefined();
+
+      // Start another poll, then close dashboard overlay before it resolves:
+      // stale resolution is ignored and no further polls run.
+      await vi.advanceTimersByTimeAsync(400);
+      expect(fetch).toHaveBeenCalledTimes(4);
+      closeOverlay!();
+      dashboardComponent?.dispose?.();
+      await open1;
+
+      requests[3]!.resolve({
+        openBreakers: 9,
+        rollingSpendUsd: 99,
+        parkedWorktrees: 5,
+        waitingDepsJobs: 7,
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(controller.snapshot().daemonFactory).toBeUndefined();
+      expect(fetch).toHaveBeenCalledTimes(4);
+
+      // Open dashboard #2, start a poll, then call stop() before it resolves:
+      // stale resolution after stop() is ignored and polling stops.
+      const open2 = controller.openDashboard(context);
+      expect(fetch).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(0);
+      controller.stop();
+      closeOverlay!();
+      dashboardComponent?.dispose?.();
+      await open2;
+
+      requests[4]!.resolve({
+        openBreakers: 3,
+        rollingSpendUsd: 10,
+        parkedWorktrees: 1,
+        waitingDepsJobs: 2,
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(controller.snapshot().daemonFactory).toBeUndefined();
+      expect(fetch).toHaveBeenCalledTimes(5);
+
+      // Close-then-reopen while an earlier poll is still in flight starts a fresh poll cleanly
+      // and ignores the stale resolution.
+      const freshContext = { ...context };
+      controller.start(freshContext);
+      const reopenA = controller.openDashboard(freshContext);
+      expect(fetch).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(0);
+      closeOverlay!();
+      dashboardComponent?.dispose?.();
+      await reopenA;
+
+      const reopenB = controller.openDashboard(freshContext);
+      expect(fetch).toHaveBeenCalledTimes(7);
+      await vi.advanceTimersByTimeAsync(0);
+      requests[5]!.resolve({ openBreakers: 99, rollingSpendUsd: 99, parkedWorktrees: 99, waitingDepsJobs: 99 });
+      await Promise.resolve();
+      expect(controller.snapshot().daemonFactory).toBeUndefined();
+      requests[6]!.resolve({ openBreakers: 2, rollingSpendUsd: 4.5, parkedWorktrees: 1, waitingDepsJobs: 3 });
+      await Promise.resolve();
+      expect(controller.snapshot().daemonFactory).toEqual({
+        openBreakers: 2,
+        rollingSpendUsd: 4.5,
+        parkedWorktrees: 1,
+        waitingDepsJobs: 3,
+      });
+      closeOverlay!();
+      dashboardComponent?.dispose?.();
+      await reopenB;
+    } finally {
+      dashboardComponent?.dispose?.();
+      controller.stop();
+      vi.useRealTimers();
     }
   });
 });

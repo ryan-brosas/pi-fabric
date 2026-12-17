@@ -352,6 +352,10 @@ interface FabricFactoryConfig {
   maxTriggersPerWindow?: number;
   triggerWindowMs?: number;
   cooldownMs?: number;
+  maxRssMb?: number;
+  autoGcIntervalMs?: number;
+  autoGcOlderThanDays?: number;
+  autoGcPruneParkedWorktrees?: boolean;
 }
 
 export interface FabricAgentConfig {
@@ -779,6 +783,10 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
       maxTriggersPerWindow: 60,
       triggerWindowMs: 3_600_000,
       cooldownMs: 900_000,
+      maxRssMb: 4096,
+      autoGcIntervalMs: 3_600_000,
+      autoGcOlderThanDays: 30,
+      autoGcPruneParkedWorktrees: false,
     },
   },
   jev: { ...DEFAULT_JEV_CONFIG, credentialCommand: [] },
@@ -1708,6 +1716,13 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           maxTriggersPerWindow: boundedInteger(raw.maxTriggersPerWindow, defaults.maxTriggersPerWindow!, 0, 10_000),
           triggerWindowMs: boundedInteger(raw.triggerWindowMs, defaults.triggerWindowMs!, 10_000, 86_400_000),
           cooldownMs: boundedInteger(raw.cooldownMs, defaults.cooldownMs!, 1_000, 86_400_000),
+          maxRssMb: boundedInteger(raw.maxRssMb, defaults.maxRssMb!, 0, 262_144),
+          autoGcIntervalMs: boundedInteger(raw.autoGcIntervalMs, defaults.autoGcIntervalMs!, 0, 604_800_000),
+          autoGcOlderThanDays: boundedInteger(raw.autoGcOlderThanDays, defaults.autoGcOlderThanDays!, 1, 3_650),
+          autoGcPruneParkedWorktrees: booleanValue(
+            raw.autoGcPruneParkedWorktrees,
+            defaults.autoGcPruneParkedWorktrees!,
+          ),
         };
       })(),
     },
