@@ -382,7 +382,6 @@ export class DaemonShard {
   #closed = false;
   readonly #modelAliases: FabricModelAliases;
   readonly #bashSandbox: DaemonBashSandboxMode;
-  readonly #defaultCwd: string;
 
   private constructor(
     shardId: number,
@@ -399,11 +398,10 @@ export class DaemonShard {
     durableToExternal: Map<ConversationId, string>,
     interactiveUiConversations: Set<string>,
     workspaceCache: DaemonWorkspaceCache,
-    runtime: { modelAliases: FabricModelAliases; bashSandbox: DaemonBashSandboxMode; defaultCwd: string },
+    runtime: { modelAliases: FabricModelAliases; bashSandbox: DaemonBashSandboxMode },
   ) {
     this.#modelAliases = runtime.modelAliases;
     this.#bashSandbox = runtime.bashSandbox;
-    this.#defaultCwd = runtime.defaultCwd;
     this.shardId = shardId;
     this.#harness = harness;
     this.#storage = storage;
@@ -1282,7 +1280,6 @@ export class DaemonShard {
       {
         modelAliases: options.modelAliases ?? {},
         bashSandbox: options.bashSandbox ?? "off",
-        defaultCwd,
       },
     );
     for (const [k, v] of meshStores) shard.#meshStores.set(k, v);

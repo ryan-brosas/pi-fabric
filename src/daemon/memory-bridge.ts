@@ -17,7 +17,7 @@ export interface DaemonMemoryProviderOptions {
 }
 
 /** Resolve the repo root observations/memory attach to: worktree agents use the real project root. */
-export const resolveMemoryCwd = (
+const resolveMemoryCwd = (
   meta: { projectRoot?: string; cwd?: string } | undefined,
   defaultCwd: string,
 ): string => meta?.projectRoot || meta?.cwd || defaultCwd;
