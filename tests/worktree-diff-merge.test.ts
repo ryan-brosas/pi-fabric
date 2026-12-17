@@ -205,4 +205,145 @@ describe("WorktreeManager diff and merge", () => {
 
     await manager.cleanup(id, true);
   });
+
+  it("parks semantic merge conflicts when post-merge verification fails in a speculative trial worktree", async () => {
+    const root = createRepo();
+    fs.writeFileSync(path.join(root, "lib.mjs"), "export const version = 1;\n");
+    fs.writeFileSync(path.join(root, "consumer.mjs"), "export const expectedVersion = 1;\n");
+    fs.writeFileSync(
+      path.join(root, "verify.mjs"),
+      [
+        'import { version } from "./lib.mjs";',
+        'import { expectedVersion } from "./consumer.mjs";',
+        "if (version === 2 && expectedVersion === 3) {",
+        '  console.error("semantic conflict: version 2 incompatible with expectedVersion 3");',
+        "  process.exit(1);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "add semantic verify harness");
+
+    const manager = new WorktreeManager();
+    const idA = "semA0000111122223333444455556666";
+    const idB = "semB0000111122223333444455556666";
+    const leaseA = await manager.create(idA, root, "semantic-a");
+    const leaseB = await manager.create(idB, root, "semantic-b");
+
+    git(leaseA.path, "config", "user.name", "Worker A");
+    git(leaseA.path, "config", "user.email", "a@example.invalid");
+    fs.writeFileSync(path.join(leaseA.path, "lib.mjs"), "export const version = 2;\n");
+    git(leaseA.path, "add", "lib.mjs");
+    git(leaseA.path, "commit", "-qm", "bump version in lib.mjs");
+
+    git(leaseB.path, "config", "user.name", "Worker B");
+    git(leaseB.path, "config", "user.email", "b@example.invalid");
+    fs.writeFileSync(path.join(leaseB.path, "consumer.mjs"), "export const expectedVersion = 3;\n");
+    git(leaseB.path, "add", "consumer.mjs");
+    git(leaseB.path, "commit", "-qm", "require version 3 in consumer.mjs");
+
+    const gateDirsBefore = new Set(
+      fs.readdirSync(os.tmpdir()).filter((entry) => entry.startsWith("pf-merge-gate-")),
+    );
+
+    const mergeA = await manager.merge(idA, {
+      verify: { command: "node verify.mjs" },
+      onlyWhenBaseMoved: true,
+      cleanup: true,
+      deleteBranch: true,
+    });
+    expect(mergeA.merged).toBe(true);
+    const headAfterA = git(root, "rev-parse", "HEAD").trim();
+
+    const mergeB = await manager.merge(idB, {
+      verify: { command: "node verify.mjs" },
+      onlyWhenBaseMoved: true,
+    });
+    expect(mergeB.merged).toBe(false);
+    expect(mergeB.parked).toBe(true);
+    expect(mergeB.parkReason).toBe("post_merge_verify_failed");
+    expect(mergeB.postMergeVerify).toMatchObject({
+      passed: false,
+      exitCode: 1,
+      command: "node verify.mjs",
+    });
+    expect(mergeB.postMergeVerify?.outputTail).toContain("semantic conflict");
+    expect(mergeB.conflicts?.[0]).toContain("Post-merge verification failed");
+    expect(mergeB.patch).toContain("+export const expectedVersion = 3;");
+    expect(git(root, "rev-parse", "HEAD").trim()).toBe(headAfterA);
+    expect(git(root, "status", "--porcelain")).toBe("");
+    expect(git(root, "worktree", "list")).not.toContain("pf-merge-gate-");
+    const newGateDirs = fs
+      .readdirSync(os.tmpdir())
+      .filter((entry) => entry.startsWith("pf-merge-gate-") && !gateDirsBefore.has(entry));
+    expect(newGateDirs).toEqual([]);
+
+    await manager.cleanup(idB, true);
+  });
+
+  it("merges when post-merge verification passes on combined tree and skips trial worktree when base is unchanged", async () => {
+    const root = createRepo();
+    fs.writeFileSync(path.join(root, "lib.mjs"), "export const value = 0;\n");
+    fs.writeFileSync(path.join(root, "consumer.mjs"), "export const offset = 0;\n");
+    fs.writeFileSync(
+      path.join(root, "verify.mjs"),
+      [
+        'import { value } from "./lib.mjs";',
+        'import { offset } from "./consumer.mjs";',
+        "if (value < 0 || offset < 0) process.exit(1);",
+        "",
+      ].join("\n"),
+    );
+    git(root, "add", ".");
+    git(root, "commit", "-qm", "add passing verify harness");
+
+    const manager = new WorktreeManager();
+
+    // Unchanged base fast-path: onlyWhenBaseMoved skips trial worktree when HEAD === baseRef.
+    const idFast = "fast0000111122223333444455556666";
+    const leaseFast = await manager.create(idFast, root, "fast-path");
+    git(leaseFast.path, "config", "user.name", "Fast");
+    git(leaseFast.path, "config", "user.email", "fast@example.invalid");
+    fs.writeFileSync(path.join(leaseFast.path, "lib.mjs"), "export const value = 10;\n");
+    git(leaseFast.path, "add", "lib.mjs");
+    git(leaseFast.path, "commit", "-qm", "update value");
+
+    // Create second worktree from original base before merging idFast so idPass sees moved base.
+    const idPass = "pass0000111122223333444455556666";
+    const leasePass = await manager.create(idPass, root, "passing-verify");
+    git(leasePass.path, "config", "user.name", "Pass");
+    git(leasePass.path, "config", "user.email", "pass@example.invalid");
+    fs.writeFileSync(path.join(leasePass.path, "consumer.mjs"), "export const offset = 5;\n");
+    git(leasePass.path, "add", "consumer.mjs");
+    git(leasePass.path, "commit", "-qm", "update offset");
+
+    const fastResult = await manager.merge(idFast, {
+      verify: { command: 'node -e "process.exit(1)"' },
+      onlyWhenBaseMoved: true,
+      cleanup: true,
+      deleteBranch: true,
+    });
+    expect(fastResult.merged).toBe(true);
+    expect(fastResult.postMergeVerify).toBeUndefined();
+    expect(fastResult.cleanedUp).toBe(true);
+
+    // Base has now moved past idPass.baseRef, so speculative trial worktree executes and passes.
+    const passResult = await manager.merge(idPass, {
+      verify: { command: "node verify.mjs" },
+      onlyWhenBaseMoved: true,
+      cleanup: true,
+      deleteBranch: true,
+    });
+    expect(passResult.merged).toBe(true);
+    expect(passResult.cleanedUp).toBe(true);
+    expect(passResult.postMergeVerify).toMatchObject({
+      passed: true,
+      exitCode: 0,
+      command: "node verify.mjs",
+    });
+    expect(fs.readFileSync(path.join(root, "lib.mjs"), "utf8")).toBe("export const value = 10;\n");
+    expect(fs.readFileSync(path.join(root, "consumer.mjs"), "utf8")).toBe("export const offset = 5;\n");
+    expect(git(root, "worktree", "list")).not.toContain("pf-merge-gate-");
+  });
 });
