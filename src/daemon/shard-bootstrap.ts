@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
+import type { FabricModelAliases } from "../core/model-aliases.js";
 import { explainMissingInstall } from "../worker/missing-install.js";
 
 const parseArg = (argv: string[], flag: string): string | undefined => {
@@ -38,7 +39,30 @@ try {
   if (!dbPath || !agentDir) {
     throw new Error("shard-bootstrap requires --db-path and --agent-dir");
   }
-  const { runShardWorker } = await import("./shard-worker.js");
+  const {
+    runShardWorker,
+    SHARD_BASH_SANDBOX_FLAG,
+    SHARD_DEFAULT_HASHLINE_FLAG,
+    SHARD_MODEL_ALIASES_FLAG,
+  } = await import("./shard-worker.js");
+  const bashSandboxRaw = parseArg(argv, SHARD_BASH_SANDBOX_FLAG);
+  const bashSandbox =
+    bashSandboxRaw === "off" || bashSandboxRaw === "auto" || bashSandboxRaw === "bwrap" || bashSandboxRaw === "sandbox-exec"
+      ? bashSandboxRaw
+      : undefined;
+  if (bashSandboxRaw !== undefined && bashSandbox === undefined) {
+    throw new Error(`Invalid ${SHARD_BASH_SANDBOX_FLAG} value: ${bashSandboxRaw}`);
+  }
+  const defaultHashline = parseBoolArg(argv, SHARD_DEFAULT_HASHLINE_FLAG);
+  const modelAliasesRaw = parseArg(argv, SHARD_MODEL_ALIASES_FLAG);
+  let modelAliases: FabricModelAliases | undefined;
+  if (modelAliasesRaw) {
+    const parsed: unknown = JSON.parse(modelAliasesRaw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${SHARD_MODEL_ALIASES_FLAG} must be a JSON object`);
+    }
+    modelAliases = parsed as FabricModelAliases;
+  }
   await runShardWorker({
     shardId: Number.isFinite(shardId) ? shardId : 0,
     dbPath,
@@ -50,6 +74,9 @@ try {
     ...(loadPiExtensions !== undefined ? { loadPiExtensions } : {}),
     ...(piExtensionPaths.length > 0 ? { piExtensionPaths } : {}),
     ...(durableExtensionPaths.length > 0 ? { durableExtensionPaths } : {}),
+    ...(bashSandbox !== undefined ? { bashSandbox } : {}),
+    ...(defaultHashline !== undefined ? { defaultHashline } : {}),
+    ...(modelAliases !== undefined ? { modelAliases } : {}),
   });
 } catch (caught) {
   const error = explainMissingInstall(caught, import.meta.url);
