@@ -12,6 +12,7 @@ import type {
   DaemonFactoryEnqueueParams,
   DaemonFactoryJob,
   DaemonFactoryJobsFilter,
+  DaemonFactoryRetryResult,
   DaemonFactorySchedule,
   DaemonFactoryScheduleUpsertParams,
   DaemonFactoryStatusSnapshot,
@@ -267,11 +268,11 @@ export class DaemonFactoryEngine {
     return this.#store.listJobs(filter);
   }
 
-  retryJob(id: string): DaemonFactoryJob {
-    const job = this.#store.retryJob(id, this.#now());
+  retryJob(id: string, options?: { cascade?: boolean }): DaemonFactoryRetryResult {
+    const { job, retriedDescendants } = this.#store.retryJobWithDag(id, options, this.#now());
     this.#emitPins();
     this.wake();
-    return job;
+    return options?.cascade ? { ...job, retriedDescendants: retriedDescendants.map((d) => d.id) } : job;
   }
 
   cancelJob(id: string): DaemonFactoryJob {

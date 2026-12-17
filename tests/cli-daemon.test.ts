@@ -1197,4 +1197,144 @@ describe("pi-fabric CLI regressions", () => {
     expect(JSON.parse(wtCleanup.stdout)).toEqual({ cleanedUp: true });
     expect(fs.existsSync(lease2.path)).toBe(false);
   });
+
+  it("supports daemon parked --json and daemon jobs retry <id> --cascade --json against a live daemon", async () => {
+    const root = makeTempDir("pf-cli-w4-live-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "cli-w4@example.com"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "CLI W4 Test"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "conflict.txt"), "base\n", "utf8");
+    execFileSync("git", ["add", "conflict.txt"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    const wtManager = new WorktreeManager();
+    const parkedLease = await wtManager.create("wt-cli-parked", repoDir, "wt-cli-parked", true);
+    fs.writeFileSync(path.join(parkedLease.path, "conflict.txt"), "wt-side\n", "utf8");
+    execFileSync("git", ["add", "conflict.txt"], { cwd: parkedLease.path, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "wt conflict"], { cwd: parkedLease.path, stdio: "ignore" });
+
+    fs.writeFileSync(path.join(repoDir, "conflict.txt"), "main-side\n", "utf8");
+    execFileSync("git", ["add", "conflict.txt"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "main conflict"], { cwd: repoDir, stdio: "ignore" });
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "cli-test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(Array.from({ length: 12 }, () => () => fauxAssistantMessage("cascade-ok")));
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "cli-test",
+          name: "CLI Test",
+          key: "offline/cli-test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "cli-test" }),
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    await client!.createConversation({
+      id: "wt-cli-parked",
+      kind: "agent",
+      name: "cli-parked-conv",
+      cwd: parkedLease.cwd,
+      worktree: {
+        gitRoot: parkedLease.gitRoot,
+        path: parkedLease.path,
+        cwd: parkedLease.cwd,
+        branch: parkedLease.branch,
+        ...(parkedLease.baseRef ? { baseRef: parkedLease.baseRef } : {}),
+        backend: "git",
+      },
+    });
+    const mergeRes = await server.mergeConversation("wt-cli-parked", { strategy: "merge", cleanup: false });
+    expect(mergeRes.parked).toBe(true);
+    expect(mergeRes.parkReason).toBe("conflicts");
+
+    const pathFlags = ["--agent-dir", agentDir, "--runtime-dir", runtimeDir, "--state-dir", stateDir];
+    const parkedRes = await runCliProcess(["daemon", "parked", "--json", ...pathFlags]);
+    expect(parkedRes.code, parkedRes.stderr).toBe(0);
+    const parkedJson = JSON.parse(parkedRes.stdout) as Array<{
+      conversationId: string;
+      existsOnDisk: boolean;
+      worktree: { parkReason?: string; parkedAt?: number };
+    }>;
+    expect(parkedJson).toHaveLength(1);
+    expect(parkedJson[0]).toMatchObject({
+      conversationId: "wt-cli-parked",
+      existsOnDisk: true,
+      worktree: { parkReason: "conflicts" },
+    });
+    expect(typeof parkedJson[0]?.worktree.parkedAt).toBe("number");
+
+    const rootJob = await client!.factoryEnqueueJob({
+      prompt: "cli-cascade-root",
+      cwd: repoDir,
+      worktree: false,
+      runAt: Date.now() + 3_600_000,
+    });
+    const childFail = await client!.factoryEnqueueJob({
+      prompt: "cli-cascade-fail",
+      cwd: repoDir,
+      worktree: false,
+      dependsOn: [rootJob.id],
+      onDependencyFailure: "fail",
+    });
+    const childBlock = await client!.factoryEnqueueJob({
+      prompt: "cli-cascade-block",
+      cwd: repoDir,
+      worktree: false,
+      dependsOn: [rootJob.id],
+      onDependencyFailure: "block",
+    });
+
+    await client!.factoryCancelJob(rootJob.id);
+    expect((await client!.factoryGetJob(childFail.id))?.status).toBe("DeadLetter");
+    expect((await client!.factoryGetJob(childBlock.id))?.status).toBe("Cancelled");
+
+    const cascadeRes = await runCliProcess([
+      "daemon",
+      "jobs",
+      "retry",
+      rootJob.id,
+      "--cascade",
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(cascadeRes.code, cascadeRes.stderr).toBe(0);
+    const cascadeJson = JSON.parse(cascadeRes.stdout) as {
+      id: string;
+      status: string;
+      retriedDescendants?: string[];
+    };
+    expect(cascadeJson.id).toBe(rootJob.id);
+    expect(cascadeJson.status).toBe("Queued");
+    expect(cascadeJson.retriedDescendants).toEqual(expect.arrayContaining([childFail.id, childBlock.id]));
+  });
 });
