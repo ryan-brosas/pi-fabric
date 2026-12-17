@@ -37,21 +37,77 @@ import type {
   DaemonFactoryStatusSnapshot,
 } from "./protocol.js";
 
-const canonicalPathOrResolve = (targetPath: string): string => {
-  const resolved = path.resolve(targetPath);
-  const suffix: string[] = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      const realBase = fs.realpathSync(cursor);
-      return suffix.length > 0 ? path.join(realBase, ...suffix.reverse()) : realBase;
-    } catch {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return resolved;
-      suffix.push(path.basename(cursor));
-      cursor = parent;
-    }
+const PATH_SEP_RE = path.sep === "\\" ? /[\\/]+/ : /\/+/;
+
+/**
+ * Resolve `inputPath` segment by segment, expanding existing symlinks via `lstatSync` +
+ * `readlinkSync` before applying `..` even when trailing path components do not exist.
+ */
+export const resolveCanonicalPath = (
+  inputPath: string,
+  options: { label?: string; maxSymlinks?: number; baseDir?: string } = {},
+): string => {
+  const label = options.label ?? "path";
+  const maxSymlinks = options.maxSymlinks ?? 32;
+  let current: string;
+  let queue: string[];
+  if (path.isAbsolute(inputPath)) {
+    const parsed = path.parse(inputPath);
+    current = parsed.root;
+    queue = inputPath.slice(parsed.root.length).split(PATH_SEP_RE).filter(Boolean);
+  } else {
+    const resolvedBase = path.resolve(options.baseDir ?? process.cwd());
+    current = resolveCanonicalPath(resolvedBase, { label: `${label} base`, maxSymlinks });
+    queue = inputPath.split(PATH_SEP_RE).filter(Boolean);
   }
+  let symlinkHops = 0;
+  let seenMissing = false;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      current = path.dirname(current);
+      seenMissing = false;
+      continue;
+    }
+    const next = path.join(current, seg);
+    if (seenMissing) {
+      current = next;
+      continue;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        seenMissing = true;
+        current = next;
+        continue;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${label} cannot be resolved safely (${next}): ${message}`);
+    }
+    if (stat.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > maxSymlinks) {
+        throw new Error(`${label} exceeded symlink resolution limit (${maxSymlinks}): ${inputPath}`);
+      }
+      const linkTarget = fs.readlinkSync(next);
+      if (path.isAbsolute(linkTarget)) {
+        const targetParsed = path.parse(linkTarget);
+        current = targetParsed.root;
+        queue.unshift(...linkTarget.slice(targetParsed.root.length).split(PATH_SEP_RE).filter(Boolean));
+      } else {
+        queue.unshift(...linkTarget.split(PATH_SEP_RE).filter(Boolean));
+      }
+      seenMissing = false;
+      continue;
+    }
+    current = next;
+  }
+  return current;
 };
 
 const isPathInsideDir = (parentDir: string, childPath: string): boolean => {
@@ -1803,6 +1859,11 @@ export class DaemonFactoryStore {
         `Factory actor "${params.name}" in ${cwd} already exists with id "${existingByCwdName.id}" (cannot upsert as "${requestedId}")`,
       );
     }
+    if (existingById && existingById.cwd !== cwd) {
+      throw new Error(
+        `Factory actor id "${existingById.id}" already belongs to ${existingById.cwd} (cannot move to ${cwd})`,
+      );
+    }
     const existing = existingById ?? existingByCwdName;
     const id = existing?.id ?? requestedId ?? `actor-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const enabled = params.enabled ?? existing?.enabled ?? true;
@@ -1846,21 +1907,30 @@ export class DaemonFactoryStore {
     return byId ? rowToActor(byId) : undefined;
   }
 
-  getActorByName(name: string, cwd: string): DaemonFactoryActor | undefined {
-    const byCwdName = this.#db
-      .prepare("SELECT * FROM factory_actors WHERE cwd = ? AND name = ?")
-      .get(path.resolve(cwd), name) as ActorRow | undefined;
-    return byCwdName ? rowToActor(byCwdName) : undefined;
+  getActorByName(name: string, cwd?: string): DaemonFactoryActor | undefined {
+    if (cwd) {
+      const byCwdName = this.#db
+        .prepare("SELECT * FROM factory_actors WHERE cwd = ? AND name = ?")
+        .get(path.resolve(cwd), name) as ActorRow | undefined;
+      return byCwdName ? rowToActor(byCwdName) : undefined;
+    }
+    const byName = this.#db
+      .prepare("SELECT * FROM factory_actors WHERE name = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(name) as ActorRow | undefined;
+    return byName ? rowToActor(byName) : undefined;
   }
 
   getActor(idOrName: string, cwd?: string): DaemonFactoryActor | undefined {
+    if (cwd) {
+      const resolvedCwd = path.resolve(cwd);
+      const byCwdName = this.getActorByName(idOrName, resolvedCwd);
+      if (byCwdName) return byCwdName;
+      const byId = this.getActorById(idOrName);
+      return byId && byId.cwd === resolvedCwd ? byId : undefined;
+    }
     const byId = this.getActorById(idOrName);
     if (byId) return byId;
-    if (cwd) return this.getActorByName(idOrName, cwd);
-    const byName = this.#db
-      .prepare("SELECT * FROM factory_actors WHERE name = ? ORDER BY updated_at DESC LIMIT 1")
-      .get(idOrName) as ActorRow | undefined;
-    return byName ? rowToActor(byName) : undefined;
+    return this.getActorByName(idOrName);
   }
 
   listActors(cwd?: string): DaemonFactoryActor[] {
@@ -1906,7 +1976,7 @@ export class DaemonFactoryStore {
     const res = this.#db
       .prepare("UPDATE factory_actors SET enabled = ?, updated_at = ? WHERE id = ?")
       .run(enabled ? 1 : 0, now, actorId);
-    return Number(res.changes ?? 0) > 0 ? this.getActor(actorId) : undefined;
+    return Number(res.changes ?? 0) > 0 ? this.getActorById(actorId) : undefined;
   }
 
   /** Writes or clears the crash-resume checkpoint; only while the job is Claimed or Running. */
@@ -2645,11 +2715,21 @@ export class DaemonFactoryStore {
 
   /** Find the deepest enabled watched repository containing `cwd`. */
   findEnabledRepoForCwd(cwd: string): DaemonFactoryRepoRecord | undefined {
-    const realCwd = canonicalPathOrResolve(cwd);
+    let realCwd: string;
+    try {
+      realCwd = resolveCanonicalPath(cwd, { label: "factory cwd" });
+    } catch {
+      return undefined;
+    }
     let matchedRepo: { record: DaemonFactoryRepoRecord; realRoot: string } | undefined;
     for (const repo of this.listRepos()) {
       if (!repo.enabled) continue;
-      const repoReal = canonicalPathOrResolve(repo.repoRoot);
+      let repoReal: string;
+      try {
+        repoReal = resolveCanonicalPath(repo.repoRoot, { label: "factory repoRoot" });
+      } catch {
+        continue;
+      }
       if (!isPathInsideDir(repoReal, realCwd)) continue;
       if (!matchedRepo || repoReal.length > matchedRepo.realRoot.length) {
         matchedRepo = { record: repo, realRoot: repoReal };

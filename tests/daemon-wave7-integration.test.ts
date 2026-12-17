@@ -2137,7 +2137,7 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
       allowLlmHeal: false,
       maxDeterministicAttempts: 2,
       maxLlmAttempts: 1,
-      baseRetryDelayMs: 60,
+      baseRetryDelayMs: 150,
       isBreakerOpen: () => false,
       mergeWorktree: async () => ({
         merged: false,
@@ -2274,7 +2274,7 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(storeB.getHealState("worktree:job:close-1")?.status).not.toBe("failed");
     expect(unhandled).toEqual([]);
 
-    // 18c. Concurrent factory.worktree.merged while raiseDecision is pending wins over late escalation; incomplete merge falls through cleanly.
+    // 18c. Concurrent factory.worktree.merged wins over raiseDecision resolve/reject and mergeWorktree incomplete/reject races.
     const rootC = makeTempDir("pf-w7-healer-race-merge-");
     const storeC = await DaemonFactoryStore.open(path.join(rootC, "factory.sqlite"));
     cleanups.push(() => storeC.close());
@@ -2284,13 +2284,19 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
       { id: "healer-c", name: "healer-c", kind: "main" },
     );
 
-    let markRaiseStarted!: () => void;
-    const raiseStarted = new Promise<void>((resolve) => {
-      markRaiseStarted = resolve;
-    });
-    let releaseRaise!: () => void;
-    const raiseGate = new Promise<void>((resolve) => {
-      releaseRaise = resolve;
+    let onRaiseAttempt = async (params: { title: string; body: string; options?: Array<{ id: string; label: string }> }) =>
+      decisionStoreC.raise({
+        kind: "question",
+        title: params.title,
+        body: params.body,
+        ...(params.options ? { options: params.options } : {}),
+      });
+    let onMergeAttempt = async () => ({
+      merged: false,
+      strategy: "merge" as const,
+      branch: "b",
+      targetBranch: "main",
+      cleanedUp: false,
     });
 
     const healerC = new DaemonFactoryHealer({
@@ -2301,28 +2307,40 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
       maxLlmAttempts: 1,
       baseRetryDelayMs: 10,
       isBreakerOpen: () => false,
-      mergeWorktree: async () => ({
-        merged: false,
-        strategy: "merge",
-        branch: "b",
-        targetBranch: "main",
-        cleanedUp: false,
-      }),
+      mergeWorktree: async () => onMergeAttempt(),
       retryJob: (jobId) => storeC.retryJob(jobId),
       enqueueHealJob: (params) => storeC.enqueueJob(params),
-      raiseDecision: async ({ title, body, options }) => {
-        markRaiseStarted();
-        await raiseGate;
-        return decisionStoreC.raise({
-          kind: "question",
-          title,
-          body,
-          ...(options ? { options } : {}),
+      raiseDecision: async (params) => onRaiseAttempt(params),
+      cancelDecision: async ({ id }) => {
+        await decisionStoreC.cancel(id, {
+          answeredBy: "test-healer",
+          via: "test",
+          answererKind: "agent",
         });
       },
       emitEvent: () => undefined,
     });
     cleanups.push(() => healerC.close());
+
+    // 18c-i. raiseDecision resolves after concurrent merged -> status stays resolved and raised decision is cancelled.
+    let markRaiseStarted!: () => void;
+    const raiseStarted = new Promise<void>((resolve) => {
+      markRaiseStarted = resolve;
+    });
+    let releaseRaise!: () => void;
+    const raiseGate = new Promise<void>((resolve) => {
+      releaseRaise = resolve;
+    });
+    onRaiseAttempt = async ({ title, body, options }) => {
+      markRaiseStarted();
+      await raiseGate;
+      return decisionStoreC.raise({
+        kind: "question",
+        title,
+        body,
+        ...(options ? { options } : {}),
+      });
+    };
 
     healerC.handleEvent({
       seq: 1,
@@ -2337,7 +2355,6 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     });
     await raiseStarted;
 
-    // Worktree merges while raiseDecision is still awaiting I/O.
     healerC.handleEvent({
       seq: 2,
       id: "ev-race-merged",
@@ -2355,11 +2372,160 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     await new Promise((r) => setTimeout(r, 40));
     expect(storeC.getHealState("worktree:job:race-1")?.status).toBe("resolved");
     expect(storeC.getHealState("worktree:job:race-1")?.lastAction).toBe("Merged");
+    expect(await decisionStoreC.list({ status: "open" })).toEqual([]);
+    expect((await decisionStoreC.list({ status: "cancelled" })).length).toBe(1);
 
-    // Incomplete { merged: false, parked: false } merge result increments attempts and marks/escalates instead of hanging in "retrying".
-    releaseRaise = () => undefined;
+    // 18c-ii. raiseDecision rejects after concurrent merged -> status stays resolved (never overwritten with failed).
+    let markRaiseRejectStarted!: () => void;
+    const raiseRejectStarted = new Promise<void>((resolve) => {
+      markRaiseRejectStarted = resolve;
+    });
+    let rejectRaise!: (error: Error) => void;
+    const raiseRejectGate = new Promise<never>((_resolve, reject) => {
+      rejectRaise = reject;
+    });
+    onRaiseAttempt = async () => {
+      markRaiseRejectStarted();
+      return raiseRejectGate;
+    };
     healerC.handleEvent({
       seq: 3,
+      id: "ev-race-conflict-reject",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "race-2",
+      conversationId: "job:race-2",
+      cwd: rootC,
+      payload: { parkReason: "conflicts", conflicts: ["y.txt"] },
+      createdAt: Date.now(),
+    });
+    await raiseRejectStarted;
+    healerC.handleEvent({
+      seq: 4,
+      id: "ev-race-merged-2",
+      topic: "factory.worktree.merged",
+      source: "server",
+      jobId: "race-2",
+      conversationId: "job:race-2",
+      cwd: rootC,
+      payload: {},
+      createdAt: Date.now(),
+    });
+    rejectRaise(new Error("decision store unavailable"));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(storeC.getHealState("worktree:job:race-2")?.status).toBe("resolved");
+    expect(storeC.getHealState("worktree:job:race-2")?.lastAction).toBe("Merged");
+    expect(unhandled).toEqual([]);
+
+    // 18c-iii. mergeWorktree returns incomplete { merged: false, parked: false } after concurrent merged -> status stays resolved, no escalation.
+    let markIncMergeStarted!: () => void;
+    const incMergeStarted = new Promise<void>((resolve) => {
+      markIncMergeStarted = resolve;
+    });
+    let releaseIncMerge!: () => void;
+    const incMergeGate = new Promise<void>((resolve) => {
+      releaseIncMerge = resolve;
+    });
+    onRaiseAttempt = async ({ title, body, options }) =>
+      decisionStoreC.raise({
+        kind: "question",
+        title,
+        body,
+        ...(options ? { options } : {}),
+      });
+    onMergeAttempt = async () => {
+      markIncMergeStarted();
+      await incMergeGate;
+      return {
+        merged: false,
+        strategy: "merge" as const,
+        branch: "b",
+        targetBranch: "main",
+        cleanedUp: false,
+      };
+    };
+    healerC.handleEvent({
+      seq: 5,
+      id: "ev-race-merge-incomplete",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "race-3",
+      conversationId: "job:race-3",
+      cwd: rootC,
+      payload: { parkReason: "dirty_parent" },
+      createdAt: Date.now(),
+    });
+    await incMergeStarted;
+    healerC.handleEvent({
+      seq: 6,
+      id: "ev-race-merged-3",
+      topic: "factory.worktree.merged",
+      source: "server",
+      jobId: "race-3",
+      conversationId: "job:race-3",
+      cwd: rootC,
+      payload: {},
+      createdAt: Date.now(),
+    });
+    releaseIncMerge();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(storeC.getHealState("worktree:job:race-3")?.status).toBe("resolved");
+    expect(storeC.getHealState("worktree:job:race-3")?.lastAction).toBe("Merged");
+    expect(await decisionStoreC.list({ status: "open" })).toEqual([]);
+
+    // 18c-iv. mergeWorktree rejects after concurrent merged -> status stays resolved, no escalation.
+    let markRejectMergeStarted!: () => void;
+    const rejectMergeStarted = new Promise<void>((resolve) => {
+      markRejectMergeStarted = resolve;
+    });
+    let rejectMergeRace!: (error: Error) => void;
+    const rejectMergeRaceGate = new Promise<never>((_resolve, reject) => {
+      rejectMergeRace = reject;
+    });
+    onMergeAttempt = async () => {
+      markRejectMergeStarted();
+      return rejectMergeRaceGate;
+    };
+    healerC.handleEvent({
+      seq: 7,
+      id: "ev-race-merge-reject",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "race-4",
+      conversationId: "job:race-4",
+      cwd: rootC,
+      payload: { parkReason: "dirty_parent" },
+      createdAt: Date.now(),
+    });
+    await rejectMergeStarted;
+    healerC.handleEvent({
+      seq: 8,
+      id: "ev-race-merged-4",
+      topic: "factory.worktree.merged",
+      source: "server",
+      jobId: "race-4",
+      conversationId: "job:race-4",
+      cwd: rootC,
+      payload: {},
+      createdAt: Date.now(),
+    });
+    rejectMergeRace(new Error("No active worktree found"));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(storeC.getHealState("worktree:job:race-4")?.status).toBe("resolved");
+    expect(storeC.getHealState("worktree:job:race-4")?.lastAction).toBe("Merged");
+    expect(await decisionStoreC.list({ status: "open" })).toEqual([]);
+    expect(unhandled).toEqual([]);
+
+    // 18c-v. Incomplete { merged: false, parked: false } merge result increments attempts and marks/escalates instead of hanging in "retrying".
+    onMergeAttempt = async () => ({
+      merged: false,
+      strategy: "merge" as const,
+      branch: "b",
+      targetBranch: "main",
+      cleanedUp: false,
+    });
+    healerC.handleEvent({
+      seq: 9,
       id: "ev-incomplete-merge",
       topic: "factory.worktree.parked",
       source: "server",
@@ -2489,6 +2655,36 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     });
     expect(actorInBByName.id).not.toBe(actorInBById.id);
     expect(store.getActorByName("reviewer", repoB)?.definition.instructions).toBe("B-manual");
+    expect(store.getActor("reviewer", repoA)?.id).toBe(actorInA.id);
+    expect(store.getActor("reviewer", repoB)?.id).toBe(actorInBByName.id);
+    expect(store.getActor(actorInBById.id, repoA)?.id).toBe(actorInA.id);
+    expect(store.getActor(actorInBById.id, repoC)).toBeUndefined();
+    expect(() =>
+      store.upsertActor({
+        id: "reviewer",
+        name: "hijack",
+        cwd: repoA,
+        definition: { instructions: "hijack", topics: ["*"] },
+      }),
+    ).toThrow(/already belongs to/i);
+
+    const engineA = new DaemonFactoryEngine({
+      store,
+      stateDir: path.join(root, "engine-state"),
+      disableTimers: true,
+      runPromptJob: async () => ({ result: "ok" }),
+      runActorTurn: async () => ({ result: "ok" }),
+    });
+    cleanups.push(() => engineA.stop());
+    const toldA = engineA.tellActor("reviewer", "ping-a", undefined, repoA);
+    expect(toldA.actor.id).toBe(actorInA.id);
+    const disabledA = engineA.setActorEnabled("reviewer", false, repoA);
+    expect(disabledA?.id).toBe(actorInA.id);
+    expect(disabledA?.enabled).toBe(false);
+    expect(store.getActorById(actorInBById.id)?.enabled).toBe(true);
+    expect(await engineA.deleteActor("reviewer", repoA)).toBe(true);
+    expect(store.getActorById(actorInA.id)).toBeUndefined();
+    expect(store.getActorById(actorInBById.id)?.name).toBe("triage");
 
     fs.writeFileSync(
       path.join(repoC, ".pi", "factory.json"),
@@ -2502,6 +2698,24 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     const syncC = reconcileRepoManifest(store, repoC);
     expect(syncC.synced).toBe(true);
     expect(syncC.actorsUpserted).toBe(1);
+    const initialRevC = store.getActorByName("reviewer", repoC);
+    expect(initialRevC).toBeDefined();
+
+    // Manifest actor can move across subdirectories inside the same repo without triggering cross-repo move guard.
+    const subActorDir = path.join(repoC, "packages", "worker");
+    fs.mkdirSync(subActorDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(repoC, ".pi", "factory.json"),
+      JSON.stringify({
+        version: 1,
+        schedules: [{ slug: "keep-c", kind: "interval", intervalMs: 60_000, prompt: "hi", enabled: false }],
+        actors: [{ slug: "rev-c", name: "reviewer", cwd: "packages/worker", definition: { instructions: "C-manifest-sub", topics: ["*"] } }],
+      }),
+      "utf8",
+    );
+    const moveC = reconcileRepoManifest(store, repoC);
+    expect(moveC.synced).toBe(true);
+    expect(store.getActorByName("reviewer", subActorDir)?.id).toBe(initialRevC?.id);
 
     // 20b. Directory at .pi/factory.json fails closed as non-regular file and preserves existing manifest entries.
     fs.rmSync(path.join(repoC, ".pi", "factory.json"));
@@ -2511,13 +2725,16 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(dirSync.error).toMatch(/regular file/i);
     expect(store.listSchedules().some((s) => s.name === "keep-c")).toBe(true);
 
-    // 20c. Symlink escaping watched repo never matches findEnabledRepoForCwd, and canonical depth beats long parent symlink.
+    // 20c. Symlink & dangling-symlink & lexical-.. escaping watched repo never match findEnabledRepoForCwd, and canonical depth beats long parent symlink.
     const longParentLink = path.join(root, "very-long-parent-repository-symlink-alias-for-precedence-check");
     fs.symlinkSync(repoA, longParentLink);
     store.upsertRepo(longParentLink, { enabled: true });
     store.upsertRepo(childRepo, { enabled: true });
+    fs.symlinkSync(path.join(outsideDir, "nonexistent"), path.join(repoA, "dangling-escape"));
 
     expect(store.findEnabledRepoForCwd(path.join(repoA, "escape"))).toBeUndefined();
+    expect(store.findEnabledRepoForCwd(path.join(repoA, "dangling-escape"))).toBeUndefined();
+    expect(store.findEnabledRepoForCwd(`${repoA}${path.sep}escape${path.sep}..${path.sep}inside`)).toBeUndefined();
     const childWorkDir = path.join(childRepo, "sub");
     fs.mkdirSync(childWorkDir, { recursive: true });
     expect(store.findEnabledRepoForCwd(childWorkDir)?.repoRoot).toBe(path.resolve(childRepo));
@@ -2564,24 +2781,111 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     const h = await startHarness(fixture, { root: policyRoot, initRepo: false });
     await h.client.factoryReposWatch(policyRepo);
 
-    const invalidMergeJob = await h.client.factoryEnqueueJob({
-      prompt: "invalid autoMerge should fail",
+    // Live RPC actor isolation check (`name` vs `id` across repos).
+    const rpcRepoA = path.join(policyRoot, "rpc-repo-a");
+    const rpcRepoB = path.join(policyRoot, "rpc-repo-b");
+    fs.mkdirSync(rpcRepoA, { recursive: true });
+    fs.mkdirSync(rpcRepoB, { recursive: true });
+    const actorRpcA = await h.client.factoryUpsertActor({
+      name: "reviewer",
+      cwd: rpcRepoA,
+      definition: { instructions: "rpc-A" },
+    });
+    const actorRpcBById = await h.client.factoryUpsertActor({
+      id: "reviewer",
+      name: "triage",
+      cwd: rpcRepoB,
+      definition: { instructions: "rpc-B-id" },
+    });
+    const actorRpcBByName = await h.client.factoryUpsertActor({
+      name: "reviewer",
+      cwd: rpcRepoB,
+      definition: { instructions: "rpc-B-name" },
+    });
+    expect((await h.client.call<{ id: string } | null>("factory.actors.get", { name: "reviewer", cwd: rpcRepoB }))?.id).toBe(
+      actorRpcBByName.id,
+    );
+    expect((await h.client.call<{ id: string } | null>("factory.actors.get", { id: "reviewer", cwd: rpcRepoA }))?.id).toBe(
+      actorRpcA.id,
+    );
+    expect((await h.client.call<{ id: string } | null>("factory.actors.get", { name: "reviewer", cwd: rpcRepoA }))?.id).toBe(
+      actorRpcA.id,
+    );
+    expect(await h.client.call<{ id: string } | null>("factory.actors.get", { name: "reviewer", cwd: policyRepo })).toBeNull();
+    expect(await h.client.call<{ deleted: boolean }>("factory.actors.delete", { name: "reviewer", cwd: rpcRepoA })).toEqual({
+      deleted: true,
+    });
+    expect((await h.client.call<{ id: string } | null>("factory.actors.get", { id: actorRpcBById.id, cwd: rpcRepoB }))?.id).toBe(
+      actorRpcBByName.id,
+    );
+    expect((await h.client.call<{ id: string } | null>("factory.actors.get", { name: "triage", cwd: rpcRepoB }))?.id).toBe(
+      actorRpcBById.id,
+    );
+
+    await expect(
+      h.client.factoryEnqueueJob({
+        prompt: "invalid autoMerge should fail",
+        cwd: policyRepo,
+        maxAttempts: 1,
+        worktree: true,
+        autoCommit: true,
+        autoMerge: "false" as unknown as boolean,
+      }),
+    ).rejects.toThrow(/Invalid autoMerge configuration/i);
+    await expect(
+      h.client.factoryEnqueueJob({
+        prompt: "invalid nested autoMerge cleanup should fail",
+        cwd: policyRepo,
+        maxAttempts: 1,
+        autoMerge: { cleanup: "false" as unknown as boolean },
+      }),
+    ).rejects.toThrow(/autoMerge\.cleanup must be a boolean/i);
+    await expect(
+      h.client.factoryEnqueueJob({
+        prompt: "invalid verify maxFixRounds should fail",
+        cwd: policyRepo,
+        maxAttempts: 1,
+        verify: { maxFixRounds: "3" as unknown as number },
+      }),
+    ).rejects.toThrow(/verify\.maxFixRounds must be a finite number/i);
+    expect(fs.existsSync(path.join(policyRepo, "tests", "added.test.ts"))).toBe(false);
+
+    // Unresolvable exact model fails in #runFactoryPromptJob after worktree creation without leaking git worktree or branch.
+    const initialBranches = execFileSync("git", ["branch", "--format=%(refname:short)"], {
+      cwd: policyRepo,
+      encoding: "utf8",
+    });
+    const launchFailJob = await h.client.factoryEnqueueJob({
+      prompt: "unresolvable exact model should clean up fresh worktree",
       cwd: policyRepo,
       maxAttempts: 1,
       worktree: true,
-      autoCommit: true,
-      autoMerge: "false" as unknown as boolean,
+      model: "nonexistent-provider/nonexistent-model",
+      modelMatch: "exact",
     });
-    const deadInvalidMerge = await waitFor(
+    const deadLaunchFail = await waitFor(
       async () => {
-        const j = await h.client.factoryGetJob(invalidMergeJob.id);
+        const j = await h.client.factoryGetJob(launchFailJob.id);
         return j?.status === "DeadLetter" ? j : undefined;
       },
       20_000,
-      "invalid autoMerge job DeadLetter",
+      "launch failure DeadLetter",
     );
-    expect(deadInvalidMerge.error).toMatch(/Invalid autoMerge configuration/i);
-    expect(fs.existsSync(path.join(policyRepo, "tests", "added.test.ts"))).toBe(false);
+    expect(deadLaunchFail.error).toMatch(/nonexistent/i);
+    const wtList = execFileSync("git", ["worktree", "list", "--porcelain"], {
+      cwd: policyRepo,
+      encoding: "utf8",
+    });
+    const wtPaths = wtList
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("worktree "))
+      .map((line) => line.slice("worktree ".length));
+    expect(wtPaths).toEqual([fs.realpathSync(policyRepo)]);
+    const afterBranches = execFileSync("git", ["branch", "--format=%(refname:short)"], {
+      cwd: policyRepo,
+      encoding: "utf8",
+    });
+    expect(afterBranches).toBe(initialBranches);
 
     const strictJob = await h.client.factoryEnqueueJob({
       prompt: "STRICT_TEST adding a new test file must be blocked",

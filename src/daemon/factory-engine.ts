@@ -660,7 +660,7 @@ export class DaemonFactoryEngine {
       return mergeBreakerPolicy(this.#globalPolicy, schedule?.limits);
     }
     if (scopeKey.startsWith("mesh:") || scopeKey.startsWith("factory:")) {
-      const actor = this.#store.getActor(scopeKey.slice(scopeKey.indexOf(":") + 1));
+      const actor = this.#store.getActorById(scopeKey.slice(scopeKey.indexOf(":") + 1));
       return mergeBreakerPolicy(this.#globalPolicy, actor?.definition.limits);
     }
     return this.#globalPolicy;
@@ -843,7 +843,7 @@ export class DaemonFactoryEngine {
         let outcome: { conversationId?: string; result: unknown; costUsd?: number };
         if (running.kind === "actor_turn") {
           const actorId = typeof running.payload.actorId === "string" ? running.payload.actorId : "";
-          const actor = this.#store.getActor(actorId);
+          const actor = this.#store.getActorById(actorId);
           if (!actor) throw new Error(`Missing daemon factory actor ${actorId}`);
           this.#store.updateActorStatus(actor.id, "running", null, this.#now(), this.#now());
           try {
@@ -1030,7 +1030,7 @@ export class DaemonFactoryEngine {
       if (event.from.id === actor.id || event.from.id === `actor:${actor.id}`) continue;
       if (!actor.definition.topics.some((pattern) => matchFactoryTopic(pattern, event.topic))) continue;
       const scopeKey = `mesh:${actor.id}`;
-      const currentActor = this.#store.getActor(actor.id) ?? actor;
+      const currentActor = this.#store.getActorById(actor.id) ?? actor;
       if (currentActor.cursorSeq !== undefined && event.sequence <= currentActor.cursorSeq) {
         continue;
       }

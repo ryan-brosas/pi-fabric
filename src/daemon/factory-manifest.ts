@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isFabricThinking } from "../thinking.js";
 import { validateCron } from "./cron.js";
-import type { DaemonFactoryStore } from "./factory-store.js";
+import { resolveCanonicalPath, type DaemonFactoryStore } from "./factory-store.js";
 import type {
   DaemonFactoryActorDefinition,
   DaemonFactoryActorUpsertParams,
@@ -31,7 +31,6 @@ const VALID_JOB_KINDS = new Set<DaemonFactoryJobKind>(["prompt", "agent", "actor
 const VALID_SCHEDULE_KINDS = new Set<DaemonFactoryScheduleKind>(["cron", "interval", "once"]);
 const VALID_DELIVERIES = new Set(["mailbox", "steer", "followUp", "nextTurn"]);
 const VALID_RESPONSE_MODES = new Set(["text", "directive"]);
-const PATH_SEP_RE = path.sep === "\\" ? /[\\/]+/ : /\/+/;
 
 function asRecord(value: unknown, label: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -45,73 +44,6 @@ function repoHashPrefix(repoRoot: string): string {
   return `manifest:${hash}:`;
 }
 
-function resolvePathStrict(
-  inputPath: string,
-  label: string,
-  maxSymlinks = 32,
-  baseDir?: string,
-): string {
-  let current: string;
-  let queue: string[];
-  if (path.isAbsolute(inputPath)) {
-    const parsed = path.parse(inputPath);
-    current = parsed.root;
-    queue = inputPath.slice(parsed.root.length).split(PATH_SEP_RE).filter(Boolean);
-  } else {
-    const resolvedBase = path.resolve(baseDir ?? process.cwd());
-    current = resolvePathStrict(resolvedBase, `${label} base`, maxSymlinks);
-    queue = inputPath.split(PATH_SEP_RE).filter(Boolean);
-  }
-  let symlinkHops = 0;
-  let seenMissing = false;
-
-  while (queue.length > 0) {
-    const seg = queue.shift()!;
-    if (seg === ".") continue;
-    if (seg === "..") {
-      current = path.dirname(current);
-      seenMissing = false;
-      continue;
-    }
-    const next = path.join(current, seg);
-    if (seenMissing) {
-      current = next;
-      continue;
-    }
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(next);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (code === "ENOENT") {
-        seenMissing = true;
-        current = next;
-        continue;
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${label} cannot be resolved safely (${next}): ${message}`);
-    }
-    if (stat.isSymbolicLink()) {
-      symlinkHops += 1;
-      if (symlinkHops > maxSymlinks) {
-        throw new Error(`${label} exceeded symlink resolution limit (${maxSymlinks}): ${inputPath}`);
-      }
-      const linkTarget = fs.readlinkSync(next);
-      if (path.isAbsolute(linkTarget)) {
-        const targetParsed = path.parse(linkTarget);
-        current = targetParsed.root;
-        queue.unshift(...linkTarget.slice(targetParsed.root.length).split(PATH_SEP_RE).filter(Boolean));
-      } else {
-        queue.unshift(...linkTarget.split(PATH_SEP_RE).filter(Boolean));
-      }
-      seenMissing = false;
-      continue;
-    }
-    current = next;
-  }
-  return current;
-}
-
 function assertContainedPath(repoRoot: string, rawPath: string, label: string): string {
   const resolvedRepo = path.resolve(repoRoot);
   const candidate = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(resolvedRepo, rawPath);
@@ -119,8 +51,8 @@ function assertContainedPath(repoRoot: string, rawPath: string, label: string): 
   if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(`${label} escapes repository root (${resolvedRepo}): ${rawPath}`);
   }
-  const realRepo = resolvePathStrict(resolvedRepo, `${label} repository root`);
-  const realCandidate = resolvePathStrict(rawPath, label, 32, resolvedRepo);
+  const realRepo = resolveCanonicalPath(resolvedRepo, { label: `${label} repository root` });
+  const realCandidate = resolveCanonicalPath(rawPath, { label, baseDir: resolvedRepo });
   const realRel = path.relative(realRepo, realCandidate);
   if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
     throw new Error(`${label} resolves outside repository root (${resolvedRepo}): ${rawPath}`);
@@ -483,18 +415,24 @@ export function removeRepoManifestEntries(
 ): { schedulesRemoved: number; actorsRemoved: number } {
   const prefix = repoHashPrefix(repoRoot);
   let schedulesRemoved = 0;
-  for (const sched of store.listSchedules()) {
-    if (!sched.id.startsWith(prefix)) continue;
-    if (store.deleteSchedule(sched.id)) schedulesRemoved += 1;
-  }
   let actorsRemoved = 0;
-  for (const actor of store.listActors()) {
-    if (!actor.id.startsWith(prefix)) continue;
-    const removed = store.deleteActor(actor.id);
-    if (removed) {
-      actorsRemoved += 1;
-      options.onActorRemoved?.(removed.id);
+  const removedActorIds: string[] = [];
+  store.runInTransaction(() => {
+    for (const sched of store.listSchedules()) {
+      if (!sched.id.startsWith(prefix)) continue;
+      if (store.deleteSchedule(sched.id)) schedulesRemoved += 1;
     }
+    for (const actor of store.listActors()) {
+      if (!actor.id.startsWith(prefix)) continue;
+      const removed = store.deleteActor(actor.id);
+      if (removed) {
+        actorsRemoved += 1;
+        removedActorIds.push(removed.id);
+      }
+    }
+  });
+  for (const id of removedActorIds) {
+    options.onActorRemoved?.(id);
   }
   return { schedulesRemoved, actorsRemoved };
 }
@@ -567,10 +505,25 @@ export function reconcileRepoManifest(
   let parsed: ParsedManifest;
   let manifestHash: string;
   try {
-    if (!fs.statSync(manifestPath).isFile()) {
-      throw new Error(".pi/factory.json must be a regular file");
+    const nonBlockFlag = (fs.constants as { O_NONBLOCK?: number }).O_NONBLOCK ?? 0;
+    let fd: number;
+    try {
+      fd = fs.openSync(manifestPath, fs.constants.O_RDONLY | nonBlockFlag);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "EISDIR") {
+        throw new Error(".pi/factory.json must be a regular file");
+      }
+      throw error;
     }
-    const rawBytes = fs.readFileSync(manifestPath);
+    let rawBytes: Buffer;
+    try {
+      if (!fs.fstatSync(fd).isFile()) {
+        throw new Error(".pi/factory.json must be a regular file");
+      }
+      rawBytes = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     manifestHash = createHash("sha256").update(rawBytes).digest("hex");
     parsed = parseFactoryManifest(rawBytes.toString("utf8"), resolvedRoot);
   } catch (error) {
@@ -589,7 +542,7 @@ export function reconcileRepoManifest(
 
   const prefix = repoHashPrefix(resolvedRoot);
   const desiredScheduleIds = new Set(parsed.schedules.map((s) => s.id!));
-  const desiredActorIds = new Set(parsed.actors.map((a) => a.id!));
+  const desiredActorById = new Map(parsed.actors.map((a) => [a.id!, a]));
 
   for (const actor of parsed.actors) {
     const existing = store.getActorByName(actor.name, actor.cwd);
@@ -627,10 +580,13 @@ export function reconcileRepoManifest(
       );
       for (const actor of store.listActors()) {
         if (!actor.id.startsWith(prefix)) continue;
-        const removedBecauseUnused = !desiredActorIds.has(actor.id);
+        const desiredActor = desiredActorById.get(actor.id);
+        const removedBecauseUnused = desiredActor === undefined;
         const desiredOwnerId = desiredOwnerByCwdName.get(`${path.resolve(actor.cwd)}\0${actor.name}`);
         const collidesWithSwap = desiredOwnerId !== undefined && desiredOwnerId !== actor.id;
-        if (removedBecauseUnused || collidesWithSwap) {
+        const cwdChanged =
+          desiredActor !== undefined && path.resolve(actor.cwd) !== path.resolve(desiredActor.cwd);
+        if (removedBecauseUnused || collidesWithSwap || cwdChanged) {
           const removed = store.deleteActor(actor.id);
           if (removed) {
             if (removedBecauseUnused) actorsRemoved += 1;

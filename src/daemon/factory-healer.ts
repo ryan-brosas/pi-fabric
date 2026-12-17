@@ -53,6 +53,7 @@ interface DaemonFactoryHealerOptions {
     body: string;
     options?: Array<{ id: string; label: string }>;
   }) => Promise<DecisionRecord>;
+  cancelDecision?: (params: { cwd: string; id: string; reason: string }) => Promise<void>;
   resolveWorktreeBranch?: (conversationId: string) => string | undefined;
   cleanupSupersededWorktree?: (conversationId: string) => Promise<void>;
   emitEvent: (input: Omit<FactoryEventInput, "source"> & { source?: string }) => DaemonFactoryEvent | undefined;
@@ -345,11 +346,16 @@ export class DaemonFactoryHealer {
     });
   }
 
+  #isTargetResolved(targetKey: string): boolean {
+    return this.#options.store.getHealState(targetKey)?.status === "resolved";
+  }
+
   #recordUnexpectedFailure(ctx: HealContext, error: unknown): void {
     if (this.#closed) return;
     const errMsg = error instanceof Error ? error.message : String(error);
     try {
       const latest = this.#options.store.getHealState(ctx.targetKey);
+      if (latest?.status === "resolved") return;
       this.#saveContextState(ctx, {
         deterministicAttempts: latest?.deterministicAttempts ?? 0,
         llmAttempts: latest?.llmAttempts ?? 0,
@@ -608,7 +614,7 @@ export class DaemonFactoryHealer {
               body,
             });
           } catch (error) {
-            if (this.#closed) return;
+            if (this.#closed || this.#isTargetResolved(ctx.targetKey)) return;
             const errMsg = error instanceof Error ? error.message : String(error);
             this.#saveContextState(ctx, {
               ...baseStatePatch,
@@ -617,10 +623,15 @@ export class DaemonFactoryHealer {
             });
             return;
           }
-          if (
-            this.#closed ||
-            this.#options.store.getHealState(ctx.targetKey)?.status === "resolved"
-          ) {
+          if (this.#closed) return;
+          if (this.#isTargetResolved(ctx.targetKey)) {
+            if (this.#options.cancelDecision) {
+              await this.#options.cancelDecision({
+                cwd: ctx.repoRoot,
+                id: record.id,
+                reason: `Superseded: ${ctx.targetKey} resolved before escalation persisted`,
+              }).catch(() => undefined);
+            }
             return;
           }
           this.#saveContextState(ctx, {
@@ -693,7 +704,7 @@ export class DaemonFactoryHealer {
         ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
         autoRebase: autoRebaseAttempted,
       });
-      if (this.#closed) return;
+      if (this.#closed || this.#isTargetResolved(ctx.targetKey)) return;
 
       if (mergeRes.merged) {
         this.#saveContextState(ctx, {
@@ -750,6 +761,7 @@ export class DaemonFactoryHealer {
       if (this.#closed) return;
       const errMsg = error instanceof Error ? error.message : String(error);
       const latest = this.#options.store.getHealState(ctx.targetKey);
+      if (latest?.status === "resolved") return;
       const detCount = latest?.deterministicAttempts ?? expectedDet + 1;
       this.#saveContextState(ctx, {
         deterministicAttempts: detCount,
