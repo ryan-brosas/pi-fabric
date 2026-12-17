@@ -72,6 +72,7 @@ import type {
   AgentRunRequest,
   AgentRunResult,
   AgentSessionSeed,
+  CodingPipelineVerifyInput,
 } from "../agents/types.js";
 import type { ThinkingTransferInput } from "../agents/thinking-transfer.js";
 import {
@@ -1179,15 +1180,46 @@ export class AgentsProvider implements FabricProvider {
           ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
           ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
         };
+        let daemonVerify: CodingPipelineVerifyInput | undefined;
+        if (args.verify !== undefined) {
+          if (typeof args.verify === "boolean" || typeof args.verify === "string") {
+            daemonVerify = args.verify;
+          } else if (typeof args.verify === "object" && args.verify !== null && !Array.isArray(args.verify)) {
+            const v = args.verify as Record<string, unknown>;
+            if (v.command !== undefined && typeof v.command !== "string") {
+              throw new Error("verify.command must be a string");
+            }
+            daemonVerify = {
+              ...(typeof v.command === "string" ? { command: v.command } : {}),
+              ...(typeof v.maxFixRounds === "number" ? { maxFixRounds: v.maxFixRounds } : {}),
+              ...(typeof v.timeoutMs === "number" ? { timeoutMs: v.timeoutMs } : {}),
+              ...(typeof v.maxOutputChars === "number" ? { maxOutputChars: v.maxOutputChars } : {}),
+            };
+          } else {
+            throw new Error("Invalid verify configuration");
+          }
+        }
+        const daemonMergeExtras = {
+          ...(daemonVerify !== undefined ? { verify: daemonVerify } : {}),
+          ...(typeof args.onlyWhenBaseMoved === "boolean"
+            ? { onlyWhenBaseMoved: args.onlyWhenBaseMoved }
+            : {}),
+        };
         if (this.manager.worktreeLease(id)) {
-          return this.manager.mergeWorktree(id, mergeOptions);
+          return this.manager.mergeWorktree(id, {
+            ...mergeOptions,
+            ...daemonMergeExtras,
+          });
         }
         try {
           const { FabricDaemonClient } = await import("../daemon/client.js");
           const client = await FabricDaemonClient.connectExisting();
           if (client) {
             try {
-              return await client.mergeConversation(id, mergeOptions);
+              return await client.mergeConversation(id, {
+                ...mergeOptions,
+                ...daemonMergeExtras,
+              });
             } finally {
               client.close();
             }
@@ -1195,7 +1227,10 @@ export class AgentsProvider implements FabricProvider {
         } catch {
           // Fall back to local manager error when daemon has no matching worktree.
         }
-        return this.manager.mergeWorktree(id, mergeOptions);
+        return this.manager.mergeWorktree(id, {
+          ...mergeOptions,
+          ...daemonMergeExtras,
+        });
       }
       case "create": {
         await this.manager.ensureRunnerModules?.(

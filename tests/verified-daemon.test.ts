@@ -382,6 +382,33 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
       next: { phase: "Failed", fixRounds: 2 },
       action: "Noop",
     });
+
+    // Tampered oracle cannot settle Passed even when command reports passed: true.
+    expect(
+      stepDaemonVerifyGate(2, { phase: "Verifying", fixRounds: 0 }, { type: "Evaluate", hasVerify: true, passed: true, oracleTampered: true }),
+    ).toEqual({
+      next: { phase: "Repairing", fixRounds: 1 },
+      action: "DispatchFix",
+    });
+    expect(
+      stepDaemonVerifyGate(2, { phase: "Verifying", fixRounds: 2 }, { type: "Evaluate", hasVerify: true, passed: true, oracleTampered: true }),
+    ).toEqual({
+      next: { phase: "Failed", fixRounds: 2 },
+      action: "SettleFail",
+    });
+    // Untampered pass (explicit or omitted default false) settles Passed.
+    expect(
+      stepDaemonVerifyGate(2, { phase: "Verifying", fixRounds: 0 }, { type: "Evaluate", hasVerify: true, passed: true, oracleTampered: false }),
+    ).toEqual({
+      next: { phase: "Passed", fixRounds: 0 },
+      action: "SettlePass",
+    });
+    expect(
+      stepDaemonVerifyGate(2, { phase: "Verifying", fixRounds: 0 }, { type: "Evaluate", hasVerify: true, passed: true }),
+    ).toEqual({
+      next: { phase: "Passed", fixRounds: 0 },
+      action: "SettlePass",
+    });
   });
 
   it("enforces fail-closed worktree merge queue admission precedence", () => {
@@ -416,6 +443,49 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     expect(decideDaemonMergeQueue({ ...clean, ffOnlyDiverged: true, hasConflicts: true })).toEqual({
       action: "ParkDiverged",
     });
+
+    // Post-merge verification failure parks ahead of dryRun and parentTrackedDirty, behind conflicts.
+    expect(
+      decideDaemonMergeQueue({
+        ...clean,
+        requiresPostMergeVerify: true,
+        postMergeVerifyPassed: false,
+        dryRun: true,
+        parentTrackedDirty: true,
+      }),
+    ).toEqual({ action: "ParkPostMergeVerifyFailed" });
+    expect(
+      decideDaemonMergeQueue({
+        ...clean,
+        requiresPostMergeVerify: true,
+        postMergeVerifyPassed: false,
+        hasConflicts: true,
+      }),
+    ).toEqual({ action: "ParkConflicts" });
+    expect(
+      decideDaemonMergeQueue({
+        ...clean,
+        requiresPostMergeVerify: true,
+        postMergeVerifyPassed: true,
+      }),
+    ).toEqual({ action: "MergeReady" });
+    expect(
+      decideDaemonMergeQueue({
+        ...clean,
+        worktreeDirty: true,
+        autoCommit: true,
+        requiresPostMergeVerify: true,
+        postMergeVerifyPassed: true,
+      }),
+    ).toEqual({ action: "AutoCommitThenMerge" });
+    expect(
+      decideDaemonMergeQueue({
+        ...clean,
+        dryRun: true,
+        requiresPostMergeVerify: true,
+        postMergeVerifyPassed: true,
+      }),
+    ).toEqual({ action: "DryRunOk" });
   });
 
   it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {

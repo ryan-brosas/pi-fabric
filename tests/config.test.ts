@@ -1060,3 +1060,172 @@ describe("MCP Jev semantic search configuration", () => {
       .toBe("strict");
   });
 });
+
+describe("codingPipeline verify security config and trust boundaries", () => {
+  it("normalizes verify security options, validates envAllowlist names, and caps at 64 entries", () => {
+    const tooMany = Array.from({ length: 70 }, (_, i) => `VAR_${i}`);
+    const normalized = normalizeFabricConfig({
+      agents: {
+        codingPipeline: {
+          verifySandbox: "bwrap",
+          verifyAllowNetwork: false,
+          verifyEnvAllowlist: ["VALID_ONE", "valid_one", "BAD=1", "9STAR", "*", ...tooMany],
+          protectTests: "strict",
+          protectedTestPatterns: ["e2e/**", "e2e/**", "", "*.snap"],
+          verifyAfterMerge: true,
+        },
+      },
+    });
+    expect(normalized.agents.codingPipeline).toEqual({
+      verifySandbox: "bwrap",
+      verifyAllowNetwork: false,
+      verifyEnvAllowlist: ["VALID_ONE", ...tooMany.slice(0, 63)],
+      protectTests: "strict",
+      protectedTestPatterns: ["e2e/**", "*.snap"],
+      verifyAfterMerge: true,
+    });
+
+    const invalid = normalizeFabricConfig({
+      agents: {
+        codingPipeline: {
+          verifySandbox: "docker",
+          verifyAllowNetwork: "yes",
+          protectTests: "relaxed",
+          verifyAfterMerge: "true",
+        },
+      },
+    });
+    expect(invalid.agents.codingPipeline).toBeUndefined();
+  });
+
+  it("keeps verifySandbox, verifyAllowNetwork, and verifyEnvAllowlist global-only and rejects project saves", () => {
+    const root = temporaryDirectory();
+    const cwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          codingPipeline: {
+            verifySandbox: "bwrap",
+            verifyAllowNetwork: false,
+            verifyEnvAllowlist: ["CI_BUILD_ID"],
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({
+        agents: {
+          codingPipeline: {
+            verifySandbox: "off",
+            verifyAllowNetwork: true,
+            verifyEnvAllowlist: ["OPENAI_API_KEY"],
+            maxFixRounds: 3,
+          },
+        },
+      }),
+    );
+
+    const loaded = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(loaded.agents.codingPipeline).toEqual({
+      verifySandbox: "bwrap",
+      verifyAllowNetwork: false,
+      verifyEnvAllowlist: ["CI_BUILD_ID"],
+      maxFixRounds: 3,
+    });
+
+    for (const key of ["verifySandbox", "verifyAllowNetwork", "verifyEnvAllowlist"] as const) {
+      expect(() =>
+        saveFabricConfig(
+          { cwd, agentDir, projectTrusted: true, scope: "project" },
+          { agents: { codingPipeline: { [key]: key === "verifySandbox" ? "off" : key === "verifyAllowNetwork" ? true : ["FOO"] } } },
+        ),
+      ).toThrow(`agents.codingPipeline.${key} can only be set in global Fabric configuration`);
+    }
+  });
+
+  it("prevents project config from weakening global protectTests or verifyAfterMerge and unions protectedTestPatterns", () => {
+    const root = temporaryDirectory();
+    const cwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          codingPipeline: {
+            protectTests: "strict",
+            protectedTestPatterns: ["e2e/**"],
+            verifyAfterMerge: true,
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({
+        agents: {
+          codingPipeline: {
+            protectTests: false,
+            protectedTestPatterns: ["*.snap", "e2e/**"],
+            verifyAfterMerge: false,
+          },
+        },
+      }),
+    );
+
+    const loaded = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(loaded.agents.codingPipeline).toEqual({
+      protectTests: "strict",
+      protectedTestPatterns: ["e2e/**", "*.snap"],
+      verifyAfterMerge: true,
+    });
+
+    // Global "existing" cannot be weakened to false, but CAN be tightened to "strict" by project.
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: "existing" } } }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: false } } }),
+    );
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline?.protectTests).toBe(
+      "existing",
+    );
+
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: "strict" } } }),
+    );
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline?.protectTests).toBe(
+      "strict",
+    );
+
+    // When global codingPipeline omits protectTests/verifyAfterMerge, built-in defaults still block project weakening.
+    fs.writeFileSync(path.join(agentDir, "fabric.json"), JSON.stringify({}));
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: false, verifyAfterMerge: false } } }),
+    );
+    const strippedWhenGlobalOmitted = loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline;
+    expect(strippedWhenGlobalOmitted?.protectTests).toBeUndefined();
+    expect(strippedWhenGlobalOmitted?.verifyAfterMerge).toBeUndefined();
+
+    // Explicit global opt-out permits project config to keep false.
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: false, verifyAfterMerge: false } } }),
+    );
+    const explicitOptOut = loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline;
+    expect(explicitOptOut?.protectTests).toBe(false);
+    expect(explicitOptOut?.verifyAfterMerge).toBe(false);
+  });
+});

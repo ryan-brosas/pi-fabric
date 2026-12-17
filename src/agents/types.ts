@@ -5,6 +5,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { FabricAgentRunner, FabricAgentTransport, FabricPythonRuntime } from "../config.js";
 import type { FabricModelMatch } from "../core/model-resolution.js";
+import type {
+  CodingPipelineVerifyAttempt,
+  VerifyOraclePolicy,
+  VerifySandboxMode,
+} from "../core/verify-types.js";
 import type { FabricKernel } from "../runtime/kernel.js";
 import type { FabricScope, FabricScopeGrant } from "../protocol.js";
 import type { ThinkingTransferInput } from "./thinking-transfer.js";
@@ -517,19 +522,14 @@ interface CodingPipelineVerifyConfig {
   maxFixRounds?: number;
   timeoutMs?: number;
   maxOutputChars?: number;
+  sandbox?: VerifySandboxMode;
+  allowNetwork?: boolean;
+  envAllowlist?: string[];
+  protectTests?: VerifyOraclePolicy;
+  protectedTestPatterns?: string[];
 }
 
 export type CodingPipelineVerifyInput = boolean | string | CodingPipelineVerifyConfig;
-
-export interface CodingPipelineVerifyAttempt {
-  round: number;
-  command: string;
-  exitCode: number;
-  passed: boolean;
-  durationMs: number;
-  outputTail: string;
-  timedOut?: boolean;
-}
 
 export interface CodingPipelineVerifyResult {
   command: string;
@@ -538,6 +538,8 @@ export interface CodingPipelineVerifyResult {
   fixRoundsUsed: number;
   maxFixRounds: number;
   finalPhase: VerifiedVerifyGatePhase;
+  oracleTampered?: boolean;
+  tamperedFiles?: string[];
 }
 
 export interface CodingPipelineAutoMergeConfig {
@@ -547,6 +549,7 @@ export interface CodingPipelineAutoMergeConfig {
   deleteBranch?: boolean;
   parkOnDirtyParent?: boolean;
   commitMessage?: string;
+  verifyAfterMerge?: boolean;
 }
 
 export type CodingPipelineAutoMergeInput = boolean | Omit<CodingPipelineAutoMergeConfig, "enabled">;

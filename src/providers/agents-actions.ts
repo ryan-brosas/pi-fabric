@@ -16,6 +16,45 @@ import type { FabricActionDescriptor } from "../protocol.js";
 // RUNNER_ID_PATTERN (src/agents/runner-registry.ts) as source text; kept in sync by a test.
 const RUNNER_ID_SOURCE = "^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$";
 
+const verifyObjectSchema = {
+  type: "object",
+  properties: {
+    command: { type: "string", minLength: 1 },
+    maxFixRounds: { type: "integer", minimum: 0, maximum: 5 },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 600000 },
+    maxOutputChars: { type: "integer", minimum: 256, maximum: 16000 },
+    protectTests: {
+      anyOf: [
+        { type: "boolean" },
+        { type: "string", const: "existing" },
+        { type: "string", const: "strict" },
+      ],
+    },
+    protectedTestPatterns: {
+      type: "array",
+      items: { type: "string" },
+    },
+    sandbox: {
+      type: "string",
+      enum: ["off", "auto", "bwrap", "sandbox-exec"],
+    },
+    allowNetwork: { type: "boolean" },
+    envAllowlist: {
+      type: "array",
+      items: { type: "string" },
+    },
+  },
+  additionalProperties: false,
+};
+
+const verifyInputSchema = {
+  anyOf: [
+    { type: "boolean" },
+    { type: "string", minLength: 1 },
+    verifyObjectSchema,
+  ],
+};
+
 const runProperties = {
   task: { type: "string", description: "A self-contained task for the child agent" },
   agent: {
@@ -99,20 +138,7 @@ const runProperties = {
     description: "Shell command run in a new worktree before the child starts; overrides agents.worktree.setup. Non-zero exit fails the run.",
   },
   verify: {
-    anyOf: [
-      { type: "boolean" },
-      { type: "string", minLength: 1 },
-      {
-        type: "object",
-        properties: {
-          command: { type: "string", minLength: 1 },
-          maxFixRounds: { type: "integer", minimum: 0, maximum: 5 },
-          timeoutMs: { type: "integer", minimum: 1000, maximum: 600000 },
-          maxOutputChars: { type: "integer", minimum: 256, maximum: 16000 },
-        },
-        additionalProperties: false,
-      },
-    ],
+    ...verifyInputSchema,
     description: "Verification command run after completion with bounded repair loop (true infers test/typecheck command).",
   },
   autoCommit: {
@@ -130,6 +156,7 @@ const runProperties = {
           deleteBranch: { type: "boolean" },
           parkOnDirtyParent: { type: "boolean" },
           commitMessage: { type: "string", minLength: 1 },
+          verifyAfterMerge: { type: "boolean" },
         },
         additionalProperties: false,
       },
@@ -594,6 +621,8 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
         dryRun: { type: "boolean" },
         cleanup: { type: "boolean" },
         deleteBranch: { type: "boolean" },
+        verify: verifyInputSchema,
+        onlyWhenBaseMoved: { type: "boolean" },
       },
       required: ["id"],
       additionalProperties: false,

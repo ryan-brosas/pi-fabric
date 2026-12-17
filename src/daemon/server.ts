@@ -20,15 +20,19 @@ import type {
   AgentUsage,
   CodingPipelineAutoMergeConfig,
   CodingPipelineSettlement,
+  CodingPipelineVerifyInput,
 } from "../agents/types.js";
+import type { VerifyOraclePolicy, VerifySandboxMode } from "../core/verify-types.js";
 import { contextPackFromDaemonEntries } from "../agents/fork-seed.js";
 import {
+  captureOracleBaseline,
   isGitRepository,
   normalizeAutoMergeConfig,
   normalizeVerifyConfig,
   recordPipelineObservations,
   runVerifyFixLoop,
   type CodingPipelineDefaults,
+  type OracleBaselineSnapshot,
   type ResolvedVerifyConfig,
 } from "../agents/coding-pipeline.js";
 import {
@@ -36,6 +40,7 @@ import {
   type AgentWorktreeDiffResult,
   type AgentWorktreeMergeResult,
   type AgentWorktreeMergeStrategy,
+  type AgentWorktreeMergeVerifyOptions,
   type WorktreeLease,
 } from "../agents/worktree-manager.js";
 import type { FabricDurableProvider } from "../durable-extension.js";
@@ -236,6 +241,59 @@ const leaseToWorktreeMeta = (lease: WorktreeLease): DaemonConversationWorktreeMe
   ...(lease.backend ? { backend: lease.backend } : {}),
   ...(lease.ovnfsName ? { ovnfsName: lease.ovnfsName } : {}),
 });
+
+const sanitizeVerifyInput = (raw: unknown): CodingPipelineVerifyInput | undefined => {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "boolean" || typeof raw === "string") return raw;
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (obj.command !== undefined && typeof obj.command !== "string") {
+      throw new Error("verify.command must be a string");
+    }
+    return {
+      ...(typeof obj.command === "string" ? { command: obj.command } : {}),
+      ...(typeof obj.maxFixRounds === "number" ? { maxFixRounds: obj.maxFixRounds } : {}),
+      ...(typeof obj.timeoutMs === "number" ? { timeoutMs: obj.timeoutMs } : {}),
+      ...(typeof obj.maxOutputChars === "number" ? { maxOutputChars: obj.maxOutputChars } : {}),
+    };
+  }
+  throw new Error("Invalid verify configuration");
+};
+
+const extractRpcMergeOptions = (
+  p: Record<string, unknown>,
+): {
+  strategy?: AgentWorktreeMergeStrategy;
+  commitMessage?: string;
+  dryRun?: boolean;
+  cleanup?: boolean;
+  deleteBranch?: boolean;
+  autoCommit?: boolean;
+  parkOnDirtyParent?: boolean;
+  verify?: CodingPipelineVerifyInput;
+  onlyWhenBaseMoved?: boolean;
+} => {
+  if (
+    p.strategy !== undefined &&
+    p.strategy !== "ff-only" &&
+    p.strategy !== "merge" &&
+    p.strategy !== "squash"
+  ) {
+    throw new Error(`Invalid worktree merge strategy: ${String(p.strategy)}`);
+  }
+  const verify = sanitizeVerifyInput(p.verify);
+  return {
+    ...(p.strategy !== undefined ? { strategy: p.strategy } : {}),
+    ...(typeof p.commitMessage === "string" ? { commitMessage: p.commitMessage } : {}),
+    ...(typeof p.dryRun === "boolean" ? { dryRun: p.dryRun } : {}),
+    ...(typeof p.cleanup === "boolean" ? { cleanup: p.cleanup } : {}),
+    ...(typeof p.deleteBranch === "boolean" ? { deleteBranch: p.deleteBranch } : {}),
+    ...(typeof p.autoCommit === "boolean" ? { autoCommit: p.autoCommit } : {}),
+    ...(typeof p.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: p.parkOnDirtyParent } : {}),
+    ...(verify !== undefined ? { verify } : {}),
+    ...(typeof p.onlyWhenBaseMoved === "boolean" ? { onlyWhenBaseMoved: p.onlyWhenBaseMoved } : {}),
+  };
+};
 
 const mergeAgentUsage = (base: AgentUsage | undefined, next: AgentUsage | undefined): AgentUsage | undefined => {
   if (!base) return next;
@@ -441,17 +499,7 @@ async function spawnRemoteShard(options: {
               ...(Array.isArray(p.files) ? { files: p.files.filter((f): f is string => typeof f === "string") } : {}),
             });
           case "mergeAgent":
-            return options.bridge.mergeAgent?.(String(p.id), {
-              ...(p.strategy === "ff-only" || p.strategy === "merge" || p.strategy === "squash"
-                ? { strategy: p.strategy }
-                : {}),
-              ...(typeof p.commitMessage === "string" ? { commitMessage: p.commitMessage } : {}),
-              ...(typeof p.dryRun === "boolean" ? { dryRun: p.dryRun } : {}),
-              ...(typeof p.cleanup === "boolean" ? { cleanup: p.cleanup } : {}),
-              ...(typeof p.deleteBranch === "boolean" ? { deleteBranch: p.deleteBranch } : {}),
-              ...(typeof p.autoCommit === "boolean" ? { autoCommit: p.autoCommit } : {}),
-              ...(typeof p.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: p.parkOnDirtyParent } : {}),
-            });
+            return options.bridge.mergeAgent?.(String(p.id), extractRpcMergeOptions(p));
           case "cleanupAgentWorktree":
             return options.bridge.cleanupAgentWorktree?.(String(p.id), p.deleteBranch === true);
           case "factoryStatus":
@@ -472,17 +520,7 @@ async function spawnRemoteShard(options: {
               ...(Array.isArray(p.files) ? { files: p.files.filter((f): f is string => typeof f === "string") } : {}),
             });
           case "factoryMergeJob":
-            return options.bridge.factoryMergeJob?.(String(p.id), {
-              ...(p.strategy === "ff-only" || p.strategy === "merge" || p.strategy === "squash"
-                ? { strategy: p.strategy }
-                : {}),
-              ...(typeof p.commitMessage === "string" ? { commitMessage: p.commitMessage } : {}),
-              ...(typeof p.dryRun === "boolean" ? { dryRun: p.dryRun } : {}),
-              ...(typeof p.cleanup === "boolean" ? { cleanup: p.cleanup } : {}),
-              ...(typeof p.deleteBranch === "boolean" ? { deleteBranch: p.deleteBranch } : {}),
-              ...(typeof p.autoCommit === "boolean" ? { autoCommit: p.autoCommit } : {}),
-              ...(typeof p.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: p.parkOnDirtyParent } : {}),
-            });
+            return options.bridge.factoryMergeJob?.(String(p.id), extractRpcMergeOptions(p));
           case "factoryUpsertSchedule":
             return options.bridge.factoryUpsertSchedule?.(p as unknown as DaemonFactoryScheduleUpsertParams);
           case "factoryListSchedules":
@@ -700,6 +738,12 @@ export class FabricDaemonServer {
     defaultWorktree?: boolean;
     defaultAutoCommit?: boolean;
     defaultAutoMerge?: boolean;
+    verifySandbox?: VerifySandboxMode;
+    verifyAllowNetwork?: boolean;
+    verifyEnvAllowlist?: string[];
+    protectTests?: VerifyOraclePolicy;
+    protectedTestPatterns?: string[];
+    verifyAfterMerge?: boolean;
   } = {};
   #worktreeDefaults: {
     root?: string;
@@ -1416,6 +1460,25 @@ export class FabricDaemonServer {
     return this.#worktrees.diff(resolved.conversationId, options);
   }
 
+  #buildPostMergeVerify(
+    verifyInput: CodingPipelineVerifyInput | undefined,
+    cwd: string,
+    signal?: AbortSignal,
+  ): AgentWorktreeMergeVerifyOptions | undefined {
+    const cpCfg = this.#codingPipelineDefaults;
+    const verifyCfg = normalizeVerifyConfig(verifyInput, cwd, cpCfg);
+    if (!verifyCfg) return undefined;
+    return {
+      command: verifyCfg.command,
+      timeoutMs: verifyCfg.timeoutMs,
+      maxOutputChars: verifyCfg.maxOutputChars,
+      sandbox: verifyCfg.sandbox,
+      allowNetwork: verifyCfg.allowNetwork,
+      ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
+      ...(signal ? { signal } : {}),
+    };
+  }
+
   async mergeConversation(
     idOrPrefix: string,
     options: {
@@ -1426,17 +1489,36 @@ export class FabricDaemonServer {
       deleteBranch?: boolean;
       autoCommit?: boolean;
       parkOnDirtyParent?: boolean;
+      verify?: CodingPipelineVerifyInput;
+      onlyWhenBaseMoved?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const resolved = this.#resolveWorktreeLease(idOrPrefix);
     if (!resolved) throw new Error(`No active worktree found for conversation ${idOrPrefix}`);
+    const summary = this.#indexDb.resolve(idOrPrefix) ?? this.#indexDb.get(resolved.conversationId);
+    const worktreeCwd = this.#worktrees.get(resolved.conversationId)?.cwd ?? summary?.cwd ?? process.cwd();
+    const postMergeVerify = this.#buildPostMergeVerify(options.verify, worktreeCwd);
+    const { verify: _rawVerify, onlyWhenBaseMoved, ...restOptions } = options;
     const result = await this.#worktrees.merge(resolved.conversationId, {
-      ...options,
+      ...restOptions,
       autoCommit: options.autoCommit ?? true,
       parkOnDirtyParent: options.parkOnDirtyParent ?? this.#codingPipelineDefaults.parkOnDirtyParent ?? true,
+      ...(postMergeVerify ? { verify: postMergeVerify } : {}),
+      ...(onlyWhenBaseMoved !== undefined ? { onlyWhenBaseMoved } : {}),
     });
     if (result.cleanedUp) {
       this.#indexDb.setWorktree(resolved.conversationId, null);
+    }
+    if (
+      result.parked &&
+      (result.parkReason === "conflicts" || result.parkReason === "post_merge_verify_failed")
+    ) {
+      await recordPipelineObservations({
+        cwd: resolved.lease.gitRoot,
+        agentDir: this.paths.agentDir,
+        pipeline: { merge: result },
+        sessionId: resolved.conversationId,
+      });
     }
     return result;
   }
@@ -1473,6 +1555,8 @@ export class FabricDaemonServer {
       deleteBranch?: boolean;
       autoCommit?: boolean;
       parkOnDirtyParent?: boolean;
+      verify?: CodingPipelineVerifyInput;
+      onlyWhenBaseMoved?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const job = this.#factoryStore.getJob(jobId);
@@ -1568,6 +1652,15 @@ export class FabricDaemonServer {
     const earlyBySub = new Map<number, SettlementResult>();
     this.#earlyTurnSettlements.set(opts.conversationId, earlyBySub);
 
+    let oracleBaseline: OracleBaselineSnapshot | undefined;
+    if (opts.verifyCfg && (opts.verifyCfg.protectTests ?? "existing") !== false) {
+      oracleBaseline = await captureOracleBaseline(opts.cwd, {
+        ...(opts.verifyCfg.protectedTestPatterns
+          ? { extraPatterns: opts.verifyCfg.protectedTestPatterns }
+          : {}),
+      });
+    }
+
     let submitted: { submissionId: number; conversationId: string };
     try {
       submitted = await this.#submitRaw({
@@ -1593,6 +1686,7 @@ export class FabricDaemonServer {
 
     void this.#continueConversationPipeline({
       ...opts,
+      ...(oracleBaseline ? { oracleBaseline } : {}),
       initialSubmissionId: submitted.submissionId,
       abortCtrl,
       firstTurnPromise,
@@ -1611,6 +1705,7 @@ export class FabricDaemonServer {
     hasWorktree: boolean;
     worktreeMeta?: DaemonConversationWorktreeMeta;
     verifyCfg?: ResolvedVerifyConfig;
+    oracleBaseline?: OracleBaselineSnapshot;
     autoCommit: boolean;
     autoMergeCfg?: CodingPipelineAutoMergeConfig;
     commitMessage?: string;
@@ -1636,6 +1731,8 @@ export class FabricDaemonServer {
         const verifyResult = await runVerifyFixLoop({
           cwd,
           config: opts.verifyCfg,
+          ...(opts.worktreeMeta?.baseRef ? { baseRef: opts.worktreeMeta.baseRef } : {}),
+          ...(opts.oracleBaseline ? { baseline: opts.oracleBaseline } : {}),
           signal: abortCtrl.signal,
           requestFix: async (repairPrompt, _attempt, round) => {
             if (abortCtrl.signal.aborted || this.#closing) return false;
@@ -1663,13 +1760,24 @@ export class FabricDaemonServer {
         pipeline.verify = verifyResult;
 
         if (!verifyResult.passed) {
+          if (verifyResult.oracleTampered) {
+            await recordPipelineObservations({
+              cwd: opts.worktreeMeta?.gitRoot ?? opts.observationCwd ?? cwd,
+              agentDir: this.paths.agentDir,
+              pipeline,
+              sessionId: conversationId,
+            });
+          }
           const lastAttempt = verifyResult.attempts[verifyResult.attempts.length - 1];
           const detail = lastAttempt?.outputTail
             ? `\n${lastAttempt.outputTail.slice(-1000)}`
             : "";
+          const oracleNote = verifyResult.oracleTampered
+            ? ` [oracle tampered: ${verifyResult.tamperedFiles?.join(", ") || "protected tests"}]`
+            : "";
           const error = abortCtrl.signal.aborted
             ? "Verification aborted"
-            : `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${lastAttempt?.exitCode ?? 1})${detail}`;
+            : `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${lastAttempt?.exitCode ?? 1})${oracleNote}${detail}`;
           this.#finalizePipelineSettlement(conversationId, {
             conversationId,
             submissionId: initialSubmissionId,
@@ -1693,15 +1801,34 @@ export class FabricDaemonServer {
 
       let activeWorktree = opts.worktreeMeta;
       if (opts.hasWorktree && opts.autoMergeCfg) {
+        const cpCfg = this.#codingPipelineDefaults;
+        const shouldVerifyAfterMerge =
+          Boolean(opts.verifyCfg) &&
+          cpCfg.verifyAfterMerge !== false &&
+          opts.autoMergeCfg.verifyAfterMerge !== false;
         const mergeRes = await this.#worktrees.merge(conversationId, {
           ...(opts.autoMergeCfg.strategy ? { strategy: opts.autoMergeCfg.strategy } : {}),
           ...(opts.autoMergeCfg.cleanup !== undefined ? { cleanup: opts.autoMergeCfg.cleanup } : {}),
           ...(opts.autoMergeCfg.deleteBranch !== undefined ? { deleteBranch: opts.autoMergeCfg.deleteBranch } : {}),
           parkOnDirtyParent:
-            opts.autoMergeCfg.parkOnDirtyParent ?? this.#codingPipelineDefaults.parkOnDirtyParent ?? true,
+            opts.autoMergeCfg.parkOnDirtyParent ?? cpCfg.parkOnDirtyParent ?? true,
           autoCommit: true,
           ...(opts.autoMergeCfg.commitMessage ?? opts.commitMessage
             ? { commitMessage: opts.autoMergeCfg.commitMessage ?? opts.commitMessage }
+            : {}),
+          ...(shouldVerifyAfterMerge && opts.verifyCfg
+            ? {
+                verify: {
+                  command: opts.verifyCfg.command,
+                  timeoutMs: opts.verifyCfg.timeoutMs,
+                  maxOutputChars: opts.verifyCfg.maxOutputChars,
+                  sandbox: opts.verifyCfg.sandbox,
+                  allowNetwork: opts.verifyCfg.allowNetwork,
+                  ...(opts.verifyCfg.envAllowlist ? { envAllowlist: opts.verifyCfg.envAllowlist } : {}),
+                  signal: abortCtrl.signal,
+                },
+                onlyWhenBaseMoved: true,
+              }
             : {}),
         });
         pipeline.merge = mergeRes;
@@ -2577,15 +2704,10 @@ export class FabricDaemonServer {
         case "conversation.merge": {
           const p = params as unknown as DaemonConversationMergeParams;
           replyOk(
-            await this.mergeConversation(String(p.conversationId ?? ""), {
-              ...(p.strategy !== undefined ? { strategy: p.strategy } : {}),
-              ...(typeof p.commitMessage === "string" ? { commitMessage: p.commitMessage } : {}),
-              ...(typeof p.dryRun === "boolean" ? { dryRun: p.dryRun } : {}),
-              ...(typeof p.cleanup === "boolean" ? { cleanup: p.cleanup } : {}),
-              ...(typeof p.deleteBranch === "boolean" ? { deleteBranch: p.deleteBranch } : {}),
-              ...(typeof p.autoCommit === "boolean" ? { autoCommit: p.autoCommit } : {}),
-              ...(typeof p.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: p.parkOnDirtyParent } : {}),
-            }),
+            await this.mergeConversation(
+              String(p.conversationId ?? ""),
+              extractRpcMergeOptions(params),
+            ),
           );
           return;
         }
@@ -2831,15 +2953,10 @@ export class FabricDaemonServer {
         const p = params as unknown as DaemonFactoryJobMergeParams;
         return {
           handled: true,
-          result: await this.factoryMergeJob(String(p.id ?? ""), {
-            ...(p.strategy !== undefined ? { strategy: p.strategy } : {}),
-            ...(typeof p.commitMessage === "string" ? { commitMessage: p.commitMessage } : {}),
-            ...(typeof p.dryRun === "boolean" ? { dryRun: p.dryRun } : {}),
-            ...(typeof p.cleanup === "boolean" ? { cleanup: p.cleanup } : {}),
-            ...(typeof p.deleteBranch === "boolean" ? { deleteBranch: p.deleteBranch } : {}),
-            ...(typeof p.autoCommit === "boolean" ? { autoCommit: p.autoCommit } : {}),
-            ...(typeof p.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: p.parkOnDirtyParent } : {}),
-          }),
+          result: await this.factoryMergeJob(
+            String(p.id ?? ""),
+            extractRpcMergeOptions(params),
+          ),
         };
       }
       case "factory.schedules.upsert":

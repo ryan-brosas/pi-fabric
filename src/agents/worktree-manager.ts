@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { decideDaemonMergeQueue } from "../verified/daemon.js";
 import { addCloneFirstWorktree, removeWorktree, worktreeRollbackError } from "./clone-first-worktree.js";
@@ -13,6 +14,8 @@ import {
   type WorktreeBackend,
 } from "./ovnfs-worktree.js";
 import { executeFile } from "./transports/process-utils.js";
+import type { CodingPipelineVerifyAttempt, VerifySandboxMode } from "../core/verify-types.js";
+import { executeVerifyProcess } from "./verify-security.js";
 import {
   assertWorktreeNotDockerMounted,
   probeDockerBindMounts,
@@ -67,6 +70,16 @@ export interface AgentWorktreeDiffResult {
 /** Strategy and outcome for merging a child worktree branch into target HEAD. */
 export type AgentWorktreeMergeStrategy = "ff-only" | "merge" | "squash";
 
+export interface AgentWorktreeMergeVerifyOptions {
+  command: string;
+  timeoutMs?: number;
+  maxOutputChars?: number;
+  sandbox?: VerifySandboxMode;
+  allowNetwork?: boolean;
+  envAllowlist?: string[];
+  signal?: AbortSignal;
+}
+
 export interface AgentWorktreeMergeResult {
   merged: boolean;
   strategy: AgentWorktreeMergeStrategy;
@@ -77,10 +90,11 @@ export interface AgentWorktreeMergeResult {
   cleanedUp?: boolean;
   dryRun?: boolean;
   parked?: boolean;
-  parkReason?: "dirty_parent" | "conflicts" | "diverged";
+  parkReason?: "dirty_parent" | "conflicts" | "diverged" | "post_merge_verify_failed";
   patch?: string;
   committed?: boolean;
   commitSha?: string;
+  postMergeVerify?: CodingPipelineVerifyAttempt;
 }
 
 export interface AgentWorktreeCommitResult {
@@ -182,6 +196,51 @@ export class WorktreeManager {
     if (!(await readConfig("user.name"))) prefix.push("-c", "user.name=pi-fabric");
     if (!(await readConfig("user.email"))) prefix.push("-c", "user.email=pi-fabric@local");
     return prefix;
+  }
+
+  async #runGitMerge(
+    cwd: string,
+    identity: string[],
+    strategy: AgentWorktreeMergeStrategy,
+    branch: string,
+    commitMessage?: string,
+  ): Promise<void> {
+    if (strategy === "ff-only") {
+      await executeFile("git", ["merge", "--ff-only", branch], {
+        cwd,
+        timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+      });
+      return;
+    }
+    if (strategy === "merge") {
+      const args = commitMessage
+        ? [...identity, "merge", "-m", commitMessage, branch]
+        : [...identity, "merge", "--no-edit", branch];
+      await executeFile("git", args, { cwd, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
+      return;
+    }
+    await executeFile("git", ["merge", "--squash", branch], {
+      cwd,
+      timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+    });
+    let hasStagedChanges = false;
+    try {
+      await executeFile("git", ["diff", "--cached", "--quiet"], {
+        cwd,
+        timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+      });
+    } catch (error) {
+      const err = error as { code?: unknown };
+      if (err.code === 1) hasStagedChanges = true;
+      else throw error;
+    }
+    if (hasStagedChanges) {
+      await executeFile(
+        "git",
+        [...identity, "commit", "-m", commitMessage ?? `Squash merge ${branch}`],
+        { cwd, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
+      );
+    }
   }
 
   #enqueueMerge<T>(gitRoot: string, fn: () => Promise<T>): Promise<T> {
@@ -490,11 +549,16 @@ export class WorktreeManager {
       autoCommit?: boolean;
       parkOnDirtyParent?: boolean;
       dockerMountProbe?: DockerBindMountProbe;
+      verify?: AgentWorktreeMergeVerifyOptions;
+      onlyWhenBaseMoved?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const strategy: AgentWorktreeMergeStrategy = options.strategy ?? "merge";
     if (strategy !== "ff-only" && strategy !== "merge" && strategy !== "squash") {
       throw new Error(`Invalid worktree merge strategy: ${String(strategy)}`);
+    }
+    if (options.verify !== undefined && (!options.verify.command || !options.verify.command.trim())) {
+      throw new Error("Post-merge verify command must be a non-empty string");
     }
     const lease = this.#leases.get(id);
     if (!lease || !fs.existsSync(lease.path)) {
@@ -591,6 +655,12 @@ export class WorktreeManager {
         (r) => r.stdout.trim() || "HEAD",
         () => "HEAD",
       );
+      const targetHeadBefore = (
+        await executeFile("git", ["rev-parse", "HEAD"], {
+          cwd: lease.gitRoot,
+          timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+        })
+      ).stdout.trim();
 
       let ffOnlyDiverged = false;
       if (strategy === "ff-only") {
@@ -598,7 +668,7 @@ export class WorktreeManager {
         try {
           await executeFile(
             "git",
-            ["merge-base", "--is-ancestor", "HEAD", lease.branch],
+            ["merge-base", "--is-ancestor", targetHeadBefore, lease.branch],
             { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
           );
           isAncestor = true;
@@ -614,7 +684,7 @@ export class WorktreeManager {
         try {
           await executeFile(
             "git",
-            ["merge-tree", "--write-tree", "HEAD", lease.branch],
+            ["merge-tree", "--write-tree", targetHeadBefore, lease.branch],
             { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
           );
         } catch (error) {
@@ -630,6 +700,58 @@ export class WorktreeManager {
         }
       }
 
+      let requiresPostMergeVerify = false;
+      let postMergeVerifyPassed = false;
+      let postMergeVerifyAttempt: CodingPipelineVerifyAttempt | undefined;
+
+      const skipBaseUnchanged =
+        options.onlyWhenBaseMoved === true &&
+        Boolean(lease.baseRef) &&
+        targetHeadBefore === lease.baseRef;
+
+      if (!ffOnlyDiverged && !conflictList && options.verify && !skipBaseUnchanged) {
+        requiresPostMergeVerify = true;
+        const trialDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pf-merge-gate-")));
+        try {
+          await executeFile("git", ["worktree", "add", "--detach", trialDir, targetHeadBefore], {
+            cwd: lease.gitRoot,
+            timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+          });
+          const trialIdentity = await this.#gitIdentityPrefix(lease.gitRoot);
+          await this.#runGitMerge(trialDir, trialIdentity, strategy, lease.branch, commitMessage);
+          const verifyOpts = options.verify;
+          postMergeVerifyAttempt = await executeVerifyProcess({
+            cwd: trialDir,
+            command: verifyOpts.command,
+            round: 1,
+            ...(verifyOpts.timeoutMs !== undefined ? { timeoutMs: verifyOpts.timeoutMs } : {}),
+            ...(verifyOpts.maxOutputChars !== undefined ? { maxOutputChars: verifyOpts.maxOutputChars } : {}),
+            ...(verifyOpts.signal ? { signal: verifyOpts.signal } : {}),
+            ...(verifyOpts.sandbox !== undefined ? { sandbox: verifyOpts.sandbox } : {}),
+            ...(verifyOpts.allowNetwork !== undefined ? { allowNetwork: verifyOpts.allowNetwork } : {}),
+            ...(verifyOpts.envAllowlist ? { envAllowlist: verifyOpts.envAllowlist } : {}),
+          });
+          postMergeVerifyPassed = postMergeVerifyAttempt.passed;
+        } finally {
+          try {
+            await executeFile("git", ["worktree", "remove", "--force", trialDir], {
+              cwd: lease.gitRoot,
+              timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+            });
+          } catch {
+            await executeFile("git", ["worktree", "prune"], {
+              cwd: lease.gitRoot,
+              timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+            }).catch(() => undefined);
+          }
+          try {
+            fs.rmSync(trialDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+          } catch {
+            // Best-effort cleanup of temp directory.
+          }
+        }
+      }
+
       const worktreeDirtyRemaining = dryRun ? initialWtDirty : false;
       const decision = decideDaemonMergeQueue({
         hasLease: true,
@@ -639,6 +761,8 @@ export class WorktreeManager {
         dryRun,
         hasConflicts: Boolean(conflictList),
         ffOnlyDiverged,
+        requiresPostMergeVerify,
+        postMergeVerifyPassed,
       });
 
       const capturePatch = async (): Promise<string | undefined> => {
@@ -680,6 +804,24 @@ export class WorktreeManager {
           ...(dryRun ? { dryRun: true } : {}),
         };
       }
+      if (decision.action === "ParkPostMergeVerifyFailed") {
+        const patch = await capturePatch();
+        return {
+          merged: false,
+          parked: true,
+          parkReason: "post_merge_verify_failed",
+          strategy,
+          branch: lease.branch,
+          targetBranch,
+          conflicts: [
+            `Post-merge verification failed (exit ${postMergeVerifyAttempt?.exitCode ?? 1}): ${options.verify?.command ?? ""}`,
+          ],
+          ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
+          ...(patch ? { patch } : {}),
+          ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
+          ...(dryRun ? { dryRun: true } : {}),
+        };
+      }
       if (decision.action === "ParkParentDirty") {
         if (!parkOnDirtyParent) {
           throw new Error("Target repository has uncommitted changes; commit or stash them before merging");
@@ -704,44 +846,36 @@ export class WorktreeManager {
           branch: lease.branch,
           targetBranch,
           dryRun: true,
+          ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
         };
       }
 
-      const identity = await this.#gitIdentityPrefix(lease.gitRoot);
-      if (strategy === "ff-only") {
-        await executeFile("git", ["merge", "--ff-only", lease.branch], {
-          cwd: lease.gitRoot,
-          timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
-        });
-      } else if (strategy === "merge") {
-        const args = commitMessage
-          ? [...identity, "merge", "-m", commitMessage, lease.branch]
-          : [...identity, "merge", "--no-edit", lease.branch];
-        await executeFile("git", args, { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS });
-      } else {
-        await executeFile("git", ["merge", "--squash", lease.branch], {
-          cwd: lease.gitRoot,
-          timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
-        });
-        let hasStagedChanges = false;
-        try {
-          await executeFile("git", ["diff", "--cached", "--quiet"], {
+      if ((postMergeVerifyAttempt || options.verify) && !dryRun) {
+        const currentHead = (
+          await executeFile("git", ["rev-parse", "HEAD"], {
             cwd: lease.gitRoot,
             timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
-          });
-        } catch (error) {
-          const err = error as { code?: unknown };
-          if (err.code === 1) hasStagedChanges = true;
-          else throw error;
-        }
-        if (hasStagedChanges) {
-          await executeFile(
-            "git",
-            [...identity, "commit", "-m", commitMessage ?? `Squash merge ${lease.branch}`],
-            { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS },
-          );
+          })
+        ).stdout.trim();
+        if (currentHead !== targetHeadBefore) {
+          const patch = await capturePatch();
+          return {
+            merged: false,
+            parked: true,
+            parkReason: "post_merge_verify_failed",
+            strategy,
+            branch: lease.branch,
+            targetBranch,
+            conflicts: ["Target HEAD moved during post-merge verification; retry merge against latest HEAD"],
+            ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
+            ...(patch ? { patch } : {}),
+            ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
+          };
         }
       }
+
+      const identity = await this.#gitIdentityPrefix(lease.gitRoot);
+      await this.#runGitMerge(lease.gitRoot, identity, strategy, lease.branch, commitMessage);
 
       const targetHead = (
         await executeFile("git", ["rev-parse", "HEAD"], { cwd: lease.gitRoot, timeoutMs: GIT_SUMMARY_TIMEOUT_MS })
@@ -760,6 +894,7 @@ export class WorktreeManager {
         targetHead,
         ...(cleanedUp ? { cleanedUp: true } : {}),
         ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),
+        ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
       };
     };
 

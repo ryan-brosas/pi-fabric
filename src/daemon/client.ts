@@ -373,6 +373,8 @@ export class FabricDaemonClient {
           ...(ev.structured !== undefined ? { structured: ev.structured } : {}),
           ...(ev.error ? { error: ev.error } : {}),
           ...(ev.usage ? { usage: ev.usage } : {}),
+          ...(ev.pipeline !== undefined ? { pipeline: ev.pipeline } : {}),
+          ...(ev.worktree !== undefined ? { worktree: ev.worktree } : {}),
         });
         break;
       case "ui_effect":

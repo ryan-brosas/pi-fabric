@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS } from "./agents/constants.js";
 export { MAX_AGENT_TIMEOUT_MS };
+import type { VerifyOraclePolicy, VerifySandboxMode } from "./core/verify-types.js";
 import { DEFAULT_JEV_CONFIG, normalizeJevConfig, type FabricJevConfig } from "./jev/config.js";
 import { normalizeJevApprovalModel } from "./jev/model-key.js";
 export type { FabricJevConfig } from "./jev/config.js";
@@ -336,6 +337,12 @@ interface FabricCodingPipelineConfig {
   maxFixRounds?: number;
   verifyTimeoutMs?: number;
   parkOnDirtyParent?: boolean;
+  verifySandbox?: VerifySandboxMode;
+  verifyAllowNetwork?: boolean;
+  verifyEnvAllowlist?: string[];
+  protectTests?: VerifyOraclePolicy;
+  protectedTestPatterns?: string[];
+  verifyAfterMerge?: boolean;
 }
 
 export interface FabricAgentConfig {
@@ -953,6 +960,59 @@ const boundedFloat = (value: unknown, fallback: number, min: number, max: number
 
 const stringValue = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() ? value : undefined;
+
+const MAX_VERIFY_ENV_ALLOWLIST_ENTRIES = 64;
+const MAX_PROTECTED_TEST_PATTERNS = 64;
+const VERIFY_ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+const verifySandboxValue = (value: unknown): VerifySandboxMode | undefined =>
+  value === "off" || value === "auto" || value === "bwrap" || value === "sandbox-exec"
+    ? value
+    : undefined;
+
+const verifyOraclePolicyValue = (value: unknown): VerifyOraclePolicy | undefined =>
+  value === true || value === false || value === "existing" || value === "strict"
+    ? value
+    : undefined;
+
+const verifyOraclePolicyRank = (value: unknown): number => {
+  if (value === "strict") return 3;
+  if (value === "existing" || value === true) return 2;
+  if (value === false) return 1;
+  return 0;
+};
+
+const normalizeVerifyEnvAllowlist = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!VERIFY_ENV_VAR_NAME_PATTERN.test(trimmed)) continue;
+    const upper = trimmed.toUpperCase();
+    if (seen.has(upper)) continue;
+    seen.add(upper);
+    out.push(trimmed);
+    if (out.length >= MAX_VERIFY_ENV_ALLOWLIST_ENTRIES) break;
+  }
+  return out;
+};
+
+const normalizeProtectedTestPatterns = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed.length > 512 || trimmed.includes("\0") || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_PROTECTED_TEST_PATTERNS) break;
+  }
+  return out;
+};
 
 // Inlined copy of RUNNER_ID_PATTERN (src/agents/runner-registry.ts) so config
 // never loads the runner registry; tests/runner-registry-graph.test.ts keeps it in sync.
@@ -1578,6 +1638,10 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       } } : {}),
       ...(() => {
         const cpRaw = objectValue(agents.codingPipeline);
+        const envAllowlist = normalizeVerifyEnvAllowlist(cpRaw.verifyEnvAllowlist);
+        const protectedPatterns = normalizeProtectedTestPatterns(cpRaw.protectedTestPatterns);
+        const verifySandbox = verifySandboxValue(cpRaw.verifySandbox);
+        const protectTests = verifyOraclePolicyValue(cpRaw.protectTests);
         const cp: FabricCodingPipelineConfig = {
           ...(typeof cpRaw.defaultWorktree === "boolean" ? { defaultWorktree: cpRaw.defaultWorktree } : {}),
           ...(typeof cpRaw.defaultAutoCommit === "boolean" ? { defaultAutoCommit: cpRaw.defaultAutoCommit } : {}),
@@ -1586,6 +1650,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
           ...(cpRaw.maxFixRounds !== undefined ? { maxFixRounds: boundedInteger(cpRaw.maxFixRounds, 2, 0, 5) } : {}),
           ...(cpRaw.verifyTimeoutMs !== undefined ? { verifyTimeoutMs: boundedInteger(cpRaw.verifyTimeoutMs, 120_000, 1_000, 600_000) } : {}),
           ...(typeof cpRaw.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: cpRaw.parkOnDirtyParent } : {}),
+          ...(verifySandbox !== undefined ? { verifySandbox } : {}),
+          ...(typeof cpRaw.verifyAllowNetwork === "boolean" ? { verifyAllowNetwork: cpRaw.verifyAllowNetwork } : {}),
+          ...(envAllowlist !== undefined ? { verifyEnvAllowlist: envAllowlist } : {}),
+          ...(protectTests !== undefined ? { protectTests } : {}),
+          ...(protectedPatterns !== undefined ? { protectedTestPatterns: protectedPatterns } : {}),
+          ...(typeof cpRaw.verifyAfterMerge === "boolean" ? { verifyAfterMerge: cpRaw.verifyAfterMerge } : {}),
         };
         return Object.keys(cp).length > 0 ? { codingPipeline: cp } : {};
       })(),
@@ -2091,9 +2161,64 @@ const resolveFabricConfig = (
     // nor disarm or override the operator's global settings.
     if (plan === projectPlan) {
       const agents = objectValue(document.agents);
-      if (Object.hasOwn(agents, "launchWrapper") || Object.hasOwn(agents, "runnerModules") || Object.hasOwn(agents, "osSandbox")) {
-        const { launchWrapper: _ignoredWrapper, runnerModules: _ignoredModules, osSandbox: _ignoredSandbox, ...restAgents } = agents;
-        document = { ...document, agents: restAgents };
+      let nextAgents: Record<string, unknown> | undefined;
+      if (
+        Object.hasOwn(agents, "launchWrapper") ||
+        Object.hasOwn(agents, "runnerModules") ||
+        Object.hasOwn(agents, "osSandbox")
+      ) {
+        const {
+          launchWrapper: _ignoredWrapper,
+          runnerModules: _ignoredModules,
+          osSandbox: _ignoredSandbox,
+          ...restAgents
+        } = agents;
+        nextAgents = restAgents;
+      }
+
+      const projectCpRaw = agents.codingPipeline;
+      if (typeof projectCpRaw === "object" && projectCpRaw !== null && !Array.isArray(projectCpRaw)) {
+        const projectCp = { ...(projectCpRaw as Record<string, unknown>) };
+        const globalCp = objectValue(objectValue(merged.agents).codingPipeline);
+
+        delete projectCp.verifySandbox;
+        delete projectCp.verifyAllowNetwork;
+        delete projectCp.verifyEnvAllowlist;
+
+        const effectiveGlobalProtectRank =
+          globalCp.protectTests !== undefined
+            ? verifyOraclePolicyRank(globalCp.protectTests)
+            : verifyOraclePolicyRank("existing");
+        if (Object.hasOwn(projectCp, "protectTests")) {
+          if (verifyOraclePolicyRank(projectCp.protectTests) < effectiveGlobalProtectRank) {
+            delete projectCp.protectTests;
+          }
+        }
+
+        const effectiveGlobalVerifyAfterMerge = globalCp.verifyAfterMerge !== false;
+        if (effectiveGlobalVerifyAfterMerge && Object.hasOwn(projectCp, "verifyAfterMerge")) {
+          if (projectCp.verifyAfterMerge !== true) {
+            delete projectCp.verifyAfterMerge;
+          }
+        }
+
+        if (
+          Array.isArray(globalCp.protectedTestPatterns) &&
+          Array.isArray(projectCp.protectedTestPatterns)
+        ) {
+          projectCp.protectedTestPatterns = [
+            ...new Set([
+              ...(globalCp.protectedTestPatterns as unknown[]),
+              ...(projectCp.protectedTestPatterns as unknown[]),
+            ]),
+          ];
+        }
+
+        nextAgents = { ...(nextAgents ?? agents), codingPipeline: projectCp };
+      }
+
+      if (nextAgents) {
+        document = { ...document, agents: nextAgents };
       }
     }
     merged = mergeObjects(merged, document);
@@ -2180,6 +2305,16 @@ export const saveFabricConfig = (
   }
   if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "osSandbox")) {
     throw new Error("agents.osSandbox can only be set in global Fabric configuration");
+  }
+  if (scope === "project") {
+    const partialCodingPipeline = objectValue(objectValue(partial.agents).codingPipeline);
+    for (const key of ["verifySandbox", "verifyAllowNetwork", "verifyEnvAllowlist"] as const) {
+      if (Object.hasOwn(partialCodingPipeline, key)) {
+        throw new Error(
+          `agents.codingPipeline.${key} can only be set in global Fabric configuration`,
+        );
+      }
+    }
   }
   const targetPath = scope === "project"
     ? path.join(options.cwd, ".pi", "fabric.json")

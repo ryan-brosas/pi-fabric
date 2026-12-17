@@ -44,6 +44,7 @@ const VERIFIED_MERGE_QUEUE_ACTIONS = [
   "ParkDiverged",
   "MergeReady",
   "DryRunOk",
+  "ParkPostMergeVerifyFailed",
 ] as const;
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
@@ -410,7 +411,7 @@ export interface VerifiedVerifyGateState {
 }
 
 export type VerifiedVerifyGateEvent =
-  | { type: "Evaluate"; hasVerify: boolean; passed: boolean }
+  | { type: "Evaluate"; hasVerify: boolean; passed: boolean; oracleTampered?: boolean }
   | { type: "RepairDone" | "Abort" };
 
 export interface VerifiedVerifyGateOutcome {
@@ -437,6 +438,7 @@ export function stepDaemonVerifyGate(
     event: indexOf(VERIFIED_VERIFY_GATE_EVENTS, event.type, "verify gate event"),
     hasVerify: bit(event.type === "Evaluate" && event.hasVerify),
     passed: bit(event.type === "Evaluate" && event.passed),
+    oracleTampered: bit(event.type === "Evaluate" && Boolean(event.oracleTampered)),
   }).scalars;
   return {
     next: {
@@ -455,6 +457,8 @@ export interface VerifiedMergeQueueInput {
   dryRun: boolean;
   hasConflicts: boolean;
   ffOnlyDiverged: boolean;
+  requiresPostMergeVerify?: boolean;
+  postMergeVerifyPassed?: boolean;
 }
 
 export interface VerifiedMergeQueueDecision {
@@ -471,6 +475,8 @@ export function decideDaemonMergeQueue(input: VerifiedMergeQueueInput): Verified
     dryRun: bit(input.dryRun),
     hasConflicts: bit(input.hasConflicts),
     ffOnlyDiverged: bit(input.ffOnlyDiverged),
+    requiresPostMergeVerify: bit(Boolean(input.requiresPostMergeVerify)),
+    postMergeVerifyPassed: bit(Boolean(input.postMergeVerifyPassed)),
   }).scalars;
   return {
     action: nameOf(VERIFIED_MERGE_QUEUE_ACTIONS, out["out.action"], "merge queue action"),

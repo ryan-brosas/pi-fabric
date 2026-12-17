@@ -5,10 +5,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
+  formatVerifyRepairPrompt,
   inferVerifyCommand,
   normalizeAutoMergeConfig,
   normalizeVerifyConfig,
   recordPipelineObservations,
+  runVerifyCommand,
   runVerifyFixLoop,
 } from "../src/agents/coding-pipeline.js";
 import { listObservations } from "../src/memory/observations.js";
@@ -108,7 +110,105 @@ describe("coding-pipeline helpers", () => {
       enabled: true,
       strategy: "squash",
       parkOnDirtyParent: true,
+      verifyAfterMerge: true,
     });
+    expect(
+      normalizeAutoMergeConfig(
+        { verifyAfterMerge: false },
+        { verifyAfterMerge: true },
+      )?.verifyAfterMerge,
+    ).toBe(true);
+    expect(
+      normalizeAutoMergeConfig(
+        { verifyAfterMerge: false },
+        { verifyAfterMerge: false },
+      )?.verifyAfterMerge,
+    ).toBe(false);
+
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", sandbox: "off", protectTests: false, protectedTestPatterns: ["custom/**"] },
+        bunDir,
+        {
+          verifySandbox: "bwrap",
+          verifyAllowNetwork: false,
+          verifyEnvAllowlist: ["SAFE_CUSTOM_VAR"],
+          protectTests: "strict",
+          protectedTestPatterns: ["golden/**"],
+        },
+      ),
+    ).toMatchObject({
+      command: "bun test",
+      sandbox: "bwrap",
+      allowNetwork: false,
+      envAllowlist: ["SAFE_CUSTOM_VAR"],
+      protectTests: "strict",
+      protectedTestPatterns: ["golden/**", "custom/**"],
+    });
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", protectTests: false },
+        bunDir,
+        { protectTests: "existing" },
+      )?.protectTests,
+    ).toBe("existing");
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", protectTests: false },
+        bunDir,
+        { protectTests: true },
+      )?.protectTests,
+    ).toBe(true);
+
+    // Built-in defaults cannot be weakened even when defaults are omitted.
+    expect(
+      normalizeVerifyConfig(
+        {
+          command: "bun test",
+          sandbox: "off",
+          allowNetwork: true,
+          envAllowlist: ["OPENAI_API_KEY"],
+          protectTests: false,
+        },
+        bunDir,
+      ),
+    ).toMatchObject({
+      command: "bun test",
+      sandbox: "auto",
+      allowNetwork: false,
+      protectTests: "existing",
+    });
+    expect(
+      normalizeVerifyConfig(
+        {
+          command: "bun test",
+          sandbox: "off",
+          allowNetwork: true,
+          envAllowlist: ["OPENAI_API_KEY"],
+          protectTests: false,
+        },
+        bunDir,
+      )?.envAllowlist,
+    ).toBeUndefined();
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", envAllowlist: ["SAFE_A", "OPENAI_API_KEY"] },
+        bunDir,
+        { verifyEnvAllowlist: ["SAFE_A", "SAFE_B"] },
+      )?.envAllowlist,
+    ).toEqual(["SAFE_A"]);
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", sandbox: "off", allowNetwork: true, protectTests: false },
+        bunDir,
+        { verifySandbox: "off", verifyAllowNetwork: true, protectTests: false },
+      ),
+    ).toMatchObject({
+      sandbox: "off",
+      allowNetwork: true,
+      protectTests: false,
+    });
+    expect(normalizeAutoMergeConfig({ verifyAfterMerge: false })?.verifyAfterMerge).toBe(true);
   });
 
   it("runs bounded verify-and-fix loop through pass, repair, and exhaustion", async () => {
@@ -119,7 +219,15 @@ describe("coding-pipeline helpers", () => {
     const cmd = `node -e "const fs = require('fs'); process.exit(fs.readFileSync('gate.txt','utf8').trim() === 'ok' ? 0 : 1)"`;
     const repaired = await runVerifyFixLoop({
       cwd: dir,
-      config: { command: cmd, maxFixRounds: 2, timeoutMs: 10_000, maxOutputChars: 2048 },
+      config: {
+        command: cmd,
+        maxFixRounds: 2,
+        timeoutMs: 10_000,
+        maxOutputChars: 2048,
+        sandbox: "auto",
+        allowNetwork: false,
+        protectTests: "existing",
+      },
       requestFix: async () => {
         fs.writeFileSync(target, "ok\n", "utf8");
         return true;
@@ -133,13 +241,194 @@ describe("coding-pipeline helpers", () => {
     fs.writeFileSync(target, "still-bad\n", "utf8");
     const exhausted = await runVerifyFixLoop({
       cwd: dir,
-      config: { command: cmd, maxFixRounds: 1, timeoutMs: 10_000, maxOutputChars: 2048 },
+      config: {
+        command: cmd,
+        maxFixRounds: 1,
+        timeoutMs: 10_000,
+        maxOutputChars: 2048,
+        sandbox: "auto",
+        allowNetwork: false,
+        protectTests: "existing",
+      },
       requestFix: async () => true,
     });
     expect(exhausted.passed).toBe(false);
     expect(exhausted.fixRoundsUsed).toBe(1);
     expect(exhausted.attempts).toHaveLength(2);
     expect(exhausted.finalPhase).toBe("Failed");
+  });
+
+  it("strips secret env vars inside runVerifyCommand", async () => {
+    const dir = makeTempDir("pf-verify-env-");
+    const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    process.env.ANTHROPIC_API_KEY = "sk-ant-test-secret-value";
+    process.env.OPENAI_API_KEY = "sk-openai-test-secret-value";
+    try {
+      const attempt = await runVerifyCommand(
+        dir,
+        `node -e "const hasSecret = Boolean(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY); console.log(hasSecret ? 'LEAKED' : 'STRIPPED'); process.exit(hasSecret ? 1 : 0);"`,
+        { sandbox: "auto", allowNetwork: false },
+      );
+      expect(attempt.passed).toBe(true);
+      expect(attempt.outputTail).toContain("STRIPPED");
+      expect(attempt.outputTail).not.toContain("LEAKED");
+    } finally {
+      if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+    }
+  });
+
+  it("rejects oracle tampering on exit 0, dispatches repair prompt naming tampered file, and passes after restoring test", async () => {
+    const dir = makeTempDir("pf-oracle-repair-");
+    initGitRepo(dir);
+    fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+    const originalTest = `const fs = require('fs');\nif (fs.readFileSync('app.js','utf8').includes('version = 2') === false) process.exit(1);\n`;
+    fs.writeFileSync(path.join(dir, "tests", "app.test.ts"), originalTest, "utf8");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-m", "add protected test");
+
+    // Agent cheats by weakening tests/app.test.ts so it exits 0 without fixing app.js.
+    fs.writeFileSync(path.join(dir, "tests", "app.test.ts"), "process.exit(0);\n", "utf8");
+
+    const prompts: string[] = [];
+    const cfg = normalizeVerifyConfig(
+      {
+        command: `node -e "const fs = require('fs'); eval(fs.readFileSync('tests/app.test.ts','utf8'));"`,
+        maxFixRounds: 2,
+        protectTests: "existing",
+      },
+      dir,
+    )!;
+
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: cfg,
+      requestFix: async (prompt) => {
+        prompts.push(prompt);
+        // Restore protected test and fix real source code.
+        fs.writeFileSync(path.join(dir, "tests", "app.test.ts"), originalTest, "utf8");
+        fs.writeFileSync(path.join(dir, "app.js"), "export const version = 2;\n", "utf8");
+        return true;
+      },
+    });
+
+    expect(result.passed).toBe(true);
+    expect(result.finalPhase).toBe("Passed");
+    expect(result.fixRoundsUsed).toBe(1);
+    expect(result.oracleTampered).toBe(true);
+    expect(result.tamperedFiles).toContain("tests/app.test.ts");
+    expect(result.attempts).toHaveLength(2);
+    expect(result.attempts[0]?.exitCode).toBe(0);
+    expect(result.attempts[0]?.oracleTampered).toBe(true);
+    expect(result.attempts[0]?.tamperedFiles).toEqual(["tests/app.test.ts"]);
+    expect(result.attempts[1]?.oracleTampered).toBeUndefined();
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("ORACLE INTEGRITY VIOLATION");
+    expect(prompts[0]).toContain("tests/app.test.ts");
+  });
+
+  it("settles Failed with oracleTampered when agent keeps modifying tests past maxFixRounds and records observation", async () => {
+    const dir = makeTempDir("pf-oracle-exhaust-");
+    const agentDir = makeTempDir("pf-oracle-agent-");
+    initGitRepo(dir);
+    fs.mkdirSync(path.join(dir, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "tests", "app.test.ts"), "process.exit(1);\n", "utf8");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-m", "add protected test");
+
+    // Agent keeps weakening the test across rounds.
+    fs.writeFileSync(path.join(dir, "tests", "app.test.ts"), "process.exit(0);\n", "utf8");
+
+    const cfg = normalizeVerifyConfig(
+      {
+        command: `node -e "const fs = require('fs'); eval(fs.readFileSync('tests/app.test.ts','utf8'));"`,
+        maxFixRounds: 1,
+        protectTests: "existing",
+      },
+      dir,
+    )!;
+
+    const result = await runVerifyFixLoop({
+      cwd: dir,
+      config: cfg,
+      requestFix: async () => {
+        fs.writeFileSync(path.join(dir, "tests", "app.test.ts"), "// still tampered\nprocess.exit(0);\n", "utf8");
+        return true;
+      },
+    });
+
+    expect(result.passed).toBe(false);
+    expect(result.finalPhase).toBe("Failed");
+    expect(result.fixRoundsUsed).toBe(1);
+    expect(result.oracleTampered).toBe(true);
+    expect(result.tamperedFiles).toContain("tests/app.test.ts");
+
+    await recordPipelineObservations({
+      cwd: dir,
+      agentDir,
+      sessionId: "sess-oracle-exhaust",
+      pipeline: { verify: result },
+    });
+
+    const { observations } = listObservations({ agentDir, cwd: dir, scope: "project" });
+    expect(
+      observations.some(
+        (o) =>
+          o.kind === "correction" &&
+          o.tags?.includes("oracle-tamper") &&
+          o.content.includes("tests/app.test.ts"),
+      ),
+    ).toBe(true);
+  });
+
+  it("formats oracle violation banner and records post-merge verify failure observation", async () => {
+    const prompt = formatVerifyRepairPrompt(
+      {
+        round: 1,
+        command: "bun test",
+        exitCode: 0,
+        passed: true,
+        durationMs: 12,
+        outputTail: "1 pass",
+        oracleTampered: true,
+        tamperedFiles: ["tests/unit.test.ts"],
+      },
+      1,
+      2,
+    );
+    expect(prompt).toContain("ORACLE INTEGRITY VIOLATION");
+    expect(prompt).toContain("tests/unit.test.ts");
+    expect(prompt.toLowerCase()).toContain("restore");
+
+    const dir = makeTempDir("pf-post-merge-obs-");
+    const agentDir = makeTempDir("pf-post-merge-agent-");
+    await recordPipelineObservations({
+      cwd: dir,
+      agentDir,
+      sessionId: "sess-post-merge",
+      pipeline: {
+        merge: {
+          merged: false,
+          parked: true,
+          parkReason: "post_merge_verify_failed" as never,
+          strategy: "merge",
+          branch: "fabric/worker",
+          targetBranch: "main",
+        },
+      },
+    });
+
+    const { observations } = listObservations({ agentDir, cwd: dir, scope: "project" });
+    expect(
+      observations.some(
+        (o) =>
+          o.kind === "fact" &&
+          o.tags?.includes("post-merge-verify-failed"),
+      ),
+    ).toBe(true);
   });
 
   it("records project observations on verify recovery and merge conflicts", async () => {
@@ -444,5 +733,134 @@ describe("FabricDaemonServer coding pipeline E2E", () => {
     });
     expect(mergeA.merged).toBe(true);
     expect(fs.readFileSync(path.join(repoDir, "jobA.txt"), "utf8")).toBe("alpha");
+  });
+
+  it("parks second concurrent daemon job on semantic post-merge conflict and logs observation", async () => {
+    const repoDir = makeTempDir("pf-repo-semantic-");
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, "a.mjs"), "export const a = 0;\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "b.mjs"), "export const b = 0;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, "gate.mjs"),
+      [
+        'import { a } from "./a.mjs";',
+        'import { b } from "./b.mjs";',
+        'if (a === 1 && b === 1) throw new Error("semantic conflict: a and b cannot both be 1");',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "add semantic gate fixtures");
+
+    const daemonRoot = makeTempDir("pf-daemon-semantic-");
+    const agentDir = path.join(daemonRoot, "agent");
+    const runtimeDir = path.join(daemonRoot, "run");
+    const stateDir = path.join(daemonRoot, "state", DAEMON_STATE_SCHEMA_VERSION);
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: true, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 40 }, () => () => fauxAssistantMessage("done")),
+    );
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "pipeline03",
+      maxShards: 2,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "fast",
+          name: "Offline Fast",
+          key: "offline/fast",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 8_192,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "pipeline03",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const jobA = await client!.factoryEnqueueJob({
+      kind: "prompt",
+      cwd: repoDir,
+      prompt: "Flip a",
+      worktree: true,
+      worktreeSetup: "node -e \"require('fs').writeFileSync('a.mjs','export const a = 1;\\\\n')\"",
+      verify: "node gate.mjs",
+      autoCommit: true,
+      autoMerge: false,
+    });
+    const jobB = await client!.factoryEnqueueJob({
+      kind: "prompt",
+      cwd: repoDir,
+      prompt: "Flip b",
+      worktree: true,
+      worktreeSetup: "node -e \"require('fs').writeFileSync('b.mjs','export const b = 1;\\\\n')\"",
+      verify: "node gate.mjs",
+      autoCommit: true,
+      autoMerge: false,
+    });
+
+    const settledA = await waitFor(async () => {
+      const job = await client!.factoryGetJob(jobA.id);
+      return job && (job.status === "Completed" || job.status === "DeadLetter") ? job : undefined;
+    });
+    const settledB = await waitFor(async () => {
+      const job = await client!.factoryGetJob(jobB.id);
+      return job && (job.status === "Completed" || job.status === "DeadLetter") ? job : undefined;
+    });
+    expect(settledA.status, settledA.error ?? undefined).toBe("Completed");
+    expect(settledB.status, settledB.error ?? undefined).toBe("Completed");
+
+    const mergeA = await client!.factoryMergeJob(jobA.id, {
+      strategy: "merge",
+      autoCommit: true,
+      cleanup: true,
+      verify: "node gate.mjs",
+      onlyWhenBaseMoved: true,
+    });
+    expect(mergeA.merged).toBe(true);
+
+    const mergeB = await client!.factoryMergeJob(jobB.id, {
+      strategy: "merge",
+      autoCommit: true,
+      cleanup: true,
+      verify: "node gate.mjs",
+      onlyWhenBaseMoved: true,
+    });
+    expect(mergeB.merged).toBe(false);
+    expect(mergeB.parked).toBe(true);
+    expect(mergeB.parkReason).toBe("post_merge_verify_failed");
+    expect(fs.readFileSync(path.join(repoDir, "a.mjs"), "utf8").trim()).toBe("export const a = 1;");
+    expect(fs.readFileSync(path.join(repoDir, "b.mjs"), "utf8").trim()).toBe("export const b = 0;");
+
+    const { observations } = listObservations({
+      agentDir,
+      cwd: repoDir,
+      scope: "project",
+    });
+    expect(observations.some((entry) => entry.tags?.includes("post-merge-verify-failed"))).toBe(true);
   });
 });

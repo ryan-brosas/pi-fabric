@@ -64,6 +64,7 @@ import {
 import type { FabricTokenUsagePayload } from "../lifecycle/types.js";
 import type {
   CodingPipelineDefaults,
+  OracleBaselineSnapshot,
   ResolvedVerifyConfig,
 } from "./coding-pipeline.js";
 import type { VerifiedVerifyGateState } from "../verified/daemon.js";
@@ -111,14 +112,16 @@ import type {
   AgentWaitResult,
   CodingPipelineAutoMergeInput,
   CodingPipelineSettlement,
-  CodingPipelineVerifyAttempt,
   CodingPipelineVerifyInput,
+  CodingPipelineVerifyResult,
 } from "./types.js";
+import type { CodingPipelineVerifyAttempt } from "../core/verify-types.js";
 import {
   WorktreeManager,
   type AgentWorktreeDiffResult,
   type AgentWorktreeMergeResult,
   type AgentWorktreeMergeStrategy,
+  type AgentWorktreeMergeVerifyOptions,
   type AgentWorktreeResult,
   type WorktreeCleanupPolicy,
 } from "./worktree-manager.js";
@@ -375,6 +378,7 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
     verifyState?: VerifiedVerifyGateState;
     verifyConfig?: ResolvedVerifyConfig;
     verifyAttempts?: CodingPipelineVerifyAttempt[];
+    oracleBaseline?: OracleBaselineSnapshot;
     postWorktreeDone?: boolean;
   };
 }
@@ -1607,6 +1611,24 @@ export class AgentManager {
           activeHostedAdapter = await this.#ensureSharedDaemonRunner();
         }
       }
+      if (pipelineOptions?.verify !== undefined && pipelineOptions.verify !== false) {
+        const cp = await import("./coding-pipeline.js");
+        const verifyCfg = cp.normalizeVerifyConfig(
+          pipelineOptions.verify,
+          agentCwd,
+          this.#codingPipelineDefaults(),
+        );
+        if (verifyCfg) {
+          pipelineOptions.verifyConfig = verifyCfg;
+          if (!activeHostedAdapter && (verifyCfg.protectTests ?? "existing") !== false) {
+            pipelineOptions.oracleBaseline = await cp.captureOracleBaseline(agentCwd, {
+              ...(verifyCfg.protectedTestPatterns
+                ? { extraPatterns: verifyCfg.protectedTestPatterns }
+                : {}),
+            });
+          }
+        }
+      }
       if (activeHostedAdapter) {
         return await this.#startHosted(activeHostedAdapter, launchContext, {
           request,
@@ -2837,18 +2859,63 @@ export class AgentManager {
       dryRun?: boolean;
       cleanup?: boolean;
       deleteBranch?: boolean;
+      verify?: AgentWorktreeMergeVerifyOptions | CodingPipelineVerifyInput;
+      onlyWhenBaseMoved?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const managed = this.#runs.get(id);
     if (managed && !managed.settled) {
       throw new Error("Cannot merge worktree while agent is still running");
     }
-    const { cleanup: cleanupAfter = false, deleteBranch = true, ...mergeOptions } = options;
+    const {
+      cleanup: cleanupAfter = false,
+      deleteBranch = true,
+      verify: rawVerify,
+      ...mergeOptions
+    } = options;
+    let resolvedVerify: AgentWorktreeMergeVerifyOptions | undefined;
+    const lease = this.#worktrees.get(id);
+    if (rawVerify !== undefined) {
+      const cp = await import("./coding-pipeline.js");
+      const worktreeCwd = lease?.cwd ?? managed?.cwd ?? process.cwd();
+      const verifyCfg = cp.normalizeVerifyConfig(
+        rawVerify as CodingPipelineVerifyInput,
+        worktreeCwd,
+        this.#codingPipelineDefaults(),
+      );
+      if (verifyCfg) {
+        const signal =
+          typeof rawVerify === "object" && rawVerify !== null && "signal" in rawVerify
+            ? rawVerify.signal
+            : undefined;
+        resolvedVerify = {
+          command: verifyCfg.command,
+          timeoutMs: verifyCfg.timeoutMs,
+          maxOutputChars: verifyCfg.maxOutputChars,
+          sandbox: verifyCfg.sandbox,
+          allowNetwork: verifyCfg.allowNetwork,
+          ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
+          ...(signal ? { signal } : {}),
+        };
+      }
+    }
     const result = await this.#worktrees.merge(id, {
       ...mergeOptions,
+      ...(resolvedVerify ? { verify: resolvedVerify } : {}),
       cleanup: cleanupAfter && !managed,
       deleteBranch,
     });
+    if (
+      result.parked &&
+      (result.parkReason === "conflicts" || result.parkReason === "post_merge_verify_failed")
+    ) {
+      const cp = await import("./coding-pipeline.js");
+      await cp.recordPipelineObservations({
+        cwd: lease?.gitRoot ?? managed?.cwd ?? process.cwd(),
+        pipeline: { merge: result },
+        sessionId: id,
+      });
+    }
     if (result.merged && cleanupAfter && managed) {
       const cleaned = await this.cleanup(id, deleteBranch);
       if (cleaned.cleaned) return { ...result, cleanedUp: true };
@@ -3609,6 +3676,12 @@ export class AgentManager {
       ...(cfg?.maxFixRounds !== undefined ? { maxFixRounds: cfg.maxFixRounds } : {}),
       ...(cfg?.verifyTimeoutMs !== undefined ? { verifyTimeoutMs: cfg.verifyTimeoutMs } : {}),
       ...(cfg?.parkOnDirtyParent !== undefined ? { parkOnDirtyParent: cfg.parkOnDirtyParent } : {}),
+      ...(cfg?.verifySandbox !== undefined ? { verifySandbox: cfg.verifySandbox } : {}),
+      ...(cfg?.verifyAllowNetwork !== undefined ? { verifyAllowNetwork: cfg.verifyAllowNetwork } : {}),
+      ...(cfg?.verifyEnvAllowlist !== undefined ? { verifyEnvAllowlist: cfg.verifyEnvAllowlist } : {}),
+      ...(cfg?.protectTests !== undefined ? { protectTests: cfg.protectTests } : {}),
+      ...(cfg?.protectedTestPatterns !== undefined ? { protectedTestPatterns: cfg.protectedTestPatterns } : {}),
+      ...(cfg?.verifyAfterMerge !== undefined ? { verifyAfterMerge: cfg.verifyAfterMerge } : {}),
     };
   }
 
@@ -3631,83 +3704,138 @@ export class AgentManager {
     const cp = await import("./coding-pipeline.js");
     const defaults = this.#codingPipelineDefaults();
 
-    if (!managed.hosted && opts.verify !== undefined && opts.verify !== false) {
-      const verifyCfg =
-        opts.verifyConfig ?? cp.normalizeVerifyConfig(opts.verify, managed.cwd, defaults);
-      if (verifyCfg) {
-        opts.verifyConfig = verifyCfg;
-        opts.verifyState ??= { phase: "Idle", fixRounds: 0 };
-        opts.verifyAttempts ??= [];
-        const { stepDaemonVerifyGate } = cp;
-        if (opts.verifyState.phase === "Idle") {
-          opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
-            type: "Evaluate",
-            hasVerify: true,
-            passed: false,
-          }).next;
-        }
-        const attempt = await cp.runVerifyCommand(managed.cwd, verifyCfg.command, {
-          timeoutMs: verifyCfg.timeoutMs,
-          maxOutputChars: verifyCfg.maxOutputChars,
-          round: opts.verifyAttempts.length + 1,
-          ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+    if (opts.verify !== undefined && opts.verify !== false && !opts.verifyConfig) {
+      const normalized = cp.normalizeVerifyConfig(opts.verify, managed.cwd, defaults);
+      if (normalized) opts.verifyConfig = normalized;
+    }
+
+    if (!managed.hosted && opts.verifyConfig) {
+      const verifyCfg = opts.verifyConfig;
+      opts.verifyState ??= { phase: "Idle", fixRounds: 0 };
+      opts.verifyAttempts ??= [];
+      const { stepDaemonVerifyGate } = cp;
+      const oraclePolicy = verifyCfg.protectTests ?? "existing";
+      if (opts.oracleBaseline === undefined && oraclePolicy !== false) {
+        opts.oracleBaseline = await cp.captureOracleBaseline(managed.cwd, {
+          ...(verifyCfg.protectedTestPatterns
+            ? { extraPatterns: verifyCfg.protectedTestPatterns }
+            : {}),
         });
-        opts.verifyAttempts.push(attempt);
-        const outcome = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+      }
+      if (opts.verifyState.phase === "Idle") {
+        opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
           type: "Evaluate",
           hasVerify: true,
-          passed: attempt.passed,
+          passed: false,
+        }).next;
+      }
+      const attempt = await cp.runVerifyCommand(managed.cwd, verifyCfg.command, {
+        timeoutMs: verifyCfg.timeoutMs,
+        maxOutputChars: verifyCfg.maxOutputChars,
+        round: opts.verifyAttempts.length + 1,
+        sandbox: verifyCfg.sandbox,
+        allowNetwork: verifyCfg.allowNetwork,
+        ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
+        ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+      });
+      let oracleTampered = false;
+      if (oraclePolicy !== false && !managed.abortSignal?.aborted) {
+        const baseRef = this.#worktrees.get(managed.id)?.baseRef;
+        const tamperReport = await cp.detectOracleTampering({
+          cwd: managed.cwd,
+          policy: oraclePolicy,
+          ...(baseRef ? { baseRef } : {}),
+          ...(verifyCfg.protectedTestPatterns
+            ? { extraPatterns: verifyCfg.protectedTestPatterns }
+            : {}),
+          ...(opts.oracleBaseline ? { baseline: opts.oracleBaseline } : {}),
         });
-        opts.verifyState = outcome.next;
-        if (outcome.action === "DispatchFix") {
-          const canDispatch =
-            Date.now() < deadline &&
-            BUILT_IN_RUNNER_IDS.has(managed.runner);
-          if (canDispatch) {
-            const repairPrompt = cp.formatVerifyRepairPrompt(
-              attempt,
-              opts.verifyState.fixRounds,
-              verifyCfg.maxFixRounds,
-            );
-            const relaunched = await this.#relaunch(managed, record, {
-              task: repairPrompt,
-              carryOver: {
-                turns: managed.observedProgress.turns,
-                toolCalls: managed.observedProgress.toolCalls,
-                usage: { ...managed.observedProgress.usage },
-              },
-            });
-            if (relaunched) {
-              opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
-                type: "RepairDone",
-              }).next;
-              return true;
-            }
+        if (tamperReport.tampered) {
+          oracleTampered = true;
+          attempt.oracleTampered = true;
+          attempt.tamperedFiles = [...tamperReport.tamperedFiles];
+          if (tamperReport.reason) {
+            attempt.outputTail = attempt.outputTail
+              ? `${attempt.outputTail}\n${tamperReport.reason}`
+              : tamperReport.reason;
           }
-          opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
-            type: "Abort",
-          }).next;
         }
-        const verifyResult = {
-          command: verifyCfg.command,
-          passed: opts.verifyState.phase === "Passed",
-          attempts: [...opts.verifyAttempts],
-          fixRoundsUsed: opts.verifyState.fixRounds,
-          maxFixRounds: verifyCfg.maxFixRounds,
-          finalPhase: opts.verifyState.phase,
-        };
-        record.pipeline = { ...(record.pipeline ?? {}), verify: verifyResult };
-        if (!verifyResult.passed) {
-          record.status = "failed";
-          const tail = attempt.outputTail ? `\n${attempt.outputTail.slice(-1000)}` : "";
-          record.error = `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${attempt.exitCode})${tail}`;
-          try {
-            writeRecord(managed.statusFile, record);
-          } catch {
-            managed.unpersistedResult = record as AgentRunResult;
+      }
+      opts.verifyAttempts.push(attempt);
+      const outcome = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+        type: "Evaluate",
+        hasVerify: true,
+        passed: attempt.passed,
+        oracleTampered,
+      });
+      opts.verifyState = outcome.next;
+      if (outcome.action === "DispatchFix") {
+        const canDispatch =
+          Date.now() < deadline &&
+          BUILT_IN_RUNNER_IDS.has(managed.runner);
+        if (canDispatch) {
+          const repairPrompt = cp.formatVerifyRepairPrompt(
+            attempt,
+            opts.verifyState.fixRounds,
+            verifyCfg.maxFixRounds,
+          );
+          const relaunched = await this.#relaunch(managed, record, {
+            task: repairPrompt,
+            carryOver: {
+              turns: managed.observedProgress.turns,
+              toolCalls: managed.observedProgress.toolCalls,
+              usage: { ...managed.observedProgress.usage },
+            },
+          });
+          if (relaunched) {
+            opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+              type: "RepairDone",
+            }).next;
+            return true;
           }
-          return false;
         }
+        opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+          type: "Abort",
+        }).next;
+      }
+      const tamperedFiles = [
+        ...new Set(opts.verifyAttempts.flatMap((entry) => entry.tamperedFiles ?? [])),
+      ].sort();
+      const anyOracleTampered = opts.verifyAttempts.some((entry) => entry.oracleTampered);
+      const verifyResult: CodingPipelineVerifyResult = {
+        command: verifyCfg.command,
+        passed: opts.verifyState.phase === "Passed",
+        attempts: [...opts.verifyAttempts],
+        fixRoundsUsed: opts.verifyState.fixRounds,
+        maxFixRounds: verifyCfg.maxFixRounds,
+        finalPhase: opts.verifyState.phase,
+        ...(anyOracleTampered
+          ? { oracleTampered: true, tamperedFiles }
+          : {}),
+      };
+      record.pipeline = { ...(record.pipeline ?? {}), verify: verifyResult };
+      if (!verifyResult.passed) {
+        record.status = "failed";
+        const tail = attempt.outputTail ? `\n${attempt.outputTail.slice(-1000)}` : "";
+        const oracleNote = attempt.oracleTampered
+          ? ` [oracle tampered: ${attempt.tamperedFiles?.join(", ") || "protected tests"}]`
+          : "";
+        record.error = `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${attempt.exitCode})${oracleNote}${tail}`;
+        try {
+          writeRecord(managed.statusFile, record);
+        } catch {
+          managed.unpersistedResult = record as AgentRunResult;
+        }
+        if (verifyResult.oracleTampered) {
+          const projectCwd = this.#worktrees.get(managed.id)?.gitRoot ?? managed.cwd;
+          await cp.recordPipelineObservations({
+            cwd: projectCwd,
+            ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
+            pipeline: record.pipeline,
+            sessionId: managed.id,
+          });
+        }
+        return false;
       }
     }
 
@@ -3726,6 +3854,10 @@ export class AgentManager {
         await this.#captureWorktree(managed);
         if (autoMergeCfg) {
           const commitMessage = autoMergeCfg.commitMessage ?? opts.commitMessage;
+          const shouldVerifyAfterMerge =
+            Boolean(opts.verifyConfig) &&
+            defaults.verifyAfterMerge !== false &&
+            autoMergeCfg.verifyAfterMerge !== false;
           const mergeRes = await this.#worktrees.merge(managed.id, {
             ...(autoMergeCfg.strategy ? { strategy: autoMergeCfg.strategy } : {}),
             autoCommit: true,
@@ -3733,6 +3865,22 @@ export class AgentManager {
             cleanup: autoMergeCfg.cleanup ?? false,
             ...(autoMergeCfg.deleteBranch !== undefined ? { deleteBranch: autoMergeCfg.deleteBranch } : {}),
             ...(commitMessage ? { commitMessage } : {}),
+            ...(shouldVerifyAfterMerge && opts.verifyConfig
+              ? {
+                  verify: {
+                    command: opts.verifyConfig.command,
+                    timeoutMs: opts.verifyConfig.timeoutMs,
+                    maxOutputChars: opts.verifyConfig.maxOutputChars,
+                    sandbox: opts.verifyConfig.sandbox,
+                    allowNetwork: opts.verifyConfig.allowNetwork,
+                    ...(opts.verifyConfig.envAllowlist
+                      ? { envAllowlist: opts.verifyConfig.envAllowlist }
+                      : {}),
+                    ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+                  },
+                  onlyWhenBaseMoved: true,
+                }
+              : {}),
           });
           pipeline.merge = mergeRes;
           if (mergeRes.cleanedUp && managed.worktreeResult) {

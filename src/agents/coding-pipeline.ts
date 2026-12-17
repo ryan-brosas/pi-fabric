@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -7,17 +7,35 @@ import {
   type VerifiedVerifyGateState,
 } from "../verified/daemon.js";
 import { resolveAgentDir } from "../core/agent-dir.js";
+import {
+  captureOracleBaseline,
+  clampInt,
+  detectOracleTampering,
+  executeVerifyProcess,
+  type OracleBaselineSnapshot,
+  type OracleTamperReport,
+} from "./verify-security.js";
 
-export { stepDaemonVerifyGate };
+export {
+  captureOracleBaseline,
+  detectOracleTampering,
+  stepDaemonVerifyGate,
+  type OracleBaselineSnapshot,
+  type OracleTamperReport,
+};
 import type { AgentWorktreeMergeStrategy } from "./worktree-manager.js";
 import type {
   CodingPipelineAutoMergeConfig,
   CodingPipelineAutoMergeInput,
   CodingPipelineSettlement,
-  CodingPipelineVerifyAttempt,
   CodingPipelineVerifyInput,
   CodingPipelineVerifyResult,
 } from "./types.js";
+import type {
+  CodingPipelineVerifyAttempt,
+  VerifyOraclePolicy,
+  VerifySandboxMode,
+} from "../core/verify-types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,6 +54,11 @@ export interface ResolvedVerifyConfig {
   maxFixRounds: number;
   timeoutMs: number;
   maxOutputChars: number;
+  sandbox: VerifySandboxMode;
+  allowNetwork: boolean;
+  envAllowlist?: string[];
+  protectTests: VerifyOraclePolicy;
+  protectedTestPatterns?: string[];
 }
 
 export interface CodingPipelineDefaults {
@@ -44,17 +67,90 @@ export interface CodingPipelineDefaults {
   verifyTimeoutMs?: number;
   strategy?: AgentWorktreeMergeStrategy;
   parkOnDirtyParent?: boolean;
+  verifySandbox?: VerifySandboxMode;
+  verifyAllowNetwork?: boolean;
+  verifyEnvAllowlist?: string[];
+  protectTests?: VerifyOraclePolicy;
+  protectedTestPatterns?: string[];
+  verifyAfterMerge?: boolean;
 }
 
-const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.trunc(value)));
+const verifySandboxRank = (mode: VerifySandboxMode | undefined): number => {
+  if (mode === "bwrap" || mode === "sandbox-exec") return 2;
+  if (mode === "auto") return 1;
+  if (mode === "off") return 0;
+  return -1;
 };
 
-const appendRollingTail = (current: string, chunk: string, maxChars: number): string => {
-  if (!chunk) return current;
-  const combined = current + chunk;
-  return combined.length <= maxChars ? combined : combined.slice(-maxChars);
+const verifyOraclePolicyRank = (policy: VerifyOraclePolicy | undefined): number => {
+  if (policy === "strict") return 3;
+  if (policy === "existing" || policy === true) return 2;
+  if (policy === false) return 1;
+  return 0;
+};
+
+const unionUniqueStrings = (
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): string[] | undefined => {
+  const merged = [...new Set([...(a ?? []), ...(b ?? [])].map((s) => s.trim()).filter(Boolean))];
+  return merged.length > 0 ? merged : undefined;
+};
+
+const narrowAllowlist = (
+  base: readonly string[] | undefined,
+  requested: readonly string[] | undefined,
+): string[] | undefined => {
+  const baseNormalized = unionUniqueStrings(base, undefined);
+  if (!baseNormalized) return undefined;
+  if (!requested) return baseNormalized;
+  const requestedSet = new Set(requested.map((s) => s.trim().toUpperCase()).filter(Boolean));
+  const narrowed = baseNormalized.filter((entry) => requestedSet.has(entry.toUpperCase()));
+  return narrowed.length > 0 ? narrowed : undefined;
+};
+
+const resolveVerifySecurityFields = (
+  input: {
+    sandbox?: VerifySandboxMode;
+    allowNetwork?: boolean;
+    envAllowlist?: string[];
+    protectTests?: VerifyOraclePolicy;
+    protectedTestPatterns?: string[];
+  },
+  defaults: CodingPipelineDefaults,
+): Pick<
+  ResolvedVerifyConfig,
+  "sandbox" | "allowNetwork" | "envAllowlist" | "protectTests" | "protectedTestPatterns"
+> => {
+  const baseSandbox: VerifySandboxMode = defaults.verifySandbox ?? "auto";
+  const sandbox: VerifySandboxMode =
+    input.sandbox !== undefined && verifySandboxRank(input.sandbox) >= verifySandboxRank(baseSandbox)
+      ? input.sandbox
+      : baseSandbox;
+
+  const allowNetwork = defaults.verifyAllowNetwork === true && input.allowNetwork !== false;
+
+  const envAllowlist = narrowAllowlist(defaults.verifyEnvAllowlist, input.envAllowlist);
+
+  const baseProtectTests: VerifyOraclePolicy = defaults.protectTests ?? "existing";
+  const protectTests: VerifyOraclePolicy =
+    input.protectTests !== undefined &&
+    verifyOraclePolicyRank(input.protectTests) >= verifyOraclePolicyRank(baseProtectTests)
+      ? input.protectTests
+      : baseProtectTests;
+
+  const protectedTestPatterns = unionUniqueStrings(
+    defaults.protectedTestPatterns,
+    input.protectedTestPatterns,
+  );
+
+  return {
+    sandbox,
+    allowNetwork,
+    ...(envAllowlist ? { envAllowlist } : {}),
+    protectTests,
+    ...(protectedTestPatterns ? { protectedTestPatterns } : {}),
+  };
 };
 
 export async function isGitRepository(cwd: string): Promise<boolean> {
@@ -116,6 +212,7 @@ export function normalizeVerifyConfig(
       maxFixRounds: defaultRounds,
       timeoutMs: defaultTimeout,
       maxOutputChars: DEFAULT_VERIFY_OUTPUT_CHARS,
+      ...resolveVerifySecurityFields({}, defaults),
     };
   }
 
@@ -127,6 +224,7 @@ export function normalizeVerifyConfig(
       maxFixRounds: defaultRounds,
       timeoutMs: defaultTimeout,
       maxOutputChars: DEFAULT_VERIFY_OUTPUT_CHARS,
+      ...resolveVerifySecurityFields({}, defaults),
     };
   }
 
@@ -142,6 +240,7 @@ export function normalizeVerifyConfig(
       maxFixRounds: clampInt(input.maxFixRounds, defaultRounds, 0, MAX_ALLOWED_FIX_ROUNDS),
       timeoutMs: clampInt(input.timeoutMs, defaultTimeout, MIN_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS),
       maxOutputChars: clampInt(input.maxOutputChars, DEFAULT_VERIFY_OUTPUT_CHARS, MIN_VERIFY_OUTPUT_CHARS, MAX_VERIFY_OUTPUT_CHARS),
+      ...resolveVerifySecurityFields(input, defaults),
     };
   }
 
@@ -158,9 +257,12 @@ export function normalizeAutoMergeConfig(
       enabled: true,
       ...(defaults.strategy ? { strategy: defaults.strategy } : {}),
       parkOnDirtyParent: defaults.parkOnDirtyParent ?? true,
+      verifyAfterMerge: defaults.verifyAfterMerge ?? true,
     };
   }
   if (typeof input === "object" && input !== null) {
+    const verifyAfterMerge =
+      defaults.verifyAfterMerge === false ? (input.verifyAfterMerge ?? false) : true;
     return {
       enabled: true,
       ...(input.strategy ?? defaults.strategy ? { strategy: input.strategy ?? defaults.strategy } : {}),
@@ -168,6 +270,7 @@ export function normalizeAutoMergeConfig(
       ...(input.deleteBranch !== undefined ? { deleteBranch: input.deleteBranch } : {}),
       parkOnDirtyParent: input.parkOnDirtyParent ?? defaults.parkOnDirtyParent ?? true,
       ...(input.commitMessage !== undefined ? { commitMessage: input.commitMessage } : {}),
+      verifyAfterMerge,
     };
   }
   throw new Error("Invalid autoMerge configuration");
@@ -176,125 +279,20 @@ export function normalizeAutoMergeConfig(
 export async function runVerifyCommand(
   cwd: string,
   command: string,
-  options: { timeoutMs?: number; maxOutputChars?: number; signal?: AbortSignal; round?: number } = {},
+  options: {
+    timeoutMs?: number;
+    maxOutputChars?: number;
+    signal?: AbortSignal;
+    round?: number;
+    sandbox?: VerifySandboxMode;
+    allowNetwork?: boolean;
+    envAllowlist?: readonly string[];
+  } = {},
 ): Promise<CodingPipelineVerifyAttempt> {
-  const timeoutMs = clampInt(options.timeoutMs, DEFAULT_VERIFY_TIMEOUT_MS, MIN_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS);
-  const maxOutputChars = clampInt(options.maxOutputChars, DEFAULT_VERIFY_OUTPUT_CHARS, MIN_VERIFY_OUTPUT_CHARS, MAX_VERIFY_OUTPUT_CHARS);
-  const round = options.round ?? 1;
-  const startedAt = Date.now();
-
-  if (options.signal?.aborted) {
-    return {
-      round,
-      command,
-      exitCode: 130,
-      passed: false,
-      durationMs: 0,
-      outputTail: "Verification aborted before start",
-    };
-  }
-
-  return new Promise<CodingPipelineVerifyAttempt>((resolve) => {
-    const isWin = process.platform === "win32";
-    const child = spawn(command, {
-      cwd,
-      shell: true,
-      detached: !isWin,
-      windowsHide: isWin,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
-    });
-
-    let outputTail = "";
-    let timedOut = false;
-    let settled = false;
-    let killTimer: NodeJS.Timeout | undefined;
-
-    const killTree = (signal: "SIGTERM" | "SIGKILL") => {
-      if (isWin) {
-        if (child.pid !== undefined) {
-          try {
-            const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
-              stdio: "ignore",
-              windowsHide: true,
-            });
-            killer.unref();
-            killer.on("error", () => {});
-          } catch {
-            // Fall through to direct child.kill fallback.
-          }
-        }
-        try {
-          child.kill();
-        } catch {
-          // Ignore ESRCH if process already exited.
-        }
-        return;
-      }
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-        } catch {
-          // Fall back to direct signal if process group is unavailable.
-        }
-      }
-      try {
-        child.kill(signal);
-      } catch {
-        // Ignore ESRCH if process already exited.
-      }
-    };
-
-    const terminateChild = () => {
-      killTree("SIGTERM");
-      killTimer = setTimeout(() => {
-        killTree("SIGKILL");
-      }, 2_000);
-      killTimer.unref();
-    };
-
-    const onAbort = () => {
-      terminateChild();
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      terminateChild();
-    }, timeoutMs);
-    timer.unref();
-
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-
-    const onData = (chunk: Buffer) => {
-      outputTail = appendRollingTail(outputTail, chunk.toString("utf8"), maxOutputChars);
-    };
-    child.stdout?.on("data", onData);
-    child.stderr?.on("data", onData);
-
-    const finish = (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      options.signal?.removeEventListener("abort", onAbort);
-      const exitCode = timedOut ? 124 : (code ?? 1);
-      resolve({
-        round,
-        command,
-        exitCode,
-        passed: exitCode === 0 && !timedOut && !options.signal?.aborted,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        outputTail: outputTail.trim(),
-        ...(timedOut ? { timedOut: true } : {}),
-      });
-    };
-
-    child.once("error", (error) => {
-      outputTail = appendRollingTail(outputTail, `\n${error.message}`, maxOutputChars);
-      finish(1);
-    });
-    child.once("close", (code) => finish(code));
+  return executeVerifyProcess({
+    cwd,
+    command,
+    ...options,
   });
 }
 
@@ -303,8 +301,14 @@ export function formatVerifyRepairPrompt(
   round: number,
   maxFixRounds: number,
 ): string {
+  const tamperedList = attempt.tamperedFiles?.length
+    ? attempt.tamperedFiles.join(", ")
+    : "(protected test/oracle files)";
+  const oracleBanner = attempt.oracleTampered
+    ? `ORACLE INTEGRITY VIOLATION: Protected test/oracle files were modified (${tamperedList}). Restore those protected test files to their original baseline and fix the real source code instead of weakening or altering tests.\n\n`
+    : "";
   const header = [
-    `Verification failed (repair round ${round}/${maxFixRounds}). Fix the root cause cleanly and stop when ready to re-verify.`,
+    `${oracleBanner}Verification failed (repair round ${round}/${maxFixRounds}). Fix the root cause cleanly and stop when ready to re-verify.`,
     `Command: ${attempt.command}`,
     `Exit code: ${attempt.exitCode}${attempt.timedOut ? " (timed out)" : ""}`,
   ].join("\n");
@@ -320,14 +324,26 @@ export function formatVerifyRepairPrompt(
 export async function runVerifyFixLoop(params: {
   cwd: string;
   config: ResolvedVerifyConfig;
+  baseRef?: string;
+  baseline?: OracleBaselineSnapshot;
   requestFix?: (prompt: string, attempt: CodingPipelineVerifyAttempt, round: number) => Promise<boolean>;
   signal?: AbortSignal;
   onAttempt?: (attempt: CodingPipelineVerifyAttempt) => void;
 }): Promise<CodingPipelineVerifyResult> {
   const { cwd, config, requestFix, signal, onAttempt } = params;
   const maxFixRounds = config.maxFixRounds;
+  const oraclePolicy: VerifyOraclePolicy = config.protectTests ?? "existing";
+  let baseline = params.baseline;
+  if (baseline === undefined && oraclePolicy !== false) {
+    baseline = await captureOracleBaseline(cwd, {
+      ...(config.protectedTestPatterns ? { extraPatterns: config.protectedTestPatterns } : {}),
+    });
+  }
+
   let state: VerifiedVerifyGateState = { phase: "Idle", fixRounds: 0 };
   const attempts: CodingPipelineVerifyAttempt[] = [];
+  const allTamperedFiles = new Set<string>();
+  let anyOracleTampered = false;
 
   let outcome = stepDaemonVerifyGate(maxFixRounds, state, {
     type: "Evaluate",
@@ -347,9 +363,38 @@ export async function runVerifyFixLoop(params: {
     const attempt = await runVerifyCommand(cwd, config.command, {
       timeoutMs: config.timeoutMs,
       maxOutputChars: config.maxOutputChars,
+      sandbox: config.sandbox,
+      allowNetwork: config.allowNetwork,
+      ...(config.envAllowlist ? { envAllowlist: config.envAllowlist } : {}),
       ...(signal ? { signal } : {}),
       round,
     });
+
+    let oracleTampered = false;
+    if (oraclePolicy !== false && !signal?.aborted) {
+      const report = await detectOracleTampering({
+        cwd,
+        policy: oraclePolicy,
+        ...(params.baseRef ? { baseRef: params.baseRef } : {}),
+        ...(config.protectedTestPatterns ? { extraPatterns: config.protectedTestPatterns } : {}),
+        ...(baseline ? { baseline } : {}),
+      });
+      if (report.tampered) {
+        oracleTampered = true;
+        anyOracleTampered = true;
+        attempt.oracleTampered = true;
+        attempt.tamperedFiles = [...report.tamperedFiles];
+        for (const file of report.tamperedFiles) {
+          allTamperedFiles.add(file);
+        }
+        if (report.reason) {
+          attempt.outputTail = attempt.outputTail
+            ? `${attempt.outputTail}\n${report.reason}`
+            : report.reason;
+        }
+      }
+    }
+
     attempts.push(attempt);
     onAttempt?.(attempt);
 
@@ -363,6 +408,7 @@ export async function runVerifyFixLoop(params: {
       type: "Evaluate",
       hasVerify: true,
       passed: attempt.passed,
+      oracleTampered,
     });
     state = outcome.next;
 
@@ -396,6 +442,9 @@ export async function runVerifyFixLoop(params: {
     fixRoundsUsed: state.fixRounds,
     maxFixRounds,
     finalPhase: state.phase,
+    ...(anyOracleTampered
+      ? { oracleTampered: true, tamperedFiles: [...allTamperedFiles].sort() }
+      : {}),
   };
 }
 
@@ -408,27 +457,61 @@ export async function recordPipelineObservations(params: {
   try {
     const { recordAutoObservation } = await import("../memory/observations.js");
     const agentDir = params.agentDir ?? resolveAgentDir();
-    if (params.pipeline.verify?.passed && params.pipeline.verify.fixRoundsUsed > 0) {
-      const firstFail = params.pipeline.verify.attempts.find((attempt) => !attempt.passed);
+    const verify = params.pipeline.verify;
+    if (verify?.passed && verify.fixRoundsUsed > 0) {
+      const firstFail = verify.attempts.find((attempt) => !attempt.passed);
       const snippet = firstFail?.outputTail.trim().slice(-240);
       recordAutoObservation({
         agentDir,
         cwd: params.cwd,
         kind: "pattern",
         scope: "project",
-        content: `Verify command "${params.pipeline.verify.command}" passed after ${params.pipeline.verify.fixRoundsUsed} repair round(s). Initial failure: ${snippet || `exit ${firstFail?.exitCode ?? 1}`}`,
+        content: `Verify command "${verify.command}" passed after ${verify.fixRoundsUsed} repair round(s). Initial failure: ${snippet || `exit ${firstFail?.exitCode ?? 1}`}`,
         tags: ["pipeline", "verify-recovery"],
         ...(params.sessionId ? { sourceSessionId: params.sessionId } : {}),
       });
     }
-    if (params.pipeline.merge?.parked && params.pipeline.merge.parkReason === "conflicts") {
+    const tamperedFiles = [
+      ...new Set([
+        ...(verify?.tamperedFiles ?? []),
+        ...(verify?.attempts.flatMap((attempt) => attempt.tamperedFiles ?? []) ?? []),
+      ]),
+    ].sort();
+    const oracleTampered = Boolean(
+      verify?.oracleTampered || verify?.attempts.some((attempt) => attempt.oracleTampered),
+    );
+    if (verify && oracleTampered) {
+      recordAutoObservation({
+        agentDir,
+        cwd: params.cwd,
+        kind: "correction",
+        scope: "project",
+        content: `Oracle tamper guard rejected verification for "${verify.command}" due to protected test changes (${tamperedFiles.slice(0, 8).join(", ") || "protected test files"}). Fix source code instead of altering tests.`,
+        tags: ["pipeline", "oracle-tamper"],
+        ...(params.sessionId ? { sourceSessionId: params.sessionId } : {}),
+      });
+    }
+    const merge = params.pipeline.merge;
+    if (merge?.parked && merge.parkReason === "conflicts") {
       recordAutoObservation({
         agentDir,
         cwd: params.cwd,
         kind: "fact",
         scope: "project",
-        content: `Worktree merge from ${params.pipeline.merge.branch} into ${params.pipeline.merge.targetBranch} parked due to conflicts: ${(params.pipeline.merge.conflicts ?? []).slice(0, 8).join(", ") || "unknown files"}`,
+        content: `Worktree merge from ${merge.branch} into ${merge.targetBranch} parked due to conflicts: ${(merge.conflicts ?? []).slice(0, 8).join(", ") || "unknown files"}`,
         tags: ["pipeline", "merge-conflict"],
+        ...(params.sessionId ? { sourceSessionId: params.sessionId } : {}),
+      });
+    }
+    const parkReason: string | undefined = merge?.parkReason;
+    if (merge?.parked && parkReason === "post_merge_verify_failed") {
+      recordAutoObservation({
+        agentDir,
+        cwd: params.cwd,
+        kind: "fact",
+        scope: "project",
+        content: `Worktree merge from ${merge.branch} into ${merge.targetBranch} parked because post-merge verification failed.`,
+        tags: ["pipeline", "post-merge-verify-failed"],
         ...(params.sessionId ? { sourceSessionId: params.sessionId } : {}),
       });
     }
