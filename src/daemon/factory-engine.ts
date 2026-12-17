@@ -32,11 +32,17 @@ export interface DaemonFactoryEngineOptions {
   onJobSettled?(job: DaemonFactoryJob): void;
   onBreakerTripped?(event: { scopeKey: string; reason: string; action: string; openUntil?: number }): void;
   countParkedWorktrees?(): number;
+  maxRssBytes?: number;
+  measureRssBytes?: () => Promise<number> | number;
+  onRssBackpressureChanged?: (event: { active: boolean; rssBytes: number; limitBytes: number }) => void;
+  autoGcIntervalMs?: number;
+  runAutoGc?: () => Promise<void>;
 }
 
 const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_TICK_MS = 500;
 const MAX_BACKOFF_MS = 60_000;
+const AUTO_GC_PRESSURE_COOLDOWN_MS = 60_000;
 
 function topicMatches(patterns: readonly string[], topic: string): boolean {
   for (const raw of patterns) {
@@ -131,6 +137,8 @@ export class DaemonFactoryEngine {
   readonly #disableTimers: boolean;
   readonly #globalPolicy: ResolvedFactoryBreakerPolicy;
   readonly #options: DaemonFactoryEngineOptions;
+  readonly #maxRssBytes: number;
+  readonly #autoGcIntervalMs: number;
   readonly #activeJobs = new Map<string, Promise<void>>();
   readonly #activePools = new Set<string>();
   readonly #jobWaiters = new Map<string, Set<{ resolve: (job: DaemonFactoryJob) => void; reject: (err: Error) => void }>>();
@@ -139,6 +147,10 @@ export class DaemonFactoryEngine {
   #ticking = false;
   #wakeQueued = false;
   #closed = false;
+  #lastRssBytes: number | undefined;
+  #rssBackpressureActive = false;
+  #lastAutoGcAt = Number.NEGATIVE_INFINITY;
+  #autoGcInFlight = false;
 
   constructor(options: DaemonFactoryEngineOptions) {
     this.#store = options.store;
@@ -149,6 +161,16 @@ export class DaemonFactoryEngine {
     this.#disableTimers = Boolean(options.disableTimers);
     this.#globalPolicy = resolveGlobalBreakerPolicy(options.breakerPolicy);
     this.#options = options;
+    this.#maxRssBytes =
+      typeof options.maxRssBytes === "number" && Number.isFinite(options.maxRssBytes) && options.maxRssBytes > 0
+        ? Math.trunc(options.maxRssBytes)
+        : 0;
+    this.#autoGcIntervalMs =
+      typeof options.autoGcIntervalMs === "number" &&
+      Number.isFinite(options.autoGcIntervalMs) &&
+      options.autoGcIntervalMs > 0
+        ? Math.trunc(options.autoGcIntervalMs)
+        : 0;
   }
 
   start(): void {
@@ -208,13 +230,19 @@ export class DaemonFactoryEngine {
   }
 
   status(): DaemonFactoryStatusSnapshot {
-    return this.#store.statusSnapshot(
-      this.#activeJobs.size,
-      this.#maxConcurrent,
-      this.#now(),
-      this.#globalPolicy.spendWindowMs,
-      this.#options.countParkedWorktrees?.(),
-    );
+    return {
+      ...this.#store.statusSnapshot(
+        this.#activeJobs.size,
+        this.#maxConcurrent,
+        this.#now(),
+        this.#globalPolicy.spendWindowMs,
+        this.#options.countParkedWorktrees?.(),
+      ),
+      ...(this.#lastRssBytes !== undefined ? { rssBytes: this.#lastRssBytes } : {}),
+      ...(this.#maxRssBytes > 0
+        ? { rssLimitBytes: this.#maxRssBytes, rssBackpressure: this.#rssBackpressureActive }
+        : {}),
+    };
   }
 
   enqueueJob(params: DaemonFactoryEnqueueParams): DaemonFactoryJob {
@@ -453,6 +481,51 @@ export class DaemonFactoryEngine {
     if (res.tripped) this.#emitBreakerTripped(res.tripped);
   }
 
+  #maybeRunAutoGc(now: number, forceOnPressure: boolean): void {
+    if (this.#closed || !this.#options.runAutoGc || this.#autoGcInFlight) return;
+    const periodicDue = this.#autoGcIntervalMs > 0 && now - this.#lastAutoGcAt >= this.#autoGcIntervalMs;
+    const pressureDue = forceOnPressure && now - this.#lastAutoGcAt >= AUTO_GC_PRESSURE_COOLDOWN_MS;
+    if (!periodicDue && !pressureDue) return;
+    this.#autoGcInFlight = true;
+    this.#lastAutoGcAt = now;
+    void (async () => {
+      try {
+        await this.#options.runAutoGc?.();
+      } catch {
+        // Keep engine tick resilient if auto-GC fails.
+      } finally {
+        this.#autoGcInFlight = false;
+      }
+    })();
+  }
+
+  async #checkRssBackpressure(_now: number): Promise<boolean> {
+    if (this.#maxRssBytes <= 0 || !this.#options.measureRssBytes) return false;
+    try {
+      const measured = await this.#options.measureRssBytes();
+      if (typeof measured !== "number" || !Number.isFinite(measured) || measured < 0) {
+        return this.#rssBackpressureActive;
+      }
+      this.#lastRssBytes = measured;
+      const nextActive = measured >= this.#maxRssBytes;
+      if (nextActive !== this.#rssBackpressureActive) {
+        this.#rssBackpressureActive = nextActive;
+        try {
+          this.#options.onRssBackpressureChanged?.({
+            active: nextActive,
+            rssBytes: measured,
+            limitBytes: this.#maxRssBytes,
+          });
+        } catch {
+          // Never let backpressure observers break engine tick.
+        }
+      }
+      return nextActive;
+    } catch {
+      return this.#rssBackpressureActive;
+    }
+  }
+
   async #tick(): Promise<void> {
     if (this.#closed || this.#ticking) return;
     this.#ticking = true;
@@ -491,11 +564,19 @@ export class DaemonFactoryEngine {
         this.#notifyJobSettled(cascaded);
       }
 
-      const availableSlots = this.#maxConcurrent - this.#activeJobs.size;
-      if (availableSlots > 0) {
-        const claimed = this.#store.claimNextDueJobs(availableSlots, now, this.#activePools);
-        for (const job of claimed) {
-          this.#dispatchJob(job);
+      this.#maybeRunAutoGc(now, false);
+
+      const rssThrottled = await this.#checkRssBackpressure(now);
+      if (this.#closed) return;
+      if (rssThrottled) {
+        this.#maybeRunAutoGc(now, true);
+      } else {
+        const availableSlots = this.#maxConcurrent - this.#activeJobs.size;
+        if (availableSlots > 0) {
+          const claimed = this.#store.claimNextDueJobs(availableSlots, now, this.#activePools);
+          for (const job of claimed) {
+            this.#dispatchJob(job);
+          }
         }
       }
       this.#emitPins();

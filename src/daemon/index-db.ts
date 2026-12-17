@@ -8,11 +8,22 @@ import type {
   DaemonConversationSummary,
   DaemonConversationWorktreeMeta,
   DaemonListConversationsParams,
+  DaemonWorktreeParkReason,
 } from "./protocol.js";
 
 const EMPTY_USAGE: AgentUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 const TERMINAL_STATUSES_SQL = "('completed', 'failed', 'stopped')";
 const DEFAULT_MAX_TERMINAL_ROWS = 10_000;
+const VALID_PARK_REASONS = new Set<DaemonWorktreeParkReason>([
+  "dirty_parent",
+  "conflicts",
+  "diverged",
+  "post_merge_verify_failed",
+]);
+
+function isValidParkReason(value: unknown): value is DaemonWorktreeParkReason {
+  return typeof value === "string" && VALID_PARK_REASONS.has(value as DaemonWorktreeParkReason);
+}
 
 interface ConversationRow {
   id: string;
@@ -72,6 +83,13 @@ const rowToSummary = (row: ConversationRow): DaemonConversationSummary => {
           ...(typeof parsed.baseRef === "string" && parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
           ...(parsed.backend === "git" || parsed.backend === "ovnfs" ? { backend: parsed.backend } : {}),
           ...(typeof parsed.ovnfsName === "string" && parsed.ovnfsName ? { ovnfsName: parsed.ovnfsName } : {}),
+          ...(isValidParkReason(parsed.parkReason) ? { parkReason: parsed.parkReason } : {}),
+          ...(typeof parsed.parkedAt === "number" &&
+          Number.isFinite(parsed.parkedAt) &&
+          Number.isInteger(parsed.parkedAt) &&
+          parsed.parkedAt >= 0
+            ? { parkedAt: parsed.parkedAt }
+            : {}),
         };
       }
     } catch {
@@ -298,6 +316,13 @@ export class DaemonIndexDb {
       .prepare(
         `SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND status IN ${TERMINAL_STATUSES_SQL} ORDER BY updated_at ASC`,
       )
+      .all() as unknown as ConversationRow[];
+    return rows.map(rowToSummary);
+  }
+
+  listWithWorktrees(): DaemonConversationSummary[] {
+    const rows = this.#db
+      .prepare("SELECT * FROM conversations WHERE worktree_json IS NOT NULL ORDER BY updated_at DESC")
       .all() as unknown as ConversationRow[];
     return rows.map(rowToSummary);
   }
