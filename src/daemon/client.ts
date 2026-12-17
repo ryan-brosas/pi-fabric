@@ -42,14 +42,18 @@ import {
   type DaemonFactoryJobDiffParams,
   type DaemonFactoryJobMergeParams,
   type DaemonFactoryJobsFilter,
+  type DaemonFactoryRetryParams,
+  type DaemonFactoryRetryResult,
   type DaemonFactorySchedule,
   type DaemonFactoryScheduleUpsertParams,
   type DaemonFactoryStatusSnapshot,
   type DaemonGcParams,
   type DaemonGcResult,
   type DaemonListConversationsParams,
+  type DaemonListParkedWorktreesParams,
   type DaemonModelSummary,
   type DaemonOwnerRecord,
+  type DaemonParkedWorktreeSummary,
   type DaemonPaths,
   type DaemonPendingApproval,
   type DaemonRpcEvent,
@@ -624,8 +628,20 @@ export class FabricDaemonClient {
     return this.call("factory.jobs.list", filter);
   }
 
-  factoryRetryJob(id: string): Promise<DaemonFactoryJob> {
-    return this.call("factory.jobs.retry", { id });
+  factoryRetryJob(
+    id: string,
+    options: Omit<DaemonFactoryRetryParams, "id"> = {},
+  ): Promise<DaemonFactoryRetryResult> {
+    return this.call("factory.jobs.retry", {
+      id,
+      ...(options.cascade ? { cascade: true } : {}),
+    });
+  }
+
+  factoryListParkedWorktrees(
+    params: DaemonListParkedWorktreesParams = {},
+  ): Promise<{ worktrees: DaemonParkedWorktreeSummary[] }> {
+    return this.call("factory.parked.list", params);
   }
 
   factoryCancelJob(id: string): Promise<DaemonFactoryJob> {
