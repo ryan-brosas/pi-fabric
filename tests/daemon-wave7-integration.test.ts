@@ -2116,7 +2116,7 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(store.getActor("alpha", repoDir)?.definition.instructions).toBe("two");
   });
 
-  it("18. resolves stale DeadLetterTransient timers after manual retry and suppresses writes after close()", async () => {
+  it("18. supersedes stale DeadLetterTransient timers, guards close()/merged races, and fails closed on incomplete merges", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
@@ -2182,18 +2182,39 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     );
     expect(storeA.retryJob(jobA.id)?.status).toBe("Queued");
 
-    const resolvedState = await waitFor(
+    const supersededState = await waitFor(
       () => {
         const s = storeA.getHealState(`job:${jobA.id}`);
-        return s?.status === "resolved" ? s : undefined;
+        return s?.status === "superseded" ? s : undefined;
       },
       5_000,
-      "stale transient timer resolved",
+      "stale transient timer superseded",
     );
     expect(retriedIds).toEqual([]);
     expect(escalatedCount).toBe(0);
-    expect(resolvedState.deterministicAttempts).toBe(0);
-    expect(resolvedState.lastAction).toBe("AlreadyQueued");
+    expect(supersededState.deterministicAttempts).toBe(0);
+    expect(supersededState.lastAction).toBe("AlreadyQueued");
+
+    // Because manual retry superseded instead of resolving, a subsequent DeadLetter is still healed.
+    storeA.claimNextDueJobs(10, Date.now() + 1_000);
+    storeA.markJobRunning(jobA.id, `job:${jobA.id}:2`);
+    storeA.failJob(jobA.id, "HTTP 503 temporarily unavailable", () => 0, Date.now());
+    healerA.handleEvent({
+      seq: 2,
+      id: "ev-dl-transient-2",
+      topic: "factory.job.dead_letter",
+      source: "engine",
+      jobId: jobA.id,
+      cwd: rootA,
+      payload: { kind: jobA.kind, error: "HTTP 503 temporarily unavailable" },
+      createdAt: Date.now(),
+    });
+    await waitFor(
+      () => (retriedIds.includes(jobA.id) ? true : undefined),
+      5_000,
+      "re-dead-lettered job retried after supersede",
+    );
+    expect(storeA.getHealState(`job:${jobA.id}`)?.deterministicAttempts).toBe(1);
 
     // 18b. In-flight mergeWorktree rejection after close() writes nothing and triggers no unhandledRejection.
     const rootB = makeTempDir("pf-w7-healer-close-guard-");
@@ -2252,6 +2273,112 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(upsertSpy.mock.calls.length).toBe(writesBeforeClose);
     expect(storeB.getHealState("worktree:job:close-1")?.status).not.toBe("failed");
     expect(unhandled).toEqual([]);
+
+    // 18c. Concurrent factory.worktree.merged while raiseDecision is pending wins over late escalation; incomplete merge falls through cleanly.
+    const rootC = makeTempDir("pf-w7-healer-race-merge-");
+    const storeC = await DaemonFactoryStore.open(path.join(rootC, "factory.sqlite"));
+    cleanups.push(() => storeC.close());
+
+    const decisionStoreC = new DecisionStore(
+      new MeshStore(path.join(rootC, ".pi", "fabric", "mesh"), 256 * 1024, 1_000),
+      { id: "healer-c", name: "healer-c", kind: "main" },
+    );
+
+    let markRaiseStarted!: () => void;
+    const raiseStarted = new Promise<void>((resolve) => {
+      markRaiseStarted = resolve;
+    });
+    let releaseRaise!: () => void;
+    const raiseGate = new Promise<void>((resolve) => {
+      releaseRaise = resolve;
+    });
+
+    const healerC = new DaemonFactoryHealer({
+      store: storeC,
+      enabled: true,
+      allowLlmHeal: false,
+      maxDeterministicAttempts: 1,
+      maxLlmAttempts: 1,
+      baseRetryDelayMs: 10,
+      isBreakerOpen: () => false,
+      mergeWorktree: async () => ({
+        merged: false,
+        strategy: "merge",
+        branch: "b",
+        targetBranch: "main",
+        cleanedUp: false,
+      }),
+      retryJob: (jobId) => storeC.retryJob(jobId),
+      enqueueHealJob: (params) => storeC.enqueueJob(params),
+      raiseDecision: async ({ title, body, options }) => {
+        markRaiseStarted();
+        await raiseGate;
+        return decisionStoreC.raise({
+          kind: "question",
+          title,
+          body,
+          ...(options ? { options } : {}),
+        });
+      },
+      emitEvent: () => undefined,
+    });
+    cleanups.push(() => healerC.close());
+
+    healerC.handleEvent({
+      seq: 1,
+      id: "ev-race-conflict",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "race-1",
+      conversationId: "job:race-1",
+      cwd: rootC,
+      payload: { parkReason: "conflicts", conflicts: ["x.txt"] },
+      createdAt: Date.now(),
+    });
+    await raiseStarted;
+
+    // Worktree merges while raiseDecision is still awaiting I/O.
+    healerC.handleEvent({
+      seq: 2,
+      id: "ev-race-merged",
+      topic: "factory.worktree.merged",
+      source: "server",
+      jobId: "race-1",
+      conversationId: "job:race-1",
+      cwd: rootC,
+      payload: {},
+      createdAt: Date.now(),
+    });
+    expect(storeC.getHealState("worktree:job:race-1")?.status).toBe("resolved");
+
+    releaseRaise();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(storeC.getHealState("worktree:job:race-1")?.status).toBe("resolved");
+    expect(storeC.getHealState("worktree:job:race-1")?.lastAction).toBe("Merged");
+
+    // Incomplete { merged: false, parked: false } merge result increments attempts and marks/escalates instead of hanging in "retrying".
+    releaseRaise = () => undefined;
+    healerC.handleEvent({
+      seq: 3,
+      id: "ev-incomplete-merge",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "inc-1",
+      conversationId: "job:inc-1",
+      cwd: rootC,
+      payload: { parkReason: "dirty_parent" },
+      createdAt: Date.now(),
+    });
+    const incEscalated = await waitFor(
+      () => {
+        const s = storeC.getHealState("worktree:job:inc-1");
+        return s?.status === "escalated" ? s : undefined;
+      },
+      5_000,
+      "incomplete merge escalated instead of staying retrying",
+    );
+    expect(incEscalated.deterministicAttempts).toBe(1);
+    expect(incEscalated.lastError).toContain("did not complete or park");
   });
 
   it("19. catches symlink-.. manifest escapes, matches symlinked repo roots, and matches ..foo child dirs", async () => {
@@ -2302,12 +2429,14 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(manifestEscapeSync.error).toMatch(/outside repository root/i);
 
     // 19c. Symlinked watched repo root matches realpath subdirs, and "..foo" child dirs are treated as inside repo.
+    const symlinkTarget = path.join(root, "symlink-target");
     const repoLink = path.join(root, "repo-link");
-    fs.symlinkSync(repoDir, repoLink);
+    fs.mkdirSync(symlinkTarget, { recursive: true });
+    fs.symlinkSync(symlinkTarget, repoLink);
     store.upsertRepo(repoLink, { enabled: true });
 
-    const subDir = path.join(fs.realpathSync(repoDir), "sub");
-    const dotDotFooDir = path.join(repoDir, "..foo");
+    const subDir = path.join(fs.realpathSync(symlinkTarget), "sub");
+    const dotDotFooDir = path.join(symlinkTarget, "..foo");
     fs.mkdirSync(subDir, { recursive: true });
     fs.mkdirSync(dotDotFooDir, { recursive: true });
 
@@ -2315,4 +2444,180 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(store.findEnabledRepoForCwd(dotDotFooDir)?.repoRoot).toBe(path.resolve(repoLink));
     expect(store.findEnabledRepoForCwd(outsideDir)).toBeUndefined();
   });
+
+  it("20. isolates cross-repo actor lookups, rejects symlink-out & non-regular manifests, and preserves policy hardening", async () => {
+    const root = makeTempDir("pf-w7-isolation-policy-");
+    const repoA = path.join(root, "repo-a");
+    const repoB = path.join(root, "repo-b");
+    const repoC = path.join(root, "repo-c");
+    const outsideDir = path.join(root, "outside");
+    const childRepo = path.join(repoA, "nested-child");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.mkdirSync(path.join(repoC, ".pi"), { recursive: true });
+    fs.mkdirSync(path.join(outsideDir, "nested"), { recursive: true });
+    fs.mkdirSync(childRepo, { recursive: true });
+    fs.symlinkSync(path.join(outsideDir, "nested"), path.join(repoA, "escape"));
+
+    const store = await DaemonFactoryStore.open(path.join(root, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    // 20a. Cross-repo actor lookup isolation: same id/name values across repos never hijack or false-collide.
+    const actorInA = store.upsertActor({
+      name: "reviewer",
+      cwd: repoA,
+      definition: { instructions: "A-manual", topics: ["*"] },
+    });
+    const actorInBById = store.upsertActor({
+      id: "reviewer",
+      name: "triage",
+      cwd: repoB,
+      definition: { instructions: "B-explicit-id", topics: ["*"] },
+    });
+    expect(actorInBById.id).toBe("reviewer");
+    expect(store.getActorById(actorInA.id)).toMatchObject({
+      id: actorInA.id,
+      name: "reviewer",
+      cwd: path.resolve(repoA),
+      definition: { instructions: "A-manual" },
+    });
+
+    const actorInBByName = store.upsertActor({
+      name: "reviewer",
+      cwd: repoB,
+      definition: { instructions: "B-manual", topics: ["*"] },
+    });
+    expect(actorInBByName.id).not.toBe(actorInBById.id);
+    expect(store.getActorByName("reviewer", repoB)?.definition.instructions).toBe("B-manual");
+
+    fs.writeFileSync(
+      path.join(repoC, ".pi", "factory.json"),
+      JSON.stringify({
+        version: 1,
+        schedules: [{ slug: "keep-c", kind: "interval", intervalMs: 60_000, prompt: "hi", enabled: false }],
+        actors: [{ slug: "rev-c", name: "reviewer", definition: { instructions: "C-manifest", topics: ["*"] } }],
+      }),
+      "utf8",
+    );
+    const syncC = reconcileRepoManifest(store, repoC);
+    expect(syncC.synced).toBe(true);
+    expect(syncC.actorsUpserted).toBe(1);
+
+    // 20b. Directory at .pi/factory.json fails closed as non-regular file and preserves existing manifest entries.
+    fs.rmSync(path.join(repoC, ".pi", "factory.json"));
+    fs.mkdirSync(path.join(repoC, ".pi", "factory.json"), { recursive: true });
+    const dirSync = reconcileRepoManifest(store, repoC);
+    expect(dirSync.synced).toBe(false);
+    expect(dirSync.error).toMatch(/regular file/i);
+    expect(store.listSchedules().some((s) => s.name === "keep-c")).toBe(true);
+
+    // 20c. Symlink escaping watched repo never matches findEnabledRepoForCwd, and canonical depth beats long parent symlink.
+    const longParentLink = path.join(root, "very-long-parent-repository-symlink-alias-for-precedence-check");
+    fs.symlinkSync(repoA, longParentLink);
+    store.upsertRepo(longParentLink, { enabled: true });
+    store.upsertRepo(childRepo, { enabled: true });
+
+    expect(store.findEnabledRepoForCwd(path.join(repoA, "escape"))).toBeUndefined();
+    const childWorkDir = path.join(childRepo, "sub");
+    fs.mkdirSync(childWorkDir, { recursive: true });
+    expect(store.findEnabledRepoForCwd(childWorkDir)?.repoRoot).toBe(path.resolve(childRepo));
+
+    // 20d. End-to-end #resolveJobPipelinePolicy preserves strict verify hardening and rejects invalid autoMerge.
+    const policyRoot = makeTempDir("pf-w7-policy-e2e-");
+    const agentDir = path.join(policyRoot, "agent");
+    const policyRepo = path.join(policyRoot, "repo");
+    initGitRepo(policyRepo);
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(path.join(policyRepo, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(policyRepo, ".pi", "fabric.json"),
+      JSON.stringify({
+        agents: {
+          codingPipeline: {
+            defaultAutoMerge: true,
+            defaultVerifyCommand: "true",
+            protectTests: "existing",
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const fixture = createOfflineModels((ctx) => {
+      if (ctx.messages.at(-1)?.role === "toolResult") {
+        return fauxAssistantMessage("done");
+      }
+      const promptText = lastMessageText(ctx.messages);
+      const targetFile = promptText.includes("EXISTING_OK")
+        ? "tests/added-existing.test.ts"
+        : "tests/added.test.ts";
+      return fauxAssistantMessage(
+        [
+          fauxToolCall("fabric_exec", {
+            code: `await pi.write({ path: ${JSON.stringify(targetFile)}, content: "// added test\\n" }); return "wrote";`,
+          }),
+        ],
+        { stopReason: "toolUse" },
+      );
+    });
+
+    const h = await startHarness(fixture, { root: policyRoot, initRepo: false });
+    await h.client.factoryReposWatch(policyRepo);
+
+    const invalidMergeJob = await h.client.factoryEnqueueJob({
+      prompt: "invalid autoMerge should fail",
+      cwd: policyRepo,
+      maxAttempts: 1,
+      worktree: true,
+      autoCommit: true,
+      autoMerge: "false" as unknown as boolean,
+    });
+    const deadInvalidMerge = await waitFor(
+      async () => {
+        const j = await h.client.factoryGetJob(invalidMergeJob.id);
+        return j?.status === "DeadLetter" ? j : undefined;
+      },
+      20_000,
+      "invalid autoMerge job DeadLetter",
+    );
+    expect(deadInvalidMerge.error).toMatch(/Invalid autoMerge configuration/i);
+    expect(fs.existsSync(path.join(policyRepo, "tests", "added.test.ts"))).toBe(false);
+
+    const strictJob = await h.client.factoryEnqueueJob({
+      prompt: "STRICT_TEST adding a new test file must be blocked",
+      cwd: policyRepo,
+      maxAttempts: 1,
+      worktree: true,
+      autoCommit: true,
+      verify: { command: "true", protectTests: "strict" },
+    });
+    const deadStrict = await waitFor(
+      async () => {
+        const j = await h.client.factoryGetJob(strictJob.id);
+        return j?.status === "DeadLetter" ? j : undefined;
+      },
+      20_000,
+      "strict verify tamper DeadLetter",
+    );
+    expect(deadStrict.error).toMatch(/oracle tampered:.*tests\/added\.test\.ts/i);
+
+    const existingJob = await h.client.factoryEnqueueJob({
+      prompt: "EXISTING_OK adding a new test file is allowed under existing",
+      cwd: policyRepo,
+      maxAttempts: 1,
+      worktree: true,
+      autoCommit: true,
+      verify: { command: "true" },
+    });
+    const completedExisting = await waitFor(
+      async () => {
+        const j = await h.client.factoryGetJob(existingJob.id);
+        return j?.status === "Completed" ? j : undefined;
+      },
+      20_000,
+      "existing verify policy completion",
+    );
+    expect(completedExisting.mergeOutcome).toBe("merged");
+    expect(fs.existsSync(path.join(policyRepo, "tests", "added-existing.test.ts"))).toBe(true);
+  }, 45_000);
 });

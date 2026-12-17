@@ -354,6 +354,15 @@ const leaseToWorktreeMeta = (lease: WorktreeLease): DaemonConversationWorktreeMe
   ...(lease.ovnfsName ? { ovnfsName: lease.ovnfsName } : {}),
 });
 
+const isVerifySandboxMode = (value: unknown): value is VerifySandboxMode =>
+  value === "off" || value === "auto" || value === "bwrap" || value === "sandbox-exec";
+
+const isVerifyOraclePolicy = (value: unknown): value is VerifyOraclePolicy =>
+  typeof value === "boolean" || value === "existing" || value === "strict";
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
 const sanitizeVerifyInput = (raw: unknown): CodingPipelineVerifyInput | undefined => {
   if (raw === undefined) return undefined;
   if (typeof raw === "boolean" || typeof raw === "string") return raw;
@@ -362,11 +371,33 @@ const sanitizeVerifyInput = (raw: unknown): CodingPipelineVerifyInput | undefine
     if (obj.command !== undefined && typeof obj.command !== "string") {
       throw new Error("verify.command must be a string");
     }
+    if (obj.sandbox !== undefined && !isVerifySandboxMode(obj.sandbox)) {
+      throw new Error(`Invalid verify.sandbox: ${String(obj.sandbox)}`);
+    }
+    if (obj.allowNetwork !== undefined && typeof obj.allowNetwork !== "boolean") {
+      throw new Error("verify.allowNetwork must be a boolean");
+    }
+    if (obj.envAllowlist !== undefined && !isStringArray(obj.envAllowlist)) {
+      throw new Error("verify.envAllowlist must be an array of strings");
+    }
+    if (obj.protectTests !== undefined && !isVerifyOraclePolicy(obj.protectTests)) {
+      throw new Error(`Invalid verify.protectTests: ${String(obj.protectTests)}`);
+    }
+    if (obj.protectedTestPatterns !== undefined && !isStringArray(obj.protectedTestPatterns)) {
+      throw new Error("verify.protectedTestPatterns must be an array of strings");
+    }
     return {
       ...(typeof obj.command === "string" ? { command: obj.command } : {}),
       ...(typeof obj.maxFixRounds === "number" ? { maxFixRounds: obj.maxFixRounds } : {}),
       ...(typeof obj.timeoutMs === "number" ? { timeoutMs: obj.timeoutMs } : {}),
       ...(typeof obj.maxOutputChars === "number" ? { maxOutputChars: obj.maxOutputChars } : {}),
+      ...(obj.sandbox !== undefined ? { sandbox: obj.sandbox } : {}),
+      ...(typeof obj.allowNetwork === "boolean" ? { allowNetwork: obj.allowNetwork } : {}),
+      ...(obj.envAllowlist !== undefined ? { envAllowlist: obj.envAllowlist } : {}),
+      ...(obj.protectTests !== undefined ? { protectTests: obj.protectTests } : {}),
+      ...(obj.protectedTestPatterns !== undefined
+        ? { protectedTestPatterns: obj.protectedTestPatterns }
+        : {}),
     };
   }
   throw new Error("Invalid verify configuration");
@@ -376,12 +407,16 @@ const sanitizeAutoMergeInput = (raw: unknown): CodingPipelineAutoMergeInput | un
   if (raw === undefined || typeof raw === "boolean") return raw;
   if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
     const obj = raw as Record<string, unknown>;
-    const strategy =
-      obj.strategy === "ff-only" || obj.strategy === "merge" || obj.strategy === "squash"
-        ? obj.strategy
-        : undefined;
+    if (
+      obj.strategy !== undefined &&
+      obj.strategy !== "ff-only" &&
+      obj.strategy !== "merge" &&
+      obj.strategy !== "squash"
+    ) {
+      throw new Error(`Invalid autoMerge strategy: ${String(obj.strategy)}`);
+    }
     return {
-      ...(strategy !== undefined ? { strategy } : {}),
+      ...(obj.strategy !== undefined ? { strategy: obj.strategy } : {}),
       ...(typeof obj.cleanup === "boolean" ? { cleanup: obj.cleanup } : {}),
       ...(typeof obj.deleteBranch === "boolean" ? { deleteBranch: obj.deleteBranch } : {}),
       ...(typeof obj.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: obj.parkOnDirtyParent } : {}),
@@ -390,7 +425,7 @@ const sanitizeAutoMergeInput = (raw: unknown): CodingPipelineAutoMergeInput | un
       ...(typeof obj.autoRebase === "boolean" ? { autoRebase: obj.autoRebase } : {}),
     };
   }
-  return undefined;
+  throw new Error("Invalid autoMerge configuration");
 };
 
 const gitToplevel = (cwd: string): Promise<string | undefined> =>

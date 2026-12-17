@@ -31,6 +31,7 @@ const VALID_JOB_KINDS = new Set<DaemonFactoryJobKind>(["prompt", "agent", "actor
 const VALID_SCHEDULE_KINDS = new Set<DaemonFactoryScheduleKind>(["cron", "interval", "once"]);
 const VALID_DELIVERIES = new Set(["mailbox", "steer", "followUp", "nextTurn"]);
 const VALID_RESPONSE_MODES = new Set(["text", "directive"]);
+const PATH_SEP_RE = path.sep === "\\" ? /[\\/]+/ : /\/+/;
 
 function asRecord(value: unknown, label: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -55,11 +56,11 @@ function resolvePathStrict(
   if (path.isAbsolute(inputPath)) {
     const parsed = path.parse(inputPath);
     current = parsed.root;
-    queue = inputPath.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+    queue = inputPath.slice(parsed.root.length).split(PATH_SEP_RE).filter(Boolean);
   } else {
     const resolvedBase = path.resolve(baseDir ?? process.cwd());
     current = resolvePathStrict(resolvedBase, `${label} base`, maxSymlinks);
-    queue = inputPath.split(/[\\/]+/).filter(Boolean);
+    queue = inputPath.split(PATH_SEP_RE).filter(Boolean);
   }
   let symlinkHops = 0;
   let seenMissing = false;
@@ -99,9 +100,9 @@ function resolvePathStrict(
       if (path.isAbsolute(linkTarget)) {
         const targetParsed = path.parse(linkTarget);
         current = targetParsed.root;
-        queue.unshift(...linkTarget.slice(targetParsed.root.length).split(/[\\/]+/).filter(Boolean));
+        queue.unshift(...linkTarget.slice(targetParsed.root.length).split(PATH_SEP_RE).filter(Boolean));
       } else {
-        queue.unshift(...linkTarget.split(/[\\/]+/).filter(Boolean));
+        queue.unshift(...linkTarget.split(PATH_SEP_RE).filter(Boolean));
       }
       seenMissing = false;
       continue;
@@ -566,6 +567,9 @@ export function reconcileRepoManifest(
   let parsed: ParsedManifest;
   let manifestHash: string;
   try {
+    if (!fs.statSync(manifestPath).isFile()) {
+      throw new Error(".pi/factory.json must be a regular file");
+    }
     const rawBytes = fs.readFileSync(manifestPath);
     manifestHash = createHash("sha256").update(rawBytes).digest("hex");
     parsed = parseFactoryManifest(rawBytes.toString("utf8"), resolvedRoot);
@@ -588,7 +592,7 @@ export function reconcileRepoManifest(
   const desiredActorIds = new Set(parsed.actors.map((a) => a.id!));
 
   for (const actor of parsed.actors) {
-    const existing = store.getActor(actor.name, actor.cwd);
+    const existing = store.getActorByName(actor.name, actor.cwd);
     if (existing && existing.id !== actor.id && !existing.id.startsWith(prefix)) {
       const message = `Manifest actor "${actor.name}" in ${actor.cwd} conflicts with existing non-manifest actor (${existing.id})`;
       store.upsertRepo(resolvedRoot, { lastError: message }, now);
@@ -605,45 +609,65 @@ export function reconcileRepoManifest(
   }
 
   let schedulesRemoved = 0;
-  for (const sched of store.listSchedules()) {
-    if (sched.id.startsWith(prefix) && !desiredScheduleIds.has(sched.id)) {
-      if (store.deleteSchedule(sched.id)) schedulesRemoved += 1;
-    }
-  }
-  for (const sched of parsed.schedules) {
-    store.upsertSchedule(sched, now);
-  }
-
-  const desiredOwnerByCwdName = new Map(
-    parsed.actors.map((a) => [`${path.resolve(a.cwd)}\0${a.name}`, a.id!]),
-  );
   let actorsRemoved = 0;
-  for (const actor of store.listActors()) {
-    if (!actor.id.startsWith(prefix)) continue;
-    const removedBecauseUnused = !desiredActorIds.has(actor.id);
-    const desiredOwnerId = desiredOwnerByCwdName.get(`${path.resolve(actor.cwd)}\0${actor.name}`);
-    const collidesWithSwap = desiredOwnerId !== undefined && desiredOwnerId !== actor.id;
-    if (removedBecauseUnused || collidesWithSwap) {
-      const removed = store.deleteActor(actor.id);
-      if (removed) {
-        if (removedBecauseUnused) actorsRemoved += 1;
-        options.onActorRemoved?.(removed.id);
+  const removedActorIds: string[] = [];
+  try {
+    store.runInTransaction(() => {
+      for (const sched of store.listSchedules()) {
+        if (sched.id.startsWith(prefix) && !desiredScheduleIds.has(sched.id)) {
+          if (store.deleteSchedule(sched.id)) schedulesRemoved += 1;
+        }
       }
-    }
-  }
-  for (const actor of parsed.actors) {
-    store.upsertActor(actor, now);
-  }
+      for (const sched of parsed.schedules) {
+        store.upsertSchedule(sched, now);
+      }
 
-  store.upsertRepo(
-    resolvedRoot,
-    {
-      manifestHash,
-      lastSyncedAt: now,
-      lastError: null,
-    },
-    now,
-  );
+      const desiredOwnerByCwdName = new Map(
+        parsed.actors.map((a) => [`${path.resolve(a.cwd)}\0${a.name}`, a.id!]),
+      );
+      for (const actor of store.listActors()) {
+        if (!actor.id.startsWith(prefix)) continue;
+        const removedBecauseUnused = !desiredActorIds.has(actor.id);
+        const desiredOwnerId = desiredOwnerByCwdName.get(`${path.resolve(actor.cwd)}\0${actor.name}`);
+        const collidesWithSwap = desiredOwnerId !== undefined && desiredOwnerId !== actor.id;
+        if (removedBecauseUnused || collidesWithSwap) {
+          const removed = store.deleteActor(actor.id);
+          if (removed) {
+            if (removedBecauseUnused) actorsRemoved += 1;
+            removedActorIds.push(removed.id);
+          }
+        }
+      }
+      for (const actor of parsed.actors) {
+        store.upsertActor(actor, now);
+      }
+
+      store.upsertRepo(
+        resolvedRoot,
+        {
+          manifestHash,
+          lastSyncedAt: now,
+          lastError: null,
+        },
+        now,
+      );
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    store.upsertRepo(resolvedRoot, { lastError: message }, now);
+    return {
+      repoRoot: resolvedRoot,
+      synced: false,
+      schedulesUpserted: 0,
+      schedulesRemoved: 0,
+      actorsUpserted: 0,
+      actorsRemoved: 0,
+      error: message,
+    };
+  }
+  for (const id of removedActorIds) {
+    options.onActorRemoved?.(id);
+  }
 
   return {
     repoRoot: resolvedRoot,

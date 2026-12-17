@@ -271,10 +271,12 @@ export class DaemonFactoryHealer {
         ...verifyCtx,
       };
       void this.#evaluateAndAct(ctx)
+        .catch((err) => this.#recordUnexpectedFailure(ctx, err))
         .then(() =>
-          healTargetKey ? this.#handleFailedHealTarget(healTargetKey, errorSummary, ctx.targetKey) : undefined,
-        )
-        .catch((err) => this.#recordUnexpectedFailure(ctx, err));
+          healTargetKey
+            ? this.#handleFailedHealTarget(healTargetKey, errorSummary, ctx.targetKey).catch(() => undefined)
+            : undefined,
+        );
       return;
     }
 
@@ -303,10 +305,12 @@ export class DaemonFactoryHealer {
         errorSummary,
       };
       void this.#evaluateAndAct(ctx)
+        .catch((err) => this.#recordUnexpectedFailure(ctx, err))
         .then(() =>
-          healTargetKey ? this.#handleFailedHealTarget(healTargetKey, errorSummary, ctx.targetKey) : undefined,
-        )
-        .catch((err) => this.#recordUnexpectedFailure(ctx, err));
+          healTargetKey
+            ? this.#handleFailedHealTarget(healTargetKey, errorSummary, ctx.targetKey).catch(() => undefined)
+            : undefined,
+        );
     }
   }
 
@@ -595,6 +599,7 @@ export class DaemonFactoryHealer {
 
         case "EscalateDecision": {
           const { title, body } = buildEscalationDecision(ctx, detAttempts, llmAttempts);
+          this.#saveContextState(ctx, { ...baseStatePatch, status: "escalating" });
           let record: DecisionRecord;
           try {
             record = await this.#options.raiseDecision({
@@ -612,7 +617,12 @@ export class DaemonFactoryHealer {
             });
             return;
           }
-          if (this.#closed) return;
+          if (
+            this.#closed ||
+            this.#options.store.getHealState(ctx.targetKey)?.status === "resolved"
+          ) {
+            return;
+          }
           this.#saveContextState(ctx, {
             ...baseStatePatch,
             status: "escalated",
@@ -645,8 +655,17 @@ export class DaemonFactoryHealer {
 
       if (ctx.trigger === "DeadLetterTransient" && ctx.jobId) {
         const liveJob = this.#options.store.getJob(ctx.jobId);
-        if (!liveJob || liveJob.status !== "DeadLetter") {
+        if (!liveJob || liveJob.status === "Completed" || liveJob.status === "Cancelled") {
           this.#markHealTargetResolved(ctx.targetKey, liveJob ? `Already${liveJob.status}` : "JobRemoved");
+          return;
+        }
+        if (liveJob.status !== "DeadLetter") {
+          this.#saveContextState(ctx, {
+            deterministicAttempts: current?.deterministicAttempts ?? expectedDet,
+            llmAttempts: nextLlm,
+            status: "superseded",
+            lastAction: `Already${liveJob.status}`,
+          });
           return;
         }
         this.#saveContextState(ctx, {
@@ -716,6 +735,16 @@ export class DaemonFactoryHealer {
             true,
           );
         }
+      } else {
+        const incompleteSummary = "Worktree merge did not complete or park";
+        this.#saveContextState(ctx, {
+          deterministicAttempts: nextDet,
+          llmAttempts: nextLlm,
+          status: "failed",
+          lastAction: "RetryDeterministic",
+          lastError: incompleteSummary,
+        });
+        await this.#evaluateAndAct({ ...ctx, errorSummary: incompleteSummary }, true);
       }
     } catch (error) {
       if (this.#closed) return;

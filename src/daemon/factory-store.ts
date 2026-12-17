@@ -38,10 +38,19 @@ import type {
 } from "./protocol.js";
 
 const canonicalPathOrResolve = (targetPath: string): string => {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return path.resolve(targetPath);
+  const resolved = path.resolve(targetPath);
+  const suffix: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const realBase = fs.realpathSync(cursor);
+      return suffix.length > 0 ? path.join(realBase, ...suffix.reverse()) : realBase;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return resolved;
+      suffix.push(path.basename(cursor));
+      cursor = parent;
+    }
   }
 };
 
@@ -1787,8 +1796,8 @@ export class DaemonFactoryStore {
       : params.definition;
     const cwd = path.resolve(params.cwd);
     const requestedId = params.id?.trim() || undefined;
-    const existingById = requestedId ? this.getActor(requestedId) : undefined;
-    const existingByCwdName = this.getActor(params.name, cwd);
+    const existingById = requestedId ? this.getActorById(requestedId) : undefined;
+    const existingByCwdName = this.getActorByName(params.name, cwd);
     if (requestedId && existingByCwdName && existingByCwdName.id !== requestedId) {
       throw new Error(
         `Factory actor "${params.name}" in ${cwd} already exists with id "${existingByCwdName.id}" (cannot upsert as "${requestedId}")`,
@@ -1829,18 +1838,25 @@ export class DaemonFactoryStore {
         existing?.cursorSeq ?? null,
       );
 
-    return this.getActor(id)!;
+    return this.getActorById(id)!;
+  }
+
+  getActorById(id: string): DaemonFactoryActor | undefined {
+    const byId = this.#db.prepare("SELECT * FROM factory_actors WHERE id = ?").get(id) as ActorRow | undefined;
+    return byId ? rowToActor(byId) : undefined;
+  }
+
+  getActorByName(name: string, cwd: string): DaemonFactoryActor | undefined {
+    const byCwdName = this.#db
+      .prepare("SELECT * FROM factory_actors WHERE cwd = ? AND name = ?")
+      .get(path.resolve(cwd), name) as ActorRow | undefined;
+    return byCwdName ? rowToActor(byCwdName) : undefined;
   }
 
   getActor(idOrName: string, cwd?: string): DaemonFactoryActor | undefined {
-    const byId = this.#db.prepare("SELECT * FROM factory_actors WHERE id = ?").get(idOrName) as ActorRow | undefined;
-    if (byId) return rowToActor(byId);
-    if (cwd) {
-      const byCwdName = this.#db
-        .prepare("SELECT * FROM factory_actors WHERE cwd = ? AND name = ?")
-        .get(path.resolve(cwd), idOrName) as ActorRow | undefined;
-      return byCwdName ? rowToActor(byCwdName) : undefined;
-    }
+    const byId = this.getActorById(idOrName);
+    if (byId) return byId;
+    if (cwd) return this.getActorByName(idOrName, cwd);
     const byName = this.#db
       .prepare("SELECT * FROM factory_actors WHERE name = ? ORDER BY updated_at DESC LIMIT 1")
       .get(idOrName) as ActorRow | undefined;
@@ -2629,20 +2645,17 @@ export class DaemonFactoryStore {
 
   /** Find the deepest enabled watched repository containing `cwd`. */
   findEnabledRepoForCwd(cwd: string): DaemonFactoryRepoRecord | undefined {
-    const resolvedCwd = path.resolve(cwd);
-    const realCwd = canonicalPathOrResolve(resolvedCwd);
-    let matchedRepo: DaemonFactoryRepoRecord | undefined;
+    const realCwd = canonicalPathOrResolve(cwd);
+    let matchedRepo: { record: DaemonFactoryRepoRecord; realRoot: string } | undefined;
     for (const repo of this.listRepos()) {
       if (!repo.enabled) continue;
-      const inside =
-        isPathInsideDir(repo.repoRoot, resolvedCwd) ||
-        isPathInsideDir(canonicalPathOrResolve(repo.repoRoot), realCwd);
-      if (!inside) continue;
-      if (!matchedRepo || repo.repoRoot.length > matchedRepo.repoRoot.length) {
-        matchedRepo = repo;
+      const repoReal = canonicalPathOrResolve(repo.repoRoot);
+      if (!isPathInsideDir(repoReal, realCwd)) continue;
+      if (!matchedRepo || repoReal.length > matchedRepo.realRoot.length) {
+        matchedRepo = { record: repo, realRoot: repoReal };
       }
     }
-    return matchedRepo;
+    return matchedRepo?.record;
   }
 
   deleteRepo(repoRoot: string): boolean {
@@ -2708,7 +2721,7 @@ export class DaemonFactoryStore {
 
   pruneTerminalHealStates(olderThanMs: number, dryRun = false, now = Date.now()): number {
     const cutoff = now - Math.max(0, olderThanMs);
-    const where = "status IN ('resolved', 'escalated', 'suppressed', 'retried') AND updated_at < ?";
+    const where = "status IN ('resolved', 'escalated', 'suppressed', 'retried', 'superseded') AND updated_at < ?";
     if (dryRun) {
       const row = this.#db
         .prepare(`SELECT COUNT(*) AS cnt FROM factory_heal_state WHERE ${where}`)
@@ -2726,6 +2739,10 @@ export class DaemonFactoryStore {
 
   close(): void {
     this.#db.close();
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    return this.#transaction(fn);
   }
 
   #transaction<T>(fn: () => T): T {
