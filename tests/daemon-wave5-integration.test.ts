@@ -231,6 +231,103 @@ describe("Wave 5 daemon integration", () => {
     expect(git(h.repoDir, "branch", "--list", "--contains", staleSha)).toBe("");
   }, 60_000);
 
+  it("rotates to explicit fallbackModels on retry when the job has no primary model", async () => {
+    const seen: string[] = [];
+    const fixture = createModelsFixture({
+      fast: () => {
+        seen.push("offline");
+        throw new Error("default model exploded");
+      },
+      alt: () => {
+        seen.push("backup");
+        return fauxAssistantMessage("recovered-on-fallback");
+      },
+    });
+    const h = await startHarness(fixture);
+    const job = await h.client.factoryEnqueueJob({
+      prompt: "NO_PRIMARY",
+      cwd: h.repoDir,
+      worktree: false,
+      maxAttempts: 3,
+      fallbackModels: ["backup/alt"],
+    });
+    const done = await settled(h, job.id);
+    expect((done.result as { text?: string }).text).toContain("recovered-on-fallback");
+    expect(seen[0]).toBe("offline");
+    expect(seen.at(-1)).toBe("backup");
+  }, 60_000);
+
+  it("fails a modelMatch exact job without a provider/modelId model instead of using the default model", async () => {
+    const seen: string[] = [];
+    const h = await startHarness(
+      createModelsFixture({
+        fast: () => {
+          seen.push("offline");
+          return fauxAssistantMessage("should-not-run");
+        },
+      }),
+    );
+    const noModel = await h.client.factoryEnqueueJob({
+      prompt: "EXACT_NO_MODEL",
+      cwd: h.repoDir,
+      worktree: false,
+      maxAttempts: 1,
+      modelMatch: "exact",
+    });
+    const missing = await h.client.factoryEnqueueJob({
+      prompt: "EXACT_MISSING",
+      cwd: h.repoDir,
+      worktree: false,
+      maxAttempts: 1,
+      modelMatch: "exact",
+      model: "offline/not-listed",
+    });
+    const noModelDead = await settled(h, noModel.id, "DeadLetter");
+    const missingDead = await settled(h, missing.id, "DeadLetter");
+    expect(noModelDead.error).toContain("modelMatch 'exact' requires an explicit provider/modelId model");
+    expect(missingDead.error).toBeDefined();
+    expect(seen).toEqual([]);
+
+    // The shard resolves exact strictly too: no swallowed errors, no default-model fallback.
+    await expect(
+      h.server.createConversation({ id: "exact-missing", cwd: h.repoDir, model: "offline/not-listed", modelMatch: "exact" }),
+    ).rejects.toThrow();
+    await expect(
+      h.server.createConversation({ id: "exact-bare", cwd: h.repoDir, modelMatch: "exact" }),
+    ).rejects.toThrow(/explicit provider\/modelId/);
+    const listed = await h.server.createConversation({
+      id: "exact-listed",
+      cwd: h.repoDir,
+      model: "backup/alt",
+      modelMatch: "exact",
+    });
+    expect(listed.model).toBe("backup/alt");
+  }, 60_000);
+
+  it("still applies config defaults when a runner module fails to preload", async () => {
+    const seen: string[] = [];
+    const fixture = createModelsFixture({
+      fast: () => {
+        seen.push("offline");
+        return fauxAssistantMessage("FAST");
+      },
+      alt: () => {
+        seen.push("backup");
+        return fauxAssistantMessage("ALT");
+      },
+    });
+    const h = await startHarness(fixture, {
+      config: {
+        agents: { runnerModules: ["/nonexistent/pi-fabric-missing-runner.mjs"] },
+        models: { aliases: { smart: ["backup/alt"] } },
+      },
+    });
+    const job = await h.client.factoryEnqueueJob({ prompt: "ALIAS_ME", cwd: h.repoDir, worktree: false, model: "smart" });
+    const done = await settled(h, job.id);
+    expect((done.result as { text?: string }).text).toContain("ALT");
+    expect(seen).toEqual(["backup"]);
+  }, 60_000);
+
   it("records a terminal verify failure observation and injects it into later conversations", async () => {
     const prompts: Array<{ prompt: string; systemPrompt: string }> = [];
     const h = await startHarness(

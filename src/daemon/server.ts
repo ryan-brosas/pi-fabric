@@ -1013,7 +1013,14 @@ export class FabricDaemonServer {
       if (startupConfig) {
         try {
           if (startupConfig.agents.runnerModules?.length) {
-            await loadRunnerModules(startupConfig.agents.runnerModules);
+            // Isolated: a broken runner module must not skip the config-derived defaults below.
+            try {
+              await loadRunnerModules(startupConfig.agents.runnerModules);
+            } catch (error) {
+              process.stderr.write(
+                `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+              );
+            }
           }
           if (
             options.desktopNotifications === undefined &&
@@ -1050,7 +1057,7 @@ export class FabricDaemonServer {
           }
         } catch (error) {
           process.stderr.write(
-            `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+            `[pi-fabric] daemon failed to apply startup config: ${error instanceof Error ? error.message : String(error)}\n`,
           );
         }
       }
@@ -2349,7 +2356,9 @@ export class FabricDaemonServer {
     const selection = await this.#resolveModelSelection(payload);
     const attemptModel = selection.model
       ? pickAttemptModel(selection.model, selection.fallbackModels, job.attempts)
-      : undefined;
+      : job.attempts > 0 && selection.fallbackModels.length > 0
+        ? selection.fallbackModels[Math.min(job.attempts, selection.fallbackModels.length) - 1]
+        : undefined;
     const skillsLaunch = this.#resolveSkillsLaunch(payload.skills, job.cwd);
     const systemPromptParts = [
       typeof payload.systemPrompt === "string" ? payload.systemPrompt.trim() : "",
@@ -2492,6 +2501,9 @@ export class FabricDaemonServer {
       : undefined;
     const selector = typeof input.model === "string" ? input.model.trim() : "";
     const thinking = typeof input.thinking === "string" ? (input.thinking as DaemonCreateConversationParams["thinking"]) : undefined;
+    if (input.modelMatch === "exact" && !selector) {
+      throw new Error("modelMatch 'exact' requires an explicit provider/modelId model");
+    }
     if (!selector) return { ...(thinking ? { thinking } : {}), fallbackModels: explicitFallbacks ?? [] };
     try {
       const available = (await (await this.#ensureShard(0)).listModels()).map((m) => ({
@@ -2513,7 +2525,9 @@ export class FabricDaemonServer {
         ...(selection.thinking ? { thinking: selection.thinking as DaemonCreateConversationParams["thinking"] } : {}),
         fallbackModels: selection.fallbackModels,
       };
-    } catch {
+    } catch (error) {
+      // An exact request must never silently degrade to a pass-through selector.
+      if (input.modelMatch === "exact") throw error;
       return { model: selector, ...(thinking ? { thinking } : {}), fallbackModels: explicitFallbacks ?? [] };
     }
   }

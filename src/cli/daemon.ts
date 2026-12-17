@@ -107,8 +107,8 @@ function daemonUsage(): string {
     "  --at <iso-or-ms>              One-shot trigger ISO timestamp or epoch ms (schedules upsert)",
     "  --prompt <text>               Prompt payload text (schedules upsert)",
     "  --task <text>                 Agent task payload text (schedules upsert)",
-    "  --model <spec>                Model spec for actor (actors upsert)",
-    "  --thinking <level>            Thinking level for actor (actors upsert)",
+    "  --model <spec>                Model spec for actor or job (actors upsert, jobs enqueue)",
+    "  --thinking <level>            Thinking level for actor or job (actors upsert, jobs enqueue)",
     "  --system-prompt <text>        Actor system instructions (actors upsert)",
     "  --topics <csv>                Comma-separated or repeatable actor topics (actors upsert)",
     "  --timeout-ms <ms>             Actor ask timeout in milliseconds (actors ask)",
@@ -628,7 +628,7 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
   const prompt = opts.positionalArgs.slice(1).join(" ").trim();
   if (!prompt) {
     process.stderr.write(
-      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--base-ref <ref>] [--base-job <jobId>] [--no-chain-worktree] [--worktree|--no-worktree] [--auto-merge [--auto-rebase|--no-auto-rebase]] [--fallback-model <m>]... [--skill <name>]... [--json]\n",
+      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--base-ref <ref>] [--base-job <jobId>] [--no-chain-worktree] [--worktree|--no-worktree] [--auto-merge [--auto-rebase|--no-auto-rebase]] [--model <m>] [--thinking <t>] [--fallback-model <m>]... [--skill <name>]... [--json]\n",
     );
     return 2;
   }
@@ -650,6 +650,8 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
       ...(opts.autoMerge
         ? { autoMerge: opts.autoRebase !== undefined ? { autoRebase: opts.autoRebase } : true }
         : {}),
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.thinking ? { thinking: opts.thinking } : {}),
       ...(opts.fallbackModels.length > 0 ? { fallbackModels: opts.fallbackModels } : {}),
       ...(opts.skills.length > 0 ? { skills: opts.skills } : {}),
     });

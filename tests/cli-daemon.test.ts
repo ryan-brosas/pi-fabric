@@ -1359,6 +1359,7 @@ describe("daemon CLI chaining, rebase, failover and skill flags", () => {
       "jobs", "enqueue", "do it",
       "--base-ref", "origin/main", "--base-job", "job-0", "--no-chain-worktree",
       "--worktree", "--auto-merge", "--no-auto-rebase",
+      "--model", "anthropic/claude-x", "--thinking", "high",
       "--fallback-model", "a/b", "--fallback-model", "c/d",
       "--skill", "s1", "--skill", "s2", "--json",
     ]);
@@ -1371,6 +1372,8 @@ describe("daemon CLI chaining, rebase, failover and skill flags", () => {
         chainWorktree: false,
         worktree: true,
         autoMerge: { autoRebase: false },
+        model: "anthropic/claude-x",
+        thinking: "high",
         fallbackModels: ["a/b", "c/d"],
         skills: ["s1", "s2"],
       }),
@@ -1381,7 +1384,7 @@ describe("daemon CLI chaining, rebase, failover and skill flags", () => {
     const client = mockClient();
     await runDaemonCli(["jobs", "enqueue", "plain", "--json"]);
     const plain = (client.factoryEnqueueJob.mock.calls[0] as unknown[])[0] as Record<string, unknown>;
-    for (const key of ["baseRef", "baseJobId", "chainWorktree", "worktree", "autoMerge", "fallbackModels", "skills"]) {
+    for (const key of ["baseRef", "baseJobId", "chainWorktree", "worktree", "autoMerge", "model", "thinking", "fallbackModels", "skills"]) {
       expect(plain).not.toHaveProperty(key);
     }
     await runDaemonCli(["jobs", "enqueue", "x", "--auto-merge", "--no-worktree", "--json"]);

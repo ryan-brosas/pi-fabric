@@ -1334,6 +1334,18 @@ export class DaemonShard {
 
   #resolveModelRef(model?: string, provider?: string, modelMatch?: "exact" | "fallback"): ModelRef | undefined {
     const selector = model?.trim();
+    if (modelMatch === "exact") {
+      // Strict: no alias, near-miss or default fallback, and no swallowed resolution errors.
+      if (!selector) throw new Error("modelMatch 'exact' requires an explicit provider/modelId model");
+      const strictSelector = provider?.trim() && !selector.includes("/") ? `${provider.trim()}/${selector}` : selector;
+      const selection = resolveDaemonModelSelection({
+        selector: strictSelector,
+        modelMatch: "exact",
+        aliases: this.#modelAliases,
+        available: this.#listModels().map((m) => ({ provider: m.provider, id: m.id, name: m.name })),
+      });
+      return parseModelRef(selection.model);
+    }
     const aliasKeys = Object.keys(this.#modelAliases);
     if (selector && aliasKeys.length > 0 && aliasKeys.some((key) => key.toLowerCase() === selector.toLowerCase())) {
       try {

@@ -381,7 +381,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         backend: "pi-fabric-daemon",
         // Persistent actors reuse one durable conversation across activations!
         conversationId: context.actorId ? `actor:${context.actorId}` : context.id,
-        requestId: context.id,
+        // Relaunches (failover) carry a fresh idempotencyKey; reusing context.id would dedupe and skip the fallback run.
+        requestId: context.idempotencyKey ?? context.id,
         ...(context.actorId ? { actorId: context.actorId } : {}),
       };
     },
@@ -427,7 +428,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       const submitted = await client.submit({
         conversationId: locator.conversationId,
         content,
-        requestId: locator.requestId,
+        requestId: context.idempotencyKey ?? locator.requestId,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(context.verify !== undefined ? { verify: context.verify } : {}),
       });

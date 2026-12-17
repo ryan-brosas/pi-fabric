@@ -11,6 +11,7 @@ import {
   resolveDaemonChildSkills,
   resolveDaemonModelSelection,
 } from "../src/daemon/model-failover.js";
+import { createSharedDaemonHostedRunner } from "../src/daemon/hosted-runner.js";
 import { createDaemonCodingExtensions, createDaemonEditTool } from "../src/daemon/tools.js";
 
 const tempDirs: string[] = [];
@@ -282,5 +283,49 @@ describe("daemon child skills", () => {
     })!;
     expect(launch.preload).toContain("ALPHA BODY");
     expect(warnings).toHaveLength(1);
+  });
+});
+
+describe("shared daemon hosted runner failover request id", () => {
+  const fakeClient = () => {
+    const submits: Array<{ requestId?: string }> = [];
+    const client = {
+      closed: false,
+      createConversation: async () => ({}),
+      watch: async () => ({ stop: async () => undefined }),
+      submit: async (params: { requestId?: string }) => {
+        submits.push(params);
+        return { submissionId: submits.length };
+      },
+      close: () => undefined,
+    };
+    return { client, submits };
+  };
+  const baseContext = {
+    id: "run-1",
+    idempotencyKey: "run-1",
+    name: "child",
+    task: "do it",
+    cwd: process.cwd(),
+    tools: [] as string[],
+    lineage: {},
+  } as never;
+  const reporter = { usage: () => undefined, finish: () => undefined, fail: () => undefined, update: () => undefined } as never;
+
+  it("uses the attempt idempotencyKey as the daemon requestId in prepare and start", async () => {
+    const { client, submits } = fakeClient();
+    const runner = createSharedDaemonHostedRunner({ client: client as never });
+    const first = runner.prepare(baseContext) as { requestId: string };
+    expect(first.requestId).toBe("run-1");
+    const relaunch = { ...(baseContext as object), idempotencyKey: "run-1:attempt-2" } as never;
+    const locator = runner.prepare(relaunch) as { requestId: string; conversationId: string };
+    expect(locator.requestId).toBe("run-1:attempt-2");
+    expect(locator.conversationId).toBe("run-1");
+    await runner.start(locator, relaunch, reporter);
+    expect(submits.map((s) => s.requestId)).toEqual(["run-1:attempt-2"]);
+    // A stale locator written before the fix still submits under the attempt key.
+    await runner.start({ ...locator, requestId: "run-1" }, relaunch, reporter);
+    expect(submits[1]?.requestId).toBe("run-1:attempt-2");
+    runner.close();
   });
 });

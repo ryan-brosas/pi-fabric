@@ -1697,13 +1697,14 @@ export class AgentsProvider implements FabricProvider {
         // Daemon jobs run on the pi-durable runner, so resolve against the Pi registry:
         // aliases, alias thinking and failover targets reach the queue already resolved.
         const resolved =
-          typeof args.model === "string" && args.model.trim()
+          args.modelMatch !== undefined || (typeof args.model === "string" && args.model.trim())
             ? this.#resolvePiModelArgs(
                 {
                   model: args.model,
                   ...(args.thinking !== undefined ? { thinking: args.thinking } : {}),
                   ...(Array.isArray(args.fallbackModels) ? { fallbackModels: args.fallbackModels } : {}),
-                  ...(args.modelMatch === "exact" ? { modelMatch: "exact" } : {}),
+                  // Forwarded verbatim so an invalid mode is rejected, not silently dropped.
+                  ...(args.modelMatch !== undefined ? { modelMatch: args.modelMatch } : {}),
                 },
                 context,
                 "pi-durable",
