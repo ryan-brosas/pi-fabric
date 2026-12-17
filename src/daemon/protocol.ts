@@ -21,8 +21,6 @@ export const DAEMON_OWNER_FORMAT = 1 as const;
 export const DAEMON_STATE_SCHEMA_VERSION = "v1" as const;
 export const DAEMON_ENV_RUNTIME_DIR = "PI_FABRIC_DAEMON_DIR";
 export const DAEMON_ENV_STATE_DIR = "PI_FABRIC_DAEMON_STATE_DIR";
-export const DAEMON_ENV_SHARDS = "PI_FABRIC_DAEMON_SHARDS";
-export const DAEMON_ENV_IDLE_MS = "PI_FABRIC_DAEMON_IDLE_MS";
 export const DAEMON_ENV_SHARED = "PI_FABRIC_SHARED_DAEMON";
 
 export const DEFAULT_DAEMON_MAX_SHARDS = 8;
@@ -193,6 +191,100 @@ export interface DaemonFactoryJob {
   cwd: string;
   costUsd?: number;
   triggerSource?: string;
+  /** Crash-resume checkpoint for coding pipeline jobs. Cleared on settle, retry, and cancel. */
+  checkpoint?: DaemonFactoryJobCheckpoint;
+}
+
+export type CodingPipelineCheckpointStage =
+  | "worktree_ready"
+  | "initial_turn_done"
+  | "verify_repair"
+  | "committed"
+  | "merged";
+
+export interface DaemonFactoryJobCheckpoint {
+  version: 1;
+  /** True once a daemon restart recovered this job and a resume is allowed. */
+  resumable: boolean;
+  attempt: number;
+  stage: CodingPipelineCheckpointStage;
+  conversationId: string;
+  worktree?: DaemonConversationWorktreeMeta;
+  worktreeSetupDone?: boolean;
+  /** JSON-safe serialized oracle baseline snapshot captured before the first turn. */
+  oracleBaseline?: unknown;
+  firstTurn?: { text?: string; usage?: AgentUsage };
+  totalUsage?: AgentUsage;
+  verify?: {
+    phase: string;
+    fixRounds: number;
+    attempts: unknown[];
+    tamperedFiles?: string[];
+    oracleTampered?: boolean;
+    activeRepairRound?: number;
+    repairTurnDoneRound?: number;
+  };
+  commit?: CodingPipelineSettlement["commit"];
+  merge?: CodingPipelineSettlement["merge"];
+  recoveredAt?: number;
+  updatedAt: number;
+}
+
+export interface DaemonFactoryEvent {
+  seq: number;
+  id: string;
+  topic: string;
+  source: string;
+  scopeKey?: string;
+  jobId?: string;
+  conversationId?: string;
+  cwd?: string;
+  /** Actor whose turn caused this event. Used by loop guards. */
+  originActorId?: string;
+  /** Number of actor-to-actor hops already taken. Capped by the engine. */
+  hopDepth?: number;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface DaemonFactoryEventsFilter {
+  afterSeq?: number;
+  topic?: string;
+  limit?: number;
+}
+
+export interface DaemonFactoryEventWatchParams {
+  topics?: string[];
+  afterSeq?: number;
+}
+
+export interface DaemonFactoryDecisionSummary {
+  id: string;
+  title: string;
+  status: string;
+  createdAt?: number;
+  options?: Array<{ id: string; label: string }>;
+  question?: string;
+  cwd?: string;
+}
+
+export interface DaemonFactoryDecisionListParams {
+  cwd?: string;
+  status?: string;
+  limit?: number;
+}
+
+export interface DaemonFactoryDecisionAnswerParams {
+  cwd?: string;
+  id: string;
+  answer: string;
+  note?: string;
+}
+
+export interface DaemonFactoryDecisionCancelParams {
+  cwd?: string;
+  id: string;
+  reason?: string;
 }
 
 export interface DaemonFactoryEnqueueParams {
@@ -346,6 +438,8 @@ export interface DaemonFactoryActor {
   updatedAt: number;
   cursorOffset: number;
   cursorSeq?: number;
+  /** Highest factory event seq already considered for this actor. */
+  factoryCursorSeq?: number;
 }
 
 export interface DaemonFactoryActorUpsertParams {
@@ -729,7 +823,8 @@ export interface DaemonRpcEvent {
     | { kind: "ui_effect"; conversationId: string; effect: DaemonUiEffect }
     | { kind: "ui_state"; conversationId: string; state: DaemonUiStateSnapshot }
     | { kind: "ui_prompt_request"; prompt: DaemonUiPromptRequest }
-    | { kind: "ui_prompt_cancelled"; conversationId: string; requestId: string };
+    | { kind: "ui_prompt_cancelled"; conversationId: string; requestId: string }
+    | { kind: "factory_event"; event: DaemonFactoryEvent };
 }
 
 export type DaemonWireMessage = DaemonRpcRequest | DaemonRpcResponse | DaemonRpcEvent;
