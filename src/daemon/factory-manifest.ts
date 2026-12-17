@@ -44,14 +44,58 @@ function repoHashPrefix(repoRoot: string): string {
   return `manifest:${hash}:`;
 }
 
-function nearestExistingDir(targetPath: string): string | undefined {
-  let current = targetPath;
-  while (true) {
-    if (fs.existsSync(current)) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return undefined;
-    current = parent;
+function resolvePathStrict(inputPath: string, label: string, maxSymlinks = 32): string {
+  const resolved = path.resolve(inputPath);
+  const parsed = path.parse(resolved);
+  const queue = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  let symlinkHops = 0;
+  let seenMissing = false;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === ".") continue;
+    if (seg === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+    const next = path.join(current, seg);
+    if (seenMissing) {
+      current = next;
+      continue;
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        seenMissing = true;
+        current = next;
+        continue;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${label} cannot be resolved safely (${next}): ${message}`);
+    }
+    if (stat.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > maxSymlinks) {
+        throw new Error(`${label} exceeded symlink resolution limit (${maxSymlinks}): ${inputPath}`);
+      }
+      const linkTarget = fs.readlinkSync(next);
+      const resolvedTarget = path.isAbsolute(linkTarget)
+        ? path.resolve(linkTarget)
+        : path.resolve(current, linkTarget);
+      const targetParsed = path.parse(resolvedTarget);
+      const targetSegs = resolvedTarget.slice(targetParsed.root.length).split(path.sep).filter(Boolean);
+      current = targetParsed.root;
+      queue.unshift(...targetSegs);
+      seenMissing = false;
+      continue;
+    }
+    current = next;
   }
+  return current;
 }
 
 function assertContainedPath(repoRoot: string, rawPath: string, label: string): string {
@@ -61,21 +105,11 @@ function assertContainedPath(repoRoot: string, rawPath: string, label: string): 
   if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(`${label} escapes repository root (${resolvedRepo}): ${rawPath}`);
   }
-  const existingRepo = nearestExistingDir(resolvedRepo);
-  const existingCandidate = nearestExistingDir(candidate);
-  if (existingRepo && existingCandidate) {
-    try {
-      const realRepo = fs.realpathSync(existingRepo);
-      const realCandidate = fs.realpathSync(existingCandidate);
-      const realRel = path.relative(realRepo, realCandidate);
-      if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
-        throw new Error(`${label} resolves outside repository root (${resolvedRepo}): ${rawPath}`);
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message.includes("outside repository root")) {
-        throw error;
-      }
-    }
+  const realRepo = resolvePathStrict(resolvedRepo, `${label} repository root`);
+  const realCandidate = resolvePathStrict(candidate, label);
+  const realRel = path.relative(realRepo, realCandidate);
+  if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+    throw new Error(`${label} resolves outside repository root (${resolvedRepo}): ${rawPath}`);
   }
   return candidate;
 }
@@ -444,7 +478,32 @@ export function reconcileRepoManifest(
   const now = options.now ?? Date.now();
   const manifestPath = path.join(resolvedRoot, MANIFEST_REL_PATH);
 
-  if (!fs.existsSync(manifestPath)) {
+  try {
+    assertContainedPath(resolvedRoot, MANIFEST_REL_PATH, ".pi/factory.json");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    store.upsertRepo(resolvedRoot, { lastError: message }, now);
+    return {
+      repoRoot: resolvedRoot,
+      synced: false,
+      schedulesUpserted: 0,
+      schedulesRemoved: 0,
+      actorsUpserted: 0,
+      actorsRemoved: 0,
+      error: message,
+    };
+  }
+
+  let manifestMissing = false;
+  try {
+    fs.lstatSync(manifestPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      manifestMissing = true;
+    }
+  }
+
+  if (manifestMissing) {
     const removed = removeRepoManifestEntries(
       store,
       resolvedRoot,

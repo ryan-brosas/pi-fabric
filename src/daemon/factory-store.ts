@@ -821,7 +821,8 @@ export class DaemonFactoryStore {
     const maxAttempts = Math.max(1, Math.min(20, Math.trunc(params.maxAttempts ?? 3)));
     const nextRunAt = typeof params.runAt === "number" && Number.isFinite(params.runAt) ? Math.trunc(params.runAt) : now;
     const cwd = path.resolve(params.cwd ?? process.cwd());
-    const repoRoot = path.resolve(params.repoRoot ?? cwd);
+    const rawRepoRoot = path.resolve(params.repoRoot ?? cwd);
+    const repoRoot = this.findEnabledRepoForCwd(rawRepoRoot)?.repoRoot ?? rawRepoRoot;
     const triggerSource =
       typeof params.triggerSource === "string" && params.triggerSource.trim()
         ? params.triggerSource.trim()
@@ -2604,6 +2605,22 @@ export class DaemonFactoryStore {
       .prepare("SELECT * FROM factory_repos ORDER BY updated_at DESC, repo_root ASC")
       .all() as unknown as RepoRow[];
     return rows.map(rowToRepo);
+  }
+
+  /** Find the deepest enabled watched repository containing `cwd`. */
+  findEnabledRepoForCwd(cwd: string): DaemonFactoryRepoRecord | undefined {
+    const resolvedCwd = path.resolve(cwd);
+    let matchedRepo: DaemonFactoryRepoRecord | undefined;
+    for (const repo of this.listRepos()) {
+      if (!repo.enabled) continue;
+      const rel = path.relative(repo.repoRoot, resolvedCwd);
+      const inside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+      if (!inside) continue;
+      if (!matchedRepo || repo.repoRoot.length > matchedRepo.repoRoot.length) {
+        matchedRepo = repo;
+      }
+    }
+    return matchedRepo;
   }
 
   deleteRepo(repoRoot: string): boolean {

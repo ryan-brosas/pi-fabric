@@ -78,9 +78,12 @@ export function readLogTail(
     if (totalRead <= 0) return "";
     let text = buffer.toString("utf8", 0, totalRead);
     if (offset > 0) {
-      // Discard the partial leading line when reading mid-file.
-      const firstNewline = text.indexOf("\n");
-      text = firstNewline >= 0 ? text.slice(firstNewline + 1) : "";
+      // Discard the partial leading line when reading mid-file, unless all bytes belong to one line.
+      const trimmedEnd = text.endsWith("\n") ? text.slice(0, -1) : text;
+      const firstNewline = trimmedEnd.indexOf("\n");
+      if (firstNewline >= 0) {
+        text = text.slice(firstNewline + 1);
+      }
     }
     if (!text) return "";
     const lines = text.split("\n");

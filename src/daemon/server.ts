@@ -230,6 +230,10 @@ export interface DaemonServerOptions {
   factoryAutoReloadOnBuildChange?: boolean;
   /** Poll interval in ms when factoryAutoReloadOnBuildChange is enabled. */
   factoryBuildWatchIntervalMs?: number;
+  /** Override disk paths watched by factoryAutoReloadOnBuildChange (primarily for tests). */
+  factoryBuildWatchPaths?: readonly string[];
+  /** Maximum time in ms daemon.reload waits for active jobs/pipelines to drain (default 5000). */
+  factoryReloadDrainTimeoutMs?: number;
   /** Enable built-in factory self-healer. */
   factoryHealerEnabled?: boolean;
   /** Max zero-LLM deterministic heal retries before escalating/LLM-healing. */
@@ -391,6 +395,44 @@ const stripUntrustedConversationFields = <T extends Record<string, unknown>>(par
   if (!Object.hasOwn(params, "bashSandbox")) return params;
   const { bashSandbox: _ignored, ...rest } = params;
   return rest as T;
+};
+
+const INTERNAL_HEALER_PAYLOAD_KEYS = new Set([
+  "origin",
+  "healDepth",
+  "healTargetKey",
+  "healTargetConversationId",
+  "triggerSource",
+]);
+
+const stripInternalHealerKeys = (obj: Record<string, unknown>): Record<string, unknown> => {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (!INTERNAL_HEALER_PAYLOAD_KEYS.has(key)) cleaned[key] = value;
+  }
+  return cleaned;
+};
+
+const sanitizeExternalScheduleParams = (
+  rawParams: DaemonFactoryScheduleUpsertParams,
+): DaemonFactoryScheduleUpsertParams => {
+  const payload = rawParams.payload;
+  const cleanPayload =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? stripInternalHealerKeys(payload)
+      : payload;
+  return {
+    ...(stripInternalHealerKeys(rawParams as unknown as Record<string, unknown>) as unknown as DaemonFactoryScheduleUpsertParams),
+    ...(cleanPayload !== undefined ? { payload: cleanPayload } : {}),
+  };
+};
+
+const statSizeOrZero = (filePath: string): number => {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
 };
 
 const extractRpcMergeOptions = (
@@ -1104,9 +1146,11 @@ export class FabricDaemonServer {
   readonly #autoGcLogMaxBytes: number;
   readonly #autoReloadOnBuildChange: boolean;
   readonly #buildWatchIntervalMs: number;
-  #buildWatchFile: string | undefined;
-  #buildWatchInitialMtimeMs: number | undefined;
+  readonly #buildWatchPaths: readonly string[] | undefined;
+  readonly #reloadDrainTimeoutMs: number;
+  readonly #buildWatchMtimes = new Map<string, number | undefined>();
   #buildWatchTimer: NodeJS.Timeout | undefined;
+  #reloadDrainTimer: NodeJS.Timeout | undefined;
   #reloadInProgress = false;
   readonly #projectPipelineCache = new Map<
     string,
@@ -1200,6 +1244,12 @@ export class FabricDaemonServer {
       false;
     this.#buildWatchIntervalMs =
       parseNonNegInt(options.factoryBuildWatchIntervalMs) ?? 15_000;
+    this.#buildWatchPaths =
+      options.factoryBuildWatchPaths && options.factoryBuildWatchPaths.length > 0
+        ? options.factoryBuildWatchPaths.map((p) => path.resolve(p))
+        : undefined;
+    this.#reloadDrainTimeoutMs =
+      parseNonNegInt(options.factoryReloadDrainTimeoutMs) ?? 5_000;
     const healerEnabled =
       options.factoryHealerEnabled ??
       factoryConfig?.healerEnabled ??
@@ -1318,6 +1368,7 @@ export class FabricDaemonServer {
       maxRssBytes: maxRssMb > 0 ? maxRssMb * 1024 * 1024 : 0,
       measureRssBytes: () => this.#measureTotalRssBytes(),
       isClosing: () => this.#closing,
+      isClaimPaused: () => this.#reloadInProgress,
       onRssBackpressureChanged: (event) => {
         const rssMb = (event.rssBytes / (1024 * 1024)).toFixed(1);
         const limitMb = (event.limitBytes / (1024 * 1024)).toFixed(1);
@@ -1400,6 +1451,9 @@ export class FabricDaemonServer {
                       maxFixRounds: verifyCfg.maxFixRounds,
                       timeoutMs: verifyCfg.timeoutMs,
                       maxOutputChars: verifyCfg.maxOutputChars,
+                      sandbox: verifyCfg.sandbox,
+                      allowNetwork: verifyCfg.allowNetwork,
+                      ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
                     },
                     onlyWhenBaseMoved: true,
                   }
@@ -1422,6 +1476,10 @@ export class FabricDaemonServer {
           body,
           ...(decOpts ? { options: decOpts } : {}),
         });
+      },
+      resolveWorktreeBranch: (conversationId) => this.#indexDb.get(conversationId)?.worktree?.branch,
+      cleanupSupersededWorktree: async (conversationId) => {
+        await this.cleanupConversationWorktree(conversationId, false);
       },
       emitEvent: (input) => this.#factoryEngine.emitExternalEvent(input),
     });
@@ -1703,17 +1761,7 @@ export class FabricDaemonServer {
 
   #resolveCodingPipelineDefaultsForCwd(cwd?: string): DaemonCodingPipelineDefaults {
     if (!cwd || !cwd.trim()) return this.#codingPipelineDefaults;
-    const resolvedCwd = path.resolve(cwd);
-    let matchedRepo: DaemonFactoryRepoRecord | undefined;
-    for (const repo of this.#factoryStore.listRepos()) {
-      if (!repo.enabled) continue;
-      const rel = path.relative(repo.repoRoot, resolvedCwd);
-      const inside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-      if (!inside) continue;
-      if (!matchedRepo || repo.repoRoot.length > matchedRepo.repoRoot.length) {
-        matchedRepo = repo;
-      }
-    }
+    const matchedRepo = this.#factoryStore.findEnabledRepoForCwd(cwd);
     if (!matchedRepo) return this.#codingPipelineDefaults;
 
     const manifestPath = path.join(matchedRepo.repoRoot, ".pi", "fabric.json");
@@ -1766,14 +1814,23 @@ export class FabricDaemonServer {
 
   #startBuildWatch(): void {
     if (this.#buildWatchTimer || this.#closing) return;
-    const target = resolveDaemonEntry("bootstrap", import.meta.url);
-    this.#buildWatchFile = target;
-    try {
-      this.#buildWatchInitialMtimeMs = fs.statSync(target).mtimeMs;
-    } catch {
-      this.#buildWatchInitialMtimeMs = undefined;
+    const candidates = this.#buildWatchPaths ?? [
+      resolveDaemonEntry("bootstrap", import.meta.url),
+      fileURLToPath(import.meta.url),
+    ];
+    this.#buildWatchMtimes.clear();
+    for (const candidate of candidates) {
+      const resolved = path.resolve(candidate);
+      if (this.#buildWatchMtimes.has(resolved)) continue;
+      let mtimeMs: number | undefined;
+      try {
+        mtimeMs = fs.statSync(resolved).mtimeMs;
+      } catch {
+        mtimeMs = undefined;
+      }
+      this.#buildWatchMtimes.set(resolved, mtimeMs);
     }
-    const intervalMs = Math.max(200, this.#buildWatchIntervalMs);
+    const intervalMs = Math.max(50, this.#buildWatchIntervalMs);
     this.#buildWatchTimer = setInterval(() => {
       void this.#checkBuildChanged();
     }, intervalMs);
@@ -1781,18 +1838,25 @@ export class FabricDaemonServer {
   }
 
   async #checkBuildChanged(): Promise<void> {
-    if (this.#closing || this.#reloadInProgress || !this.#buildWatchFile) return;
-    let currentMtime: number;
-    try {
-      currentMtime = fs.statSync(this.#buildWatchFile).mtimeMs;
-    } catch {
-      return;
+    if (this.#closing || this.#reloadInProgress || this.#buildWatchMtimes.size === 0) return;
+    let changed = false;
+    for (const [watchPath, initialMtime] of this.#buildWatchMtimes) {
+      let currentMtime: number;
+      try {
+        currentMtime = fs.statSync(watchPath).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (initialMtime === undefined) {
+        this.#buildWatchMtimes.set(watchPath, currentMtime);
+        continue;
+      }
+      if (currentMtime !== initialMtime) {
+        changed = true;
+        break;
+      }
     }
-    if (this.#buildWatchInitialMtimeMs === undefined) {
-      this.#buildWatchInitialMtimeMs = currentMtime;
-      return;
-    }
-    if (currentMtime === this.#buildWatchInitialMtimeMs) return;
+    if (!changed) return;
     const engineStatus = this.#factoryEngine.status();
     if (
       engineStatus.activeJobs > 0 ||
@@ -1807,7 +1871,9 @@ export class FabricDaemonServer {
   }
 
   requestReload(): DaemonReloadResult {
-    const drainedJobs = this.#factoryEngine.status().activeJobs + this.#pipelineActive.size;
+    const activeCount = (): number =>
+      this.#factoryEngine.status().activeJobs + this.#pipelineActive.size;
+    const drainedJobs = activeCount();
     if (this.#reloadInProgress || this.#closing) {
       return {
         reloading: true,
@@ -1816,13 +1882,36 @@ export class FabricDaemonServer {
       };
     }
     this.#reloadInProgress = true;
-    setImmediate(() => {
+    const finishReload = (): void => {
+      if (this.#reloadDrainTimer) {
+        clearInterval(this.#reloadDrainTimer);
+        this.#reloadDrainTimer = undefined;
+      }
+      if (this.#closing) return;
       void this.close()
         .catch(() => undefined)
         .finally(() => {
           this.#options.onReloadRequested?.(DAEMON_RELOAD_EXIT_CODE);
         });
-    });
+    };
+    if (drainedJobs === 0 || this.#reloadDrainTimeoutMs <= 0) {
+      setImmediate(finishReload);
+    } else {
+      const deadline = Date.now() + this.#reloadDrainTimeoutMs;
+      this.#reloadDrainTimer = setInterval(() => {
+        if (this.#closing) {
+          if (this.#reloadDrainTimer) {
+            clearInterval(this.#reloadDrainTimer);
+            this.#reloadDrainTimer = undefined;
+          }
+          return;
+        }
+        if (activeCount() === 0 || Date.now() >= deadline) {
+          finishReload();
+        }
+      }, 50);
+      this.#reloadDrainTimer.unref();
+    }
     return {
       reloading: true,
       exitCode: DAEMON_RELOAD_EXIT_CODE,
@@ -2140,7 +2229,8 @@ export class FabricDaemonServer {
       factoryCancelJob: async (id) => this.#factoryEngine.cancelJob(id),
       factoryDiffJob: async (id, options) => this.factoryDiffJob(id, options),
       factoryMergeJob: async (id, options) => this.factoryMergeJob(id, options),
-      factoryUpsertSchedule: async (params) => this.#factoryEngine.upsertSchedule(params),
+      factoryUpsertSchedule: async (params) =>
+        this.#factoryEngine.upsertSchedule(sanitizeExternalScheduleParams(params)),
       factoryListSchedules: async () => this.#factoryEngine.listSchedules(),
       factoryDeleteSchedule: async (id) => ({ deleted: this.#factoryEngine.deleteSchedule(id) }),
       factoryUpsertActor: async (params) => this.#factoryEngine.upsertActor(params),
@@ -3984,25 +4074,17 @@ export class FabricDaemonServer {
         ? await this.#pruneStaleMergeTrials().catch(() => 0)
         : 0;
 
-    const walCheckpointed =
-      !dryRun && !this.#closing && params.checkpointWal === true
-        ? this.#indexDb.checkpointWal() && this.#factoryStore.checkpointWal()
-        : false;
+    let walCheckpointed = false;
+    if (!dryRun && !this.#closing && params.checkpointWal === true) {
+      const indexOk = this.#indexDb.checkpointWal();
+      const factoryOk = this.#factoryStore.checkpointWal();
+      walCheckpointed = indexOk && factoryOk;
+    }
 
     let logRotated = false;
     if (params.rotateLog === true && this.#autoGcLogMaxBytes > 0) {
-      let beforeLogBytes = 0;
-      let beforeBackupBytes = 0;
-      try {
-        beforeLogBytes = fs.statSync(this.paths.logPath).size;
-      } catch {
-        beforeLogBytes = 0;
-      }
-      try {
-        beforeBackupBytes = fs.statSync(`${this.paths.logPath}.1`).size;
-      } catch {
-        beforeBackupBytes = 0;
-      }
+      const beforeLogBytes = statSizeOrZero(this.paths.logPath);
+      const beforeBackupBytes = statSizeOrZero(`${this.paths.logPath}.1`);
       if (dryRun) {
         if (beforeLogBytes >= this.#autoGcLogMaxBytes) {
           logRotated = true;
@@ -4010,18 +4092,8 @@ export class FabricDaemonServer {
         }
       } else if (rotateLogFileIfNeeded(this.paths.logPath, this.#autoGcLogMaxBytes, { inPlace: true })) {
         logRotated = true;
-        let afterLogBytes = 0;
-        let afterBackupBytes = 0;
-        try {
-          afterLogBytes = fs.statSync(this.paths.logPath).size;
-        } catch {
-          afterLogBytes = 0;
-        }
-        try {
-          afterBackupBytes = fs.statSync(`${this.paths.logPath}.1`).size;
-        } catch {
-          afterBackupBytes = 0;
-        }
+        const afterLogBytes = statSizeOrZero(this.paths.logPath);
+        const afterBackupBytes = statSizeOrZero(`${this.paths.logPath}.1`);
         freedBytes += Math.max(0, (beforeLogBytes + beforeBackupBytes) - (afterLogBytes + afterBackupBytes));
       }
     }
@@ -4893,15 +4965,18 @@ export class FabricDaemonServer {
       hopDepth: topHop,
       callerActorId,
       callerConversationId,
-      ...params
+      ...rawRest
     } = rawParams;
+    const params = stripInternalHealerKeys(
+      rawRest as Record<string, unknown>,
+    ) as unknown as DaemonFactoryEnqueueParams;
     if (params.cwd) {
       const resolvedCwd = path.resolve(params.cwd);
       this.#decisionSweeper.trackRoot(resolvedCwd);
     }
     const basePayload =
       params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
-        ? { ...params.payload }
+        ? stripInternalHealerKeys(params.payload)
         : undefined;
     const { originActorId, hopDepth } = this.#resolveActorCallerContext({
       callerConversationId,
@@ -4980,7 +5055,9 @@ export class FabricDaemonServer {
       case "factory.schedules.upsert":
         return {
           handled: true,
-          result: this.#factoryEngine.upsertSchedule(params as unknown as DaemonFactoryScheduleUpsertParams),
+          result: this.#factoryEngine.upsertSchedule(
+            sanitizeExternalScheduleParams(params as unknown as DaemonFactoryScheduleUpsertParams),
+          ),
         };
       case "factory.schedules.list":
         return { handled: true, result: { schedules: this.#factoryEngine.listSchedules() } };
@@ -5229,6 +5306,10 @@ export class FabricDaemonServer {
     if (this.#buildWatchTimer) {
       clearInterval(this.#buildWatchTimer);
       this.#buildWatchTimer = undefined;
+    }
+    if (this.#reloadDrainTimer) {
+      clearInterval(this.#reloadDrainTimer);
+      this.#reloadDrainTimer = undefined;
     }
     this.#factoryHealer.close();
     this.#decisionSweeper.close();

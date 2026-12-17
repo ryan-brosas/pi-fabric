@@ -5,7 +5,11 @@ import {
   decideDaemonFactoryHealer,
   type VerifiedFactoryHealerTrigger,
 } from "../verified/daemon.js";
-import type { FactoryEventInput, DaemonFactoryStore } from "./factory-store.js";
+import type {
+  FactoryEventInput,
+  DaemonFactoryStore,
+  FactoryHealStateRecord,
+} from "./factory-store.js";
 import type {
   DaemonFactoryEnqueueParams,
   DaemonFactoryEvent,
@@ -49,8 +53,12 @@ interface DaemonFactoryHealerOptions {
     body: string;
     options?: Array<{ id: string; label: string }>;
   }) => Promise<DecisionRecord>;
+  resolveWorktreeBranch?: (conversationId: string) => string | undefined;
+  cleanupSupersededWorktree?: (conversationId: string) => Promise<void>;
   emitEvent: (input: Omit<FactoryEventInput, "source"> & { source?: string }) => DaemonFactoryEvent | undefined;
 }
+
+type HealStateSaveInput = Omit<FactoryHealStateRecord, "createdAt" | "updatedAt">;
 
 const DEFAULT_BASE_RETRY_DELAY_MS = 15_000;
 const MAX_RETRY_DELAY_MS = 300_000;
@@ -194,6 +202,11 @@ export class DaemonFactoryHealer {
       return;
     }
 
+    if (event.topic === "factory.job.completed") {
+      this.#handleCompletedHealJobEvent(event);
+      return;
+    }
+
     if (event.topic === "factory.worktree.parked") {
       const convId = event.conversationId ?? (event.jobId ? `job:${event.jobId}` : undefined);
       if (!convId) return;
@@ -211,7 +224,7 @@ export class DaemonFactoryHealer {
         (verifyCtx.verifyCommand
           ? `post-merge verify failed: ${verifyCtx.verifyCommand}`
           : String(event.payload.parkReason ?? trigger));
-      void this.#evaluateAndAct({
+      const ctx: HealContext = {
         targetKey,
         targetKind: "worktree",
         repoRoot,
@@ -222,7 +235,8 @@ export class DaemonFactoryHealer {
         errorSummary,
         ...(conflicts ? { conflicts } : {}),
         ...verifyCtx,
-      });
+      };
+      void this.#evaluateAndAct(ctx).catch((err) => this.#recordUnexpectedFailure(ctx, err));
       return;
     }
 
@@ -237,7 +251,7 @@ export class DaemonFactoryHealer {
         ? "DeadLetterTransient"
         : "DeadLetterCode";
       const repoRoot = path.resolve(job.repoRoot ?? job.cwd ?? event.cwd ?? process.cwd());
-      void this.#evaluateAndAct({
+      const ctx: HealContext = {
         targetKey: `job:${job.id}`,
         targetKind: "job",
         repoRoot,
@@ -246,7 +260,8 @@ export class DaemonFactoryHealer {
         trigger,
         isHealerJob,
         errorSummary,
-      });
+      };
+      void this.#evaluateAndAct(ctx).catch((err) => this.#recordUnexpectedFailure(ctx, err));
     }
   }
 
@@ -259,33 +274,106 @@ export class DaemonFactoryHealer {
     this.#timers.clear();
   }
 
+  #saveHealState(record: HealStateSaveInput): void {
+    this.#options.store.upsertHealState(record, this.#now());
+  }
+
+  #recordUnexpectedFailure(ctx: HealContext, error: unknown): void {
+    if (this.#closed) return;
+    const errMsg = error instanceof Error ? error.message : String(error);
+    try {
+      const latest = this.#options.store.getHealState(ctx.targetKey);
+      this.#saveHealState({
+        targetKey: ctx.targetKey,
+        targetKind: ctx.targetKind,
+        repoRoot: ctx.repoRoot,
+        ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
+        ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
+        lastTrigger: ctx.trigger,
+        deterministicAttempts: latest?.deterministicAttempts ?? 0,
+        llmAttempts: latest?.llmAttempts ?? 0,
+        status: "failed",
+        lastAction: latest?.lastAction ?? "EvaluateHealer",
+        lastError: errMsg,
+      });
+    } catch {
+      // Best-effort state persistence when store or server is shutting down.
+    }
+  }
+
+  #markHealTargetResolved(targetKey: string, lastAction: string): boolean {
+    this.#cancelTimer(targetKey);
+    const existing = this.#options.store.getHealState(targetKey);
+    if (!existing || existing.status === "resolved") return false;
+    this.#saveHealState({
+      targetKey: existing.targetKey,
+      targetKind: existing.targetKind,
+      repoRoot: existing.repoRoot,
+      ...(existing.jobId ? { jobId: existing.jobId } : {}),
+      ...(existing.conversationId ? { conversationId: existing.conversationId } : {}),
+      lastTrigger: existing.lastTrigger,
+      deterministicAttempts: existing.deterministicAttempts,
+      llmAttempts: existing.llmAttempts,
+      status: "resolved",
+      ...(existing.decisionId ? { decisionId: existing.decisionId } : {}),
+      lastAction,
+    });
+    return true;
+  }
+
+  #cleanupSupersededConversation(supersededConvId: string | undefined, ownConvId: string | undefined): void {
+    if (!supersededConvId || supersededConvId === ownConvId || !this.#options.cleanupSupersededWorktree) return;
+    if (
+      this.#options.resolveWorktreeBranch &&
+      this.#options.resolveWorktreeBranch(supersededConvId) === undefined
+    ) {
+      return;
+    }
+    void this.#options.cleanupSupersededWorktree(supersededConvId).catch(() => undefined);
+  }
+
   #handleMergedEvent(event: DaemonFactoryEvent): void {
     const convId = event.conversationId ?? (event.jobId ? `job:${event.jobId}` : undefined);
-    const keys = [
+    const job = event.jobId ? this.#options.store.getJob(event.jobId) : undefined;
+    const isHeal = isHealerPayload(job?.payload) || isHealerPayload(event.payload);
+    const healTargetKey =
+      isHeal && typeof job?.payload.healTargetKey === "string" && job.payload.healTargetKey.trim()
+        ? job.payload.healTargetKey.trim()
+        : undefined;
+    const keys = new Set<string>([
       ...(convId ? [`worktree:${convId}`] : []),
       ...(event.jobId ? [`job:${event.jobId}`] : []),
-    ];
+      ...(healTargetKey ? [healTargetKey] : []),
+    ]);
     for (const key of keys) {
-      this.#cancelTimer(key);
-      const existing = this.#options.store.getHealState(key);
-      if (existing && existing.status !== "resolved") {
-        this.#options.store.upsertHealState(
-          {
-            targetKey: existing.targetKey,
-            targetKind: existing.targetKind,
-            repoRoot: existing.repoRoot,
-            ...(existing.jobId ? { jobId: existing.jobId } : {}),
-            ...(existing.conversationId ? { conversationId: existing.conversationId } : {}),
-            lastTrigger: existing.lastTrigger,
-            deterministicAttempts: existing.deterministicAttempts,
-            llmAttempts: existing.llmAttempts,
-            status: "resolved",
-            ...(existing.decisionId ? { decisionId: existing.decisionId } : {}),
-            lastAction: "Merged",
-          },
-          this.#now(),
-        );
-      }
+      this.#markHealTargetResolved(key, "Merged");
+    }
+    const supersededConvId =
+      isHeal && typeof job?.payload.healTargetConversationId === "string"
+        ? job.payload.healTargetConversationId.trim()
+        : undefined;
+    this.#cleanupSupersededConversation(supersededConvId, convId);
+  }
+
+  #handleCompletedHealJobEvent(event: DaemonFactoryEvent): void {
+    if (!event.jobId) return;
+    const job = this.#options.store.getJob(event.jobId);
+    if (!job || !isHealerPayload(job.payload)) return;
+    const healTargetKey =
+      typeof job.payload.healTargetKey === "string" ? job.payload.healTargetKey.trim() : "";
+    if (!healTargetKey) return;
+    if (job.mergeOutcome === "parked") return;
+    if (healTargetKey.startsWith("worktree:") && job.mergeOutcome !== "merged") return;
+    this.#markHealTargetResolved(
+      healTargetKey,
+      job.mergeOutcome === "merged" ? "Merged" : "HealJobCompleted",
+    );
+    if (job.mergeOutcome === "merged") {
+      const supersededConvId =
+        typeof job.payload.healTargetConversationId === "string"
+          ? job.payload.healTargetConversationId.trim()
+          : undefined;
+      this.#cleanupSupersededConversation(supersededConvId, job.conversationId);
     }
   }
 
@@ -298,9 +386,11 @@ export class DaemonFactoryHealer {
   }
 
   #isAnyBreakerOpen(repoRoot: string): boolean {
+    const scopeRoot =
+      this.#options.store.findEnabledRepoForCwd(repoRoot)?.repoRoot ?? path.resolve(repoRoot);
     return (
       this.#options.isBreakerOpen("global") ||
-      this.#options.isBreakerOpen(`repo:${path.resolve(repoRoot)}`)
+      this.#options.isBreakerOpen(`repo:${scopeRoot}`)
     );
   }
 
@@ -370,11 +460,11 @@ export class DaemonFactoryHealer {
 
       switch (decision.action) {
         case "SuppressRecursive":
-          this.#options.store.upsertHealState({ ...baseState, status: "suppressed" }, this.#now());
+          this.#saveHealState({ ...baseState, status: "suppressed" });
           return;
 
         case "DeferBreakerOpen":
-          this.#options.store.upsertHealState({ ...baseState, status: "deferred" }, this.#now());
+          this.#saveHealState({ ...baseState, status: "deferred" });
           return;
 
         case "RetryDeterministic": {
@@ -382,12 +472,11 @@ export class DaemonFactoryHealer {
           const factor = Math.min(16, 2 ** Math.min(4, detAttempts));
           const delayMs = Math.min(MAX_RETRY_DELAY_MS, Math.max(10, Math.trunc(this.#baseRetryDelayMs * factor)));
           const nextAttemptAt = this.#now() + delayMs;
-          this.#options.store.upsertHealState(
-            { ...baseState, status: "retrying", nextAttemptAt },
-            this.#now(),
-          );
+          this.#saveHealState({ ...baseState, status: "retrying", nextAttemptAt });
           const timer = setTimeout(() => {
-            void this.#executeRetryAttempt(ctx, detAttempts, llmAttempts);
+            void this.#executeRetryAttempt(ctx, detAttempts, llmAttempts).catch((err) =>
+              this.#recordUnexpectedFailure(ctx, err),
+            );
           }, delayMs);
           timer.unref();
           this.#timers.set(ctx.targetKey, timer);
@@ -397,6 +486,15 @@ export class DaemonFactoryHealer {
         case "EnqueueLlmHeal": {
           const nextLlmAttempts = llmAttempts + 1;
           const prompt = buildHealPrompt(ctx);
+          const baseBranch =
+            ctx.targetKind === "worktree" && ctx.conversationId
+              ? this.#options.resolveWorktreeBranch?.(ctx.conversationId)?.trim()
+              : undefined;
+          const baseRef = baseBranch
+            ? baseBranch.startsWith("refs/")
+              ? baseBranch
+              : `refs/heads/${baseBranch}`
+            : undefined;
           this.#options.enqueueHealJob({
             kind: "prompt",
             cwd: ctx.repoRoot,
@@ -409,38 +507,45 @@ export class DaemonFactoryHealer {
               healDepth: 1,
               healTargetKey: ctx.targetKey,
               ...(ctx.conversationId ? { healTargetConversationId: ctx.conversationId } : {}),
+              ...(baseRef ? { baseRef } : {}),
               worktree: true,
               autoCommit: true,
               autoMerge: true,
             },
           });
-          this.#options.store.upsertHealState(
-            {
-              ...baseState,
-              llmAttempts: nextLlmAttempts,
-              status: "llm_queued",
-            },
-            this.#now(),
-          );
+          this.#saveHealState({
+            ...baseState,
+            llmAttempts: nextLlmAttempts,
+            status: "llm_queued",
+          });
           return;
         }
 
         case "EscalateDecision": {
           const { title, body } = buildEscalationDecision(ctx, detAttempts, llmAttempts);
-          const record = await this.#options.raiseDecision({
-            cwd: ctx.repoRoot,
-            title,
-            body,
-          });
-          if (this.#closed) return;
-          this.#options.store.upsertHealState(
-            {
+          let record: DecisionRecord;
+          try {
+            record = await this.#options.raiseDecision({
+              cwd: ctx.repoRoot,
+              title,
+              body,
+            });
+          } catch (error) {
+            if (this.#closed) return;
+            const errMsg = error instanceof Error ? error.message : String(error);
+            this.#saveHealState({
               ...baseState,
-              status: "escalated",
-              decisionId: record.id,
-            },
-            this.#now(),
-          );
+              status: "failed",
+              lastError: errMsg,
+            });
+            return;
+          }
+          if (this.#closed) return;
+          this.#saveHealState({
+            ...baseState,
+            status: "escalated",
+            decisionId: record.id,
+          });
           return;
         }
       }
@@ -467,42 +572,36 @@ export class DaemonFactoryHealer {
       const nextLlm = current?.llmAttempts ?? expectedLlm;
 
       if (ctx.trigger === "DeadLetterTransient" && ctx.jobId) {
-        this.#options.store.upsertHealState(
-          {
-            targetKey: ctx.targetKey,
-            targetKind: ctx.targetKind,
-            repoRoot: ctx.repoRoot,
-            jobId: ctx.jobId,
-            ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
-            lastTrigger: ctx.trigger,
-            deterministicAttempts: nextDet,
-            llmAttempts: nextLlm,
-            status: "retried",
-            lastAction: "RetryDeterministic",
-            ...(ctx.errorSummary ? { lastError: ctx.errorSummary } : {}),
-          },
-          this.#now(),
-        );
-        this.#options.retryJob(ctx.jobId);
-        return;
-      }
-
-      this.#options.store.upsertHealState(
-        {
+        this.#saveHealState({
           targetKey: ctx.targetKey,
           targetKind: ctx.targetKind,
           repoRoot: ctx.repoRoot,
-          ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
+          jobId: ctx.jobId,
           ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
           lastTrigger: ctx.trigger,
           deterministicAttempts: nextDet,
           llmAttempts: nextLlm,
-          status: "retrying",
+          status: "retried",
           lastAction: "RetryDeterministic",
           ...(ctx.errorSummary ? { lastError: ctx.errorSummary } : {}),
-        },
-        this.#now(),
-      );
+        });
+        this.#options.retryJob(ctx.jobId);
+        return;
+      }
+
+      this.#saveHealState({
+        targetKey: ctx.targetKey,
+        targetKind: ctx.targetKind,
+        repoRoot: ctx.repoRoot,
+        ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
+        ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
+        lastTrigger: ctx.trigger,
+        deterministicAttempts: nextDet,
+        llmAttempts: nextLlm,
+        status: "retrying",
+        lastAction: "RetryDeterministic",
+        ...(ctx.errorSummary ? { lastError: ctx.errorSummary } : {}),
+      });
 
       const autoRebaseAttempted = ctx.trigger === "Diverged";
       const mergeRes = await this.#options.mergeWorktree({
@@ -513,21 +612,18 @@ export class DaemonFactoryHealer {
       if (this.#closed) return;
 
       if (mergeRes.merged) {
-        this.#options.store.upsertHealState(
-          {
-            targetKey: ctx.targetKey,
-            targetKind: ctx.targetKind,
-            repoRoot: ctx.repoRoot,
-            ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
-            ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
-            lastTrigger: ctx.trigger,
-            deterministicAttempts: nextDet,
-            llmAttempts: nextLlm,
-            status: "resolved",
-            lastAction: "Merged",
-          },
-          this.#now(),
-        );
+        this.#saveHealState({
+          targetKey: ctx.targetKey,
+          targetKind: ctx.targetKind,
+          repoRoot: ctx.repoRoot,
+          ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
+          ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
+          lastTrigger: ctx.trigger,
+          deterministicAttempts: nextDet,
+          llmAttempts: nextLlm,
+          status: "resolved",
+          lastAction: "Merged",
+        });
         return;
       }
 
@@ -566,22 +662,19 @@ export class DaemonFactoryHealer {
       const errMsg = error instanceof Error ? error.message : String(error);
       const latest = this.#options.store.getHealState(ctx.targetKey);
       const detCount = latest?.deterministicAttempts ?? expectedDet + 1;
-      this.#options.store.upsertHealState(
-        {
-          targetKey: ctx.targetKey,
-          targetKind: ctx.targetKind,
-          repoRoot: ctx.repoRoot,
-          ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
-          ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
-          lastTrigger: ctx.trigger,
-          deterministicAttempts: detCount,
-          llmAttempts: latest?.llmAttempts ?? expectedLlm,
-          status: "failed",
-          lastAction: "RetryDeterministic",
-          lastError: errMsg,
-        },
-        this.#now(),
-      );
+      this.#saveHealState({
+        targetKey: ctx.targetKey,
+        targetKind: ctx.targetKind,
+        repoRoot: ctx.repoRoot,
+        ...(ctx.jobId ? { jobId: ctx.jobId } : {}),
+        ...(ctx.conversationId ? { conversationId: ctx.conversationId } : {}),
+        lastTrigger: ctx.trigger,
+        deterministicAttempts: detCount,
+        llmAttempts: latest?.llmAttempts ?? expectedLlm,
+        status: "failed",
+        lastAction: "RetryDeterministic",
+        lastError: errMsg,
+      });
       if (!errMsg.includes("No active worktree found")) {
         await this.#evaluateAndAct({ ...ctx, errorSummary: errMsg }, true);
       }

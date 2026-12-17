@@ -13,6 +13,7 @@ import {
   FabricDaemonServer,
   resolveDaemonPaths,
   type DaemonFactoryJob,
+  type DaemonServerOptions,
 } from "../src/daemon.js";
 import { DaemonFactoryHealer } from "../src/daemon/factory-healer.js";
 import type { ResolvedFactoryBreakerPolicy } from "../src/daemon/factory-store.js";
@@ -136,6 +137,12 @@ async function startHarness(
     factoryHealerMaxDeterministicAttempts?: number;
     factoryHealerMaxLlmAttempts?: number;
     factoryHealerBaseRetryDelayMs?: number;
+    factoryMaxConcurrent?: number;
+    factoryAutoReloadOnBuildChange?: boolean;
+    factoryBuildWatchIntervalMs?: number;
+    factoryBuildWatchPaths?: readonly string[];
+    factoryReloadDrainTimeoutMs?: number;
+    providers?: DaemonServerOptions["providers"];
     onReloadRequested?: (exitCode: number) => void;
   } = {},
 ): Promise<Harness> {
@@ -179,6 +186,20 @@ async function startHarness(
     ...(options.factoryHealerBaseRetryDelayMs !== undefined
       ? { factoryHealerBaseRetryDelayMs: options.factoryHealerBaseRetryDelayMs }
       : {}),
+    ...(options.factoryMaxConcurrent !== undefined ? { factoryMaxConcurrent: options.factoryMaxConcurrent } : {}),
+    ...(options.factoryAutoReloadOnBuildChange !== undefined
+      ? { factoryAutoReloadOnBuildChange: options.factoryAutoReloadOnBuildChange }
+      : {}),
+    ...(options.factoryBuildWatchIntervalMs !== undefined
+      ? { factoryBuildWatchIntervalMs: options.factoryBuildWatchIntervalMs }
+      : {}),
+    ...(options.factoryBuildWatchPaths !== undefined
+      ? { factoryBuildWatchPaths: options.factoryBuildWatchPaths }
+      : {}),
+    ...(options.factoryReloadDrainTimeoutMs !== undefined
+      ? { factoryReloadDrainTimeoutMs: options.factoryReloadDrainTimeoutMs }
+      : {}),
+    ...(options.providers ? { providers: options.providers } : {}),
     ...(options.onReloadRequested ? { onReloadRequested: options.onReloadRequested } : {}),
   });
   cleanups.push(() => server.close());
@@ -998,6 +1019,7 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
       stateDir: "/tmp/pf-unit-state",
     });
     expect(unit).toContain("RestartForceExitStatus=75");
+    expect(unit).toContain("SuccessExitStatus=75");
     expect(unit).toContain("Restart=on-failure");
 
     // 7b. Direct client.reload() invokes onReloadRequested(75) after graceful shutdown
@@ -1299,5 +1321,517 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     await engine.stepOnce();
     const thirdTickRuns = runs.slice(runsBeforeThirdTick);
     expect(thirdTickRuns).toEqual([{ cwd: path.resolve(repoB), prompt: "job-b" }]);
+  });
+
+  it("10. strips spoofed internal healer keys on external job enqueue and schedule upsert while keeping Wave 6 hop seeding", async () => {
+    const h = await startHarness(createOfflineModels(() => fauxAssistantMessage("ok")));
+    const job = await h.client.factoryEnqueueJob({
+      prompt: "external task",
+      cwd: h.repoDir,
+      payload: {
+        prompt: "external task",
+        origin: "healer",
+        healDepth: 3,
+        healTargetKey: "worktree:spoof",
+        healTargetConversationId: "conv-spoof",
+        triggerSource: "schedule:spoof",
+        originActorId: "external-seed",
+        hopDepth: 2,
+      },
+      ...({
+        origin: "healer",
+        healDepth: 2,
+        healTargetKey: "job:spoof",
+        triggerSource: "spoof-top",
+      } as Record<string, unknown>),
+    });
+    expect(job.triggerSource).toBeUndefined();
+    expect(job.payload.origin).toBeUndefined();
+    expect(job.payload.healDepth).toBeUndefined();
+    expect(job.payload.healTargetKey).toBeUndefined();
+    expect(job.payload.healTargetConversationId).toBeUndefined();
+    expect(job.payload.triggerSource).toBeUndefined();
+    expect(job.payload.originActorId).toBe("external-seed");
+    expect(job.payload.hopDepth).toBe(2);
+
+    const schedule = await h.client.factoryUpsertSchedule({
+      name: "ext-sched",
+      kind: "interval",
+      intervalMs: 60_000,
+      enabled: false,
+      cwd: h.repoDir,
+      payload: {
+        prompt: "sched task",
+        origin: "healer",
+        healDepth: 1,
+        healTargetKey: "job:spoof",
+        healTargetConversationId: "conv-spoof",
+        triggerSource: "spoof",
+      },
+    });
+    expect(schedule.payload.origin).toBeUndefined();
+    expect(schedule.payload.healDepth).toBeUndefined();
+    expect(schedule.payload.healTargetKey).toBeUndefined();
+    expect(schedule.payload.healTargetConversationId).toBeUndefined();
+    expect(schedule.payload.triggerSource).toBeUndefined();
+  });
+
+  it("11. fails closed on escaping or dangling manifest symlinks while still removing entries when manifest is absent", async () => {
+    const root = makeTempDir("pf-w7-manifest-symlink-");
+    const repoDir = path.join(root, "repo");
+    const outsideDir = path.join(root, "outside");
+    initGitRepo(repoDir);
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+
+    const manifestPath = path.join(repoDir, ".pi", "factory.json");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: 1,
+        schedules: [{ id: "keep-me", kind: "interval", intervalMs: 60_000, prompt: "keep", enabled: false }],
+      }),
+      "utf8",
+    );
+
+    const h = await startHarness(createOfflineModels(() => fauxAssistantMessage("ok")), {
+      root: path.join(root, "daemon"),
+      initRepo: false,
+    });
+
+    const watched = await h.client.factoryReposWatch(repoDir);
+    expect(watched.sync.synced).toBe(true);
+    expect(watched.sync.schedulesUpserted).toBe(1);
+    expect((await h.client.factoryListSchedules()).schedules.some((s) => s.name === "keep-me")).toBe(true);
+
+    // Dangling symlink for schedule cwd pointing outside repoRoot fails closed.
+    fs.symlinkSync(path.join(outsideDir, "missing-subdir"), path.join(repoDir, "dangling-escape"));
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: 1,
+        schedules: [
+          { id: "keep-me", kind: "interval", intervalMs: 60_000, prompt: "keep", cwd: "dangling-escape", enabled: false },
+        ],
+      }),
+      "utf8",
+    );
+    const cwdEscapeRes = await h.client.factoryReposSync(repoDir);
+    expect(cwdEscapeRes.results[0]?.synced).toBe(false);
+    expect(cwdEscapeRes.results[0]?.error).toMatch(/outside repository root/i);
+    expect((await h.client.factoryListSchedules()).schedules.some((s) => s.name === "keep-me")).toBe(true);
+
+    // Dangling symlink for actor meshRoot pointing outside repoRoot also fails closed.
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        version: 1,
+        actors: [
+          {
+            id: "escape-actor",
+            meshRoot: "dangling-escape",
+            enabled: false,
+            definition: { instructions: "stay inside" },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const meshEscapeRes = await h.client.factoryReposSync(repoDir);
+    expect(meshEscapeRes.results[0]?.synced).toBe(false);
+    expect(meshEscapeRes.results[0]?.error).toMatch(/outside repository root/i);
+    expect((await h.client.factoryListSchedules()).schedules.some((s) => s.name === "keep-me")).toBe(true);
+
+    // Symlinked .pi/factory.json escaping repoRoot (dangling outside target) fails closed without wiping schedules.
+    fs.unlinkSync(manifestPath);
+    fs.symlinkSync(path.join(outsideDir, "nonexistent-manifest.json"), manifestPath);
+    const manifestEscapeRes = await h.client.factoryReposSync(repoDir);
+    expect(manifestEscapeRes.results[0]?.synced).toBe(false);
+    expect(manifestEscapeRes.results[0]?.error).toMatch(/outside repository root/i);
+    expect((await h.client.factoryListSchedules()).schedules.some((s) => s.name === "keep-me")).toBe(true);
+
+    // Genuine absence removes manifest-owned schedules and clears lastError.
+    fs.unlinkSync(manifestPath);
+    const absentRes = await h.client.factoryReposSync(repoDir);
+    expect(absentRes.results[0]?.synced).toBe(true);
+    expect(absentRes.results[0]?.schedulesRemoved).toBe(1);
+    expect((await h.client.factoryListSchedules()).schedules.some((s) => s.name === "keep-me")).toBe(false);
+    const repoRow = (await h.client.factoryReposList()).repos.find((r) => r.repoRoot === path.resolve(repoDir));
+    expect(repoRow?.lastError).toBeUndefined();
+  });
+
+  it("12. attributes subdirectory cwds to their watched repo breaker without blocking sibling repos", async () => {
+    const root = makeTempDir("pf-w7-subdir-breaker-");
+    const repoA = path.join(root, "repo-a");
+    const subA = path.join(repoA, "packages", "service");
+    const repoB = path.join(root, "repo-b");
+    fs.mkdirSync(subA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+
+    const store = await DaemonFactoryStore.open(path.join(root, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    store.upsertRepo(repoA, { enabled: true });
+    store.upsertRepo(repoB, { enabled: true });
+
+    let now = 1_700_000_000_000;
+    const runs: Array<{ cwd: string; prompt: unknown }> = [];
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: root,
+      maxConcurrent: 2,
+      now: () => now,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 2,
+        maxWindowSpendUsd: 0,
+        spendWindowMs: 60_000,
+        maxTriggersPerWindow: 0,
+        triggerWindowMs: 60_000,
+        cooldownMs: 30_000,
+      },
+      runPromptJob: async (job) => {
+        runs.push({ cwd: job.cwd, prompt: job.payload.prompt });
+        if (path.resolve(job.cwd) === path.resolve(subA)) {
+          throw new Error("subA failure");
+        }
+        return { result: { ok: true } };
+      },
+      runActorTurn: async () => ({ result: { ok: true } }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    engine.upsertSchedule({
+      name: "sched-sub-a",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "sub-a-job" },
+      cwd: subA,
+    });
+    engine.upsertSchedule({
+      name: "sched-b",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "b-job" },
+      cwd: repoB,
+    });
+
+    now += 1_000;
+    await engine.stepOnce();
+    now += 1_000;
+    await engine.stepOnce();
+
+    expect(engine.isBreakerOpen(`repo:${path.resolve(repoA)}`)).toBe(true);
+    expect(engine.isBreakerOpen(`repo:${path.resolve(repoB)}`)).toBe(false);
+    expect(engine.isBreakerOpen("global")).toBe(false);
+
+    const before = runs.length;
+    now += 1_000;
+    await engine.stepOnce();
+    expect(runs.slice(before)).toEqual([{ cwd: path.resolve(repoB), prompt: "b-job" }]);
+  });
+
+  it("13. defers build-change auto-reload while busy and drains in-flight jobs on reload without claiming new work", async () => {
+    // 13a. Auto-reload triggered by build marker mtime change waits until active job settles.
+    const rootA = makeTempDir("pf-w7-build-watch-");
+    const markerFile = path.join(rootA, "build-marker.js");
+    fs.writeFileSync(markerFile, "v1\n", "utf8");
+    const autoReloadCodes: number[] = [];
+
+    let markJobAStarted!: () => void;
+    const jobAStarted = new Promise<void>((resolve) => {
+      markJobAStarted = resolve;
+    });
+    let releaseJobA!: () => void;
+    const jobAGate = new Promise<void>((resolve) => {
+      releaseJobA = resolve;
+    });
+
+    const fixtureA = createOfflineModels((ctx) => {
+      if (ctx.messages.at(-1)?.role === "toolResult") {
+        return fauxAssistantMessage("auto-reload-done");
+      }
+      return fauxAssistantMessage(
+        [fauxToolCall("fabric_exec", { code: `return await gate.wait({});` })],
+        { stopReason: "toolUse" },
+      );
+    });
+
+    const hA = await startHarness(fixtureA, {
+      root: rootA,
+      factoryAutoReloadOnBuildChange: true,
+      factoryBuildWatchIntervalMs: 60,
+      factoryBuildWatchPaths: [markerFile],
+      providers: {
+        gate: {
+          actions: {
+            wait: async () => {
+              markJobAStarted();
+              await jobAGate;
+              return "ok";
+            },
+          },
+        },
+      },
+      onReloadRequested: (code) => autoReloadCodes.push(code),
+    });
+
+    await hA.client.factoryEnqueueJob({ prompt: "busy during build watch", cwd: hA.repoDir });
+    await jobAStarted;
+
+    const updatedTime = new Date(Date.now() + 2_000);
+    fs.writeFileSync(markerFile, "v2\n", "utf8");
+    fs.utimesSync(markerFile, updatedTime, updatedTime);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(autoReloadCodes).toEqual([]);
+
+    releaseJobA();
+    await waitFor(() => (autoReloadCodes.length === 1 ? true : undefined), 5_000, "build-change reload(75)");
+    expect(autoReloadCodes).toEqual([75]);
+
+    // 13b. requestReload() while a job is active waits for active job to drain and pauses claiming queued jobs.
+    const rootB = makeTempDir("pf-w7-reload-drain-");
+    const reloadBCodes: number[] = [];
+    let markSlowStarted!: () => void;
+    const slowStarted = new Promise<void>((resolve) => {
+      markSlowStarted = resolve;
+    });
+    let releaseSlowTurn!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlowTurn = resolve;
+    });
+    const seenLabels: string[] = [];
+
+    const fixtureB = createOfflineModels((ctx) => {
+      if (ctx.messages.at(-1)?.role === "toolResult") {
+        return fauxAssistantMessage("drained-done");
+      }
+      const prompt = lastMessageText(ctx.messages);
+      const label = prompt.includes("SECOND") ? "second" : "first";
+      return fauxAssistantMessage(
+        [fauxToolCall("fabric_exec", { code: `return await gate.wait({ label: ${JSON.stringify(label)} });` })],
+        { stopReason: "toolUse" },
+      );
+    });
+
+    const hB = await startHarness(fixtureB, {
+      root: rootB,
+      factoryMaxConcurrent: 1,
+      factoryReloadDrainTimeoutMs: 5_000,
+      providers: {
+        gate: {
+          actions: {
+            wait: async (args) => {
+              const label = String(args.label ?? "");
+              seenLabels.push(label);
+              if (label === "first") {
+                markSlowStarted();
+                await slowGate;
+              }
+              return "released";
+            },
+          },
+        },
+      },
+      onReloadRequested: (code) => reloadBCodes.push(code),
+    });
+
+    const firstJob = await hB.client.factoryEnqueueJob({ prompt: "FIRST active job", cwd: hB.repoDir });
+    await slowStarted;
+    const secondJob = await hB.client.factoryEnqueueJob({ prompt: "SECOND queued job", cwd: hB.repoDir });
+
+    const reloadRes = await hB.client.reload();
+    expect(reloadRes).toMatchObject({ reloading: true, exitCode: 75 });
+    expect(reloadRes.drainedJobs).toBeGreaterThanOrEqual(1);
+
+    await new Promise((r) => setTimeout(r, 180));
+    expect(reloadBCodes).toEqual([]);
+    expect(seenLabels).toEqual(["first"]);
+
+    releaseSlowTurn();
+    await waitFor(() => (reloadBCodes.length === 1 ? true : undefined), 5_000, "drained reload(75)");
+    expect(reloadBCodes).toEqual([75]);
+    expect(seenLabels).toEqual(["first"]);
+
+    const persistedStore = await DaemonFactoryStore.open(path.join(hB.stateDir, "factory.sqlite"));
+    cleanups.push(() => persistedStore.close());
+    expect(persistedStore.getJob(firstJob.id)?.status).toBe("Completed");
+    expect(persistedStore.getJob(secondJob.id)?.status).toBe("Queued");
+  }, 30_000);
+
+  it("14. records failed heal state on raiseDecision rejection and threads parked branch baseRef + cleanup on LLM heal", async () => {
+    // 14a. raiseDecision rejection is caught safely and persisted as failed without unhandledRejection.
+    const rootA = makeTempDir("pf-w7-healer-reject-");
+    const storeA = await DaemonFactoryStore.open(path.join(rootA, "factory.sqlite"));
+    cleanups.push(() => storeA.close());
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => {
+      process.off("unhandledRejection", onUnhandled);
+    });
+
+    const healerA = new DaemonFactoryHealer({
+      store: storeA,
+      enabled: true,
+      allowLlmHeal: false,
+      maxDeterministicAttempts: 1,
+      maxLlmAttempts: 1,
+      baseRetryDelayMs: 10,
+      isBreakerOpen: () => false,
+      mergeWorktree: async () => ({
+        merged: false,
+        strategy: "merge",
+        branch: "b",
+        targetBranch: "main",
+        cleanedUp: false,
+      }),
+      retryJob: (jobId) => storeA.retryJob(jobId),
+      enqueueHealJob: (params) => storeA.enqueueJob(params),
+      raiseDecision: async () => {
+        throw new Error("decision store disk full");
+      },
+      emitEvent: () => undefined,
+    });
+    cleanups.push(() => healerA.close());
+
+    const failJob = storeA.enqueueJob({ prompt: "boom", cwd: rootA, maxAttempts: 1 });
+    storeA.claimNextDueJobs(10, Date.now() + 1_000);
+    storeA.markJobRunning(failJob.id, `job:${failJob.id}`);
+    storeA.failJob(failJob.id, "SyntaxError: bad token", () => 0, Date.now());
+
+    healerA.handleEvent({
+      seq: 1,
+      id: "ev-reject",
+      topic: "factory.job.dead_letter",
+      source: "engine",
+      jobId: failJob.id,
+      cwd: rootA,
+      payload: { kind: failJob.kind, error: "SyntaxError: bad token" },
+      createdAt: Date.now(),
+    });
+
+    const failedState = await waitFor(
+      () => {
+        const s = storeA.getHealState(`job:${failJob.id}`);
+        return s?.status === "failed" ? s : undefined;
+      },
+      5_000,
+      "failed heal state after raiseDecision rejection",
+    );
+    expect(failedState.lastError).toContain("decision store disk full");
+    expect(unhandled).toEqual([]);
+
+    // 14b. EnqueueLlmHeal uses parked branch as baseRef and settles healTargetKey + superseded worktree on heal merge.
+    const rootB = makeTempDir("pf-w7-healer-llm-branch-");
+    const storeB = await DaemonFactoryStore.open(path.join(rootB, "factory.sqlite"));
+    cleanups.push(() => storeB.close());
+    const enqueuedPayloads: Array<Record<string, unknown>> = [];
+    const cleanedConvs: string[] = [];
+    let parkedBranch: string | undefined = "fabric/job-parked-1";
+
+    const healerB = new DaemonFactoryHealer({
+      store: storeB,
+      enabled: true,
+      allowLlmHeal: true,
+      maxDeterministicAttempts: 1,
+      maxLlmAttempts: 1,
+      baseRetryDelayMs: 10,
+      isBreakerOpen: () => false,
+      mergeWorktree: async () => ({
+        merged: false,
+        parked: true,
+        parkReason: "conflicts",
+        conflicts: ["shared.txt"],
+        strategy: "merge",
+        branch: "fabric/job-parked-1",
+        targetBranch: "main",
+        cleanedUp: false,
+      }),
+      retryJob: (jobId) => storeB.retryJob(jobId),
+      enqueueHealJob: (params) => {
+        enqueuedPayloads.push((params.payload ?? {}) as Record<string, unknown>);
+        return storeB.enqueueJob(params);
+      },
+      raiseDecision: async () => {
+        throw new Error("should not escalate yet");
+      },
+      resolveWorktreeBranch: (convId) => (convId === "job:orig-1" ? parkedBranch : undefined),
+      cleanupSupersededWorktree: async (convId) => {
+        cleanedConvs.push(convId);
+        if (convId === "job:orig-1") parkedBranch = undefined;
+      },
+      emitEvent: () => undefined,
+    });
+    cleanups.push(() => healerB.close());
+
+    healerB.handleEvent({
+      seq: 1,
+      id: "ev-parked",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "orig-1",
+      conversationId: "job:orig-1",
+      cwd: rootB,
+      payload: { parkReason: "conflicts", conflicts: ["shared.txt"] },
+      createdAt: Date.now(),
+    });
+
+    const llmQueued = await waitFor(
+      () => {
+        const s = storeB.getHealState("worktree:job:orig-1");
+        return s?.status === "llm_queued" ? s : undefined;
+      },
+      5_000,
+      "llm_queued state with baseRef",
+    );
+    expect(llmQueued.llmAttempts).toBe(1);
+    expect(enqueuedPayloads[0]).toMatchObject({
+      origin: "healer",
+      healDepth: 1,
+      healTargetKey: "worktree:job:orig-1",
+      healTargetConversationId: "job:orig-1",
+      baseRef: "refs/heads/fabric/job-parked-1",
+    });
+
+    const healJob = storeB.listJobs({ limit: 5 }).find((j) => j.idempotencyKey === "heal:worktree:job:orig-1:llm:1")!;
+    storeB.claimNextDueJobs(10, Date.now() + 1_000);
+    storeB.markJobRunning(healJob.id, `job:${healJob.id}`);
+    storeB.setJobMergeOutcome(healJob.id, "merged");
+    storeB.completeJob(healJob.id, { healed: true }, `job:${healJob.id}`, Date.now());
+
+    healerB.handleEvent({
+      seq: 2,
+      id: "ev-heal-merged",
+      topic: "factory.worktree.merged",
+      source: "server",
+      jobId: healJob.id,
+      conversationId: `job:${healJob.id}`,
+      cwd: rootB,
+      payload: { branch: "heal-branch", targetBranch: "main" },
+      createdAt: Date.now(),
+    });
+
+    await waitFor(
+      () => (storeB.getHealState("worktree:job:orig-1")?.status === "resolved" ? true : undefined),
+      5_000,
+      "healTargetKey resolved",
+    );
+    expect(storeB.getHealState("worktree:job:orig-1")?.lastAction).toBe("Merged");
+    expect(cleanedConvs).toEqual(["job:orig-1"]);
+  });
+
+  it("15. readLogTail preserves tail bytes when a single line exceeds maxBytes", () => {
+    const root = makeTempDir("pf-w7-log-single-line-");
+    const logWithNewline = path.join(root, "single-nl.log");
+    fs.writeFileSync(logWithNewline, `${"x".repeat(400)}\n`, "utf8");
+    expect(readLogTail(logWithNewline, 5, 64)).toBe("x".repeat(63));
+
+    const logWithoutNewline = path.join(root, "single-raw.log");
+    fs.writeFileSync(logWithoutNewline, "y".repeat(400), "utf8");
+    expect(readLogTail(logWithoutNewline, 5, 64)).toBe("y".repeat(64));
   });
 });
