@@ -11,7 +11,7 @@ import { decisionHopLabel, DecisionStore, type DecisionRecord } from "./store.js
 const CANCEL_LABEL = "Cancel this decision";
 const ANSWER_LABEL = "Answer this question";
 
-export const humanDecisionIdentity = (): MeshIdentity => {
+const humanDecisionIdentity = (): MeshIdentity => {
   const user = terminalOperator();
   return { id: `user:${user}`, name: user, kind: "main" };
 };

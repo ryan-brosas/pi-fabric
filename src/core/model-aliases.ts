@@ -10,7 +10,7 @@ export const PROVIDER_MODEL_RE = /^[^\s/]+\/[^\s]+$/;
  * the alias, below an explicit call/actor value and above the global
  * `agents.thinking` default.
  */
-export interface FabricModelAlias {
+interface FabricModelAlias {
   targets: string[];
   thinking?: FabricThinking;
 }

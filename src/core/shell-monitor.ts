@@ -13,7 +13,7 @@ export interface ShellMonitorBatch {
 }
 
 /** Lines retained per delivery interval for replay; older lines in a burst are coalesced. */
-export const SHELL_MONITOR_INTERVAL_LINES = 256;
+const SHELL_MONITOR_INTERVAL_LINES = 256;
 /** Newest previews carried by an agent-facing monitor event. */
 export const SHELL_MONITOR_PREVIEWS = 8;
 

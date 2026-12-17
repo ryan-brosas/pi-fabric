@@ -45,8 +45,6 @@ import type {
 export type {
   AdvanceHeadInput,
   StateCertificate,
-  StateCertificateBinding,
-  StateCertificateObserved,
   StateCertificateRequester,
   StateComplexityResult,
   StateComplexitySummary,

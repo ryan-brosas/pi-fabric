@@ -13,3 +13,7 @@ export declare const daemonVerifyGateStep: Machine;
 export declare const daemonMergeQueueDecision: Machine;
 export declare const daemonCircuitBreakerDecision: Machine;
 export declare const daemonFactoryDagStep: Machine;
+export declare const daemonFactoryCascadeRetryDecision: Machine;
+export declare const daemonMergeAutoRebaseDecision: Machine;
+export declare const daemonCircuitBreakerStep: Machine;
+export declare const daemonRssBackpressureStep: Machine;

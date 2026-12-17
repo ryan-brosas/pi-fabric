@@ -17,7 +17,7 @@ const aborted = (): Error => new Error("Operation aborted");
  * reads as normal control flow, so cancellation here ends the stream without an
  * error event and surfaces as an ordinary rejection.
  */
-export async function* readFileChunks(
+async function* readFileChunks(
   absolutePath: string,
   { signal }: { signal?: AbortSignal } = {},
 ): AsyncGenerator<Uint8Array> {

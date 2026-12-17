@@ -12,7 +12,7 @@ export interface JevFabricBanner {
   store?: number;
   timeoutMs?: number;
 }
-export class JevFabricServeError extends Error {
+class JevFabricServeError extends Error {
   constructor(message: string, readonly code: number | null) { super(message); this.name = "JevFabricServeError"; }
 }
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void };

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Offline deterministic certification of Wave 1 - Wave 5 factory gate, DAG, sandbox, GC, RSS, chaining, auto-rebase, learning, and shard sandbox invariants.
+// Offline deterministic certification of Wave 1 - Wave 6 factory gate, DAG, sandbox, GC, RSS, chaining, auto-rebase, learning, shard sandbox, events, crash-resume, verified kernels, and control-plane invariants.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,12 +7,15 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
   extractVerifyDiagnostics,
   recordPipelineObservations,
+  runVerifyFixLoop,
 } from "../../src/agents/coding-pipeline.js";
 import {
   buildVerifyEnv,
+  captureOracleBaseline,
   detectOracleTampering,
   executeVerifyProcess,
   resetVerifySandboxProbeCache,
@@ -20,17 +23,38 @@ import {
   resolveWorktreeGitRoBinds,
 } from "../../src/agents/verify-security.js";
 import { WorktreeManager } from "../../src/agents/worktree-manager.js";
+import { FabricDaemonClient, FabricDaemonServer } from "../../src/daemon.js";
 import {
   buildUpstreamDagHandoff,
   resolveUpstreamWorktreeStartPoint,
 } from "../../src/daemon/dag-handoff.js";
 import { DaemonFactoryEngine } from "../../src/daemon/factory-engine.js";
+import {
+  MAX_FACTORY_EVENT_HOPS,
+  shouldDispatchFactoryEventToActor,
+} from "../../src/daemon/factory-events.js";
 import { DaemonFactoryStore } from "../../src/daemon/factory-store.js";
+import {
+  buildCheckpoint,
+  canResumeCheckpoint,
+  deserializeOracleBaseline,
+  serializeOracleBaseline,
+} from "../../src/daemon/pipeline-checkpoint.js";
+import { DAEMON_STATE_SCHEMA_VERSION } from "../../src/daemon/protocol.js";
 import { createDaemonExecutionEnv } from "../../src/daemon/sandbox-env.js";
+import { DecisionStore } from "../../src/decisions/store.js";
+import { MeshStore } from "../../src/mesh/store.js";
 import {
   formatObservationsForPrompt,
   listObservations,
 } from "../../src/memory/observations.js";
+import {
+  decideDaemonFactoryCascadeRetry,
+  decideDaemonMergeAutoRebase,
+  defaultRssLowWatermark,
+  stepDaemonCircuitBreaker,
+  stepDaemonRssBackpressure,
+} from "../../src/verified/daemon.js";
 
 const runGit = (cwd, args) =>
   execFileSync("git", args, {
@@ -1368,6 +1392,751 @@ const runWave5Checks = async (tempRoot, record) => {
   }
 };
 
+const waitForCondition = async (fn, timeoutMs = 10_000, label = "condition") => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await fn();
+    if (value !== undefined) return value;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+};
+
+const runWave6Checks = async (tempRoot, record) => {
+  const isolatedTmp = path.join(tempRoot, "w6-tmp");
+  fs.mkdirSync(isolatedTmp, { recursive: true });
+  const prevTmp = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
+  process.env.TMPDIR = isolatedTmp;
+  process.env.TMP = isolatedTmp;
+  process.env.TEMP = isolatedTmp;
+
+  const summary = {};
+  const manager = new WorktreeManager();
+  const createdWorktreeIds = [];
+
+  try {
+    // 1. Factory event dispatch, star-exclusion on actor_turn.*, self-origin suppression, and hop cap.
+    {
+      const evDir = path.join(tempRoot, "w6-events");
+      fs.mkdirSync(evDir, { recursive: true });
+      const workDir = path.join(evDir, "repo");
+      fs.mkdirSync(workDir, { recursive: true });
+      const store = await DaemonFactoryStore.open(path.join(evDir, "factory.sqlite"));
+      let clock = 1_700_800_000_000;
+      const dispatchedTurns = [];
+      const engine = new DaemonFactoryEngine({
+        store,
+        stateDir: evDir,
+        now: () => clock,
+        disableTimers: true,
+        runPromptJob: async (job) => ({ result: { ok: true, jobId: job.id }, costUsd: 0 }),
+        runActorTurn: async (actor, job) => {
+          dispatchedTurns.push({
+            actorId: actor.id,
+            actorName: actor.name,
+            triggerSource: job.triggerSource,
+            originActorId: job.payload.originActorId,
+            hopDepth: job.payload.hopDepth,
+            topic: job.payload.data?.topic,
+          });
+          return { result: { ok: true, actor: actor.name }, costUsd: 0 };
+        },
+      });
+
+      try {
+        engine.start();
+        const starActor = engine.upsertActor({
+          name: "w6-star-actor",
+          cwd: workDir,
+          definition: { instructions: "star", topics: ["*"], timeoutMs: 5_000 },
+        });
+        const jobActor = engine.upsertActor({
+          name: "w6-job-actor",
+          cwd: workDir,
+          definition: { instructions: "job", topics: ["factory.job.completed"], timeoutMs: 5_000 },
+        });
+        const selfActor = engine.upsertActor({
+          name: "w6-self-actor",
+          cwd: workDir,
+          definition: { instructions: "self", topics: ["factory.actor_turn.completed"], timeoutMs: 5_000 },
+        });
+
+        // Seed prompt job at hopDepth=0 -> emits factory.job.completed -> dispatches starActor & jobActor.
+        const seedJob = engine.enqueueJob({ prompt: "seed-event-job", cwd: workDir, maxAttempts: 1 });
+        clock += 100;
+        await engine.stepOnce();
+
+        const completedEvents = engine.listEvents({ topic: "factory.job.completed", limit: 20 });
+        const seedEvent = completedEvents.find((ev) => ev.jobId === seedJob.id);
+
+        // Step once to run starActor & jobActor turns -> emits factory.actor_turn.completed (hopDepth=1).
+        clock += 100;
+        await engine.stepOnce();
+
+        // Step once to run selfActor turns triggered by starActor & jobActor -> emits selfActor's own factory.actor_turn.completed (hopDepth=2).
+        clock += 100;
+        await engine.stepOnce();
+
+        // Extra step should NOT dispatch selfActor on its own completion or starActor on actor_turn.*.
+        clock += 100;
+        await engine.stepOnce();
+
+        // Seed job already at MAX_FACTORY_EVENT_HOPS (3) -> completes, emits event with hopDepth=3, dispatches 0 actors.
+        const cappedJob = engine.enqueueJob({
+          prompt: "capped-hop-job",
+          cwd: workDir,
+          maxAttempts: 1,
+          payload: { hopDepth: MAX_FACTORY_EVENT_HOPS },
+        });
+        clock += 100;
+        await engine.stepOnce();
+        clock += 100;
+        await engine.stepOnce();
+
+        const cappedEvent = engine
+          .listEvents({ topic: "factory.job.completed", limit: 20 })
+          .find((ev) => ev.jobId === cappedJob.id);
+
+        const starTurns = dispatchedTurns.filter((t) => t.actorId === starActor.id);
+        const jobActorTurns = dispatchedTurns.filter((t) => t.actorId === jobActor.id);
+        const selfActorTurns = dispatchedTurns.filter((t) => t.actorId === selfActor.id);
+
+        const starActorTurnGuard = shouldDispatchFactoryEventToActor(
+          {
+            id: "fevt-test-1",
+            seq: 999,
+            topic: "factory.actor_turn.completed",
+            source: "factory.engine",
+            originActorId: jobActor.id,
+            hopDepth: 1,
+            payload: {},
+            createdAt: clock,
+          },
+          starActor,
+        );
+        const selfOriginGuard = shouldDispatchFactoryEventToActor(
+          {
+            id: "fevt-test-2",
+            seq: 999,
+            topic: "factory.actor_turn.completed",
+            source: "factory.engine",
+            originActorId: selfActor.id,
+            hopDepth: 1,
+            payload: {},
+            createdAt: clock,
+          },
+          selfActor,
+        );
+        const hopCapGuard = shouldDispatchFactoryEventToActor(
+          {
+            id: "fevt-test-3",
+            seq: 999,
+            topic: "factory.job.completed",
+            source: "factory.engine",
+            hopDepth: MAX_FACTORY_EVENT_HOPS,
+            payload: {},
+            createdAt: clock,
+          },
+          jobActor,
+        );
+
+        const passed =
+          MAX_FACTORY_EVENT_HOPS === 3 &&
+          seedEvent?.topic === "factory.job.completed" &&
+          (seedEvent.hopDepth ?? 0) === 0 &&
+          starTurns.length === 1 &&
+          starTurns[0].triggerSource === `factory:${starActor.id}` &&
+          starTurns[0].topic === "factory.job.completed" &&
+          starTurns[0].hopDepth === 1 &&
+          jobActorTurns.length === 1 &&
+          jobActorTurns[0].triggerSource === `factory:${jobActor.id}` &&
+          jobActorTurns[0].hopDepth === 1 &&
+          selfActorTurns.length === 2 &&
+          selfActorTurns.every((t) => t.triggerSource === `factory:${selfActor.id}` && t.hopDepth === 2) &&
+          cappedEvent?.hopDepth === 3 &&
+          starActorTurnGuard.dispatch === false &&
+          starActorTurnGuard.reason === "actor_turn_requires_explicit_topic" &&
+          selfOriginGuard.dispatch === false &&
+          selfOriginGuard.reason === "self_origin" &&
+          hopCapGuard.dispatch === false &&
+          hopCapGuard.reason === "hop_limit";
+
+        record(
+          "events.factory-lifecycle-dispatches-actor-with-loop-guard",
+          passed,
+          `maxHops=${MAX_FACTORY_EVENT_HOPS} starTurns=${starTurns.length} jobActorTurns=${jobActorTurns.length} selfTurns=${selfActorTurns.length} cappedHop=${cappedEvent?.hopDepth} guards=${starActorTurnGuard.reason}/${selfOriginGuard.reason}/${hopCapGuard.reason}`,
+        );
+        summary.events = {
+          maxHops: MAX_FACTORY_EVENT_HOPS,
+          starTurns: starTurns.length,
+          jobActorTurns: jobActorTurns.length,
+          selfActorTurns: selfActorTurns.length,
+          cappedHopDepth: cappedEvent?.hopDepth,
+        };
+      } finally {
+        await engine.stop();
+        store.close();
+      }
+    }
+
+    // 2. Crash-resume checkpoints: progressive stage persistence, recovery preservation, verify-repair resume, and missing-worktree rejection.
+    {
+      const resumeDir = path.join(tempRoot, "w6-resume");
+      const repoDir = path.join(resumeDir, "repo");
+      fs.mkdirSync(repoDir, { recursive: true });
+      const baseSha = initGitRepo(repoDir, {
+        "src/app.ts": "export const ready = true;\n",
+        "tests/oracle.test.ts": "export const oracleIntact = true;\n",
+      });
+      const wt = await manager.create("cert-w6-resume-wt", repoDir, "w6-resume");
+      createdWorktreeIds.push("cert-w6-resume-wt");
+      runGit(wt.path, ["config", "user.name", "Wave6 Resume Cert"]);
+      runGit(wt.path, ["config", "user.email", "wave6-resume@example.invalid"]);
+
+      const originalBaseline = await captureOracleBaseline(wt.path);
+      const serializedBaseline = serializeOracleBaseline(originalBaseline);
+
+      const store = await DaemonFactoryStore.open(path.join(resumeDir, "factory.sqlite"));
+      try {
+        const t0 = 1_700_810_000_000;
+        const job = store.enqueueJob({ prompt: "resume pipeline", cwd: repoDir, maxAttempts: 3 }, t0);
+        store.claimNextDueJobs(1, t0 + 5);
+        store.markJobRunning(job.id, "conv-w6-resume", t0 + 10);
+
+        const worktreeMeta = {
+          gitRoot: wt.gitRoot,
+          path: wt.path,
+          cwd: wt.cwd,
+          branch: wt.branch,
+          baseRef: baseSha,
+        };
+
+        const cp1 = buildCheckpoint(
+          undefined,
+          {
+            stage: "worktree_ready",
+            attempt: 1,
+            conversationId: "conv-w6-resume",
+            worktree: worktreeMeta,
+            ...(serializedBaseline ? { oracleBaseline: serializedBaseline } : {}),
+          },
+          () => t0 + 15,
+        );
+        const savedCp1 = store.updateJobCheckpoint(job.id, cp1);
+
+        const cp2 = buildCheckpoint(
+          cp1,
+          {
+            stage: "initial_turn_done",
+            firstTurn: { text: "initial turn complete" },
+          },
+          () => t0 + 20,
+        );
+        const savedCp2 = store.updateJobCheckpoint(job.id, cp2);
+
+        const verifyScript = `${JSON.stringify(process.execPath)} -e "const fs=require('fs'); process.exit(fs.existsSync('gate.ok') ? 0 : 1);"`;
+        const verifyConfig = {
+          command: verifyScript,
+          maxFixRounds: 2,
+          timeoutMs: 10_000,
+          maxOutputChars: 16_384,
+          sandbox: "off",
+          allowNetwork: false,
+          protectTests: "existing",
+        };
+
+        let latestCp = cp2;
+        let crashedAfterRepairTurn = false;
+        let run1RepairCalls = 0;
+        const abortCtrl1 = new AbortController();
+
+        await runVerifyFixLoop({
+          cwd: wt.path,
+          config: verifyConfig,
+          baseline: originalBaseline,
+          signal: abortCtrl1.signal,
+          requestFix: async () => {
+            run1RepairCalls += 1;
+            fs.writeFileSync(path.join(wt.path, "gate.ok"), "fixed\n", "utf8");
+            return true;
+          },
+          onCheckpoint: (verifyState) => {
+            if (crashedAfterRepairTurn) return;
+            latestCp = buildCheckpoint(
+              latestCp,
+              {
+                stage: "verify_repair",
+                verify: {
+                  phase: verifyState.phase,
+                  fixRounds: verifyState.fixRounds,
+                  attempts: [...verifyState.attempts],
+                  ...(verifyState.tamperedFiles ? { tamperedFiles: [...verifyState.tamperedFiles] } : {}),
+                  ...(verifyState.oracleTampered ? { oracleTampered: true } : {}),
+                  ...(verifyState.activeRepairRound !== undefined
+                    ? { activeRepairRound: verifyState.activeRepairRound }
+                    : {}),
+                  ...(verifyState.repairTurnDoneRound !== undefined
+                    ? { repairTurnDoneRound: verifyState.repairTurnDoneRound }
+                    : {}),
+                },
+              },
+              () => t0 + 30,
+            );
+            store.updateJobCheckpoint(job.id, latestCp);
+            if (verifyState.phase === "Repairing" && verifyState.repairTurnDoneRound === 1) {
+              crashedAfterRepairTurn = true;
+              abortCtrl1.abort();
+            }
+          },
+        });
+
+        const preRecovery = store.getJob(job.id);
+        const recovery = store.recoverInflightJobsWithDag(t0 + 100);
+        const recovered = store.getJob(job.id);
+        const recoveredCp = recovered?.checkpoint;
+
+        const resumeAllowedWithWorktree = canResumeCheckpoint(recoveredCp, {
+          worktreeExists: fs.existsSync(wt.path),
+          conversationId: "conv-w6-resume",
+        });
+        const resumeRejectedMissingWorktree = !canResumeCheckpoint(recoveredCp, {
+          worktreeExists: false,
+          conversationId: "conv-w6-resume",
+        });
+        const resumedBaseline = deserializeOracleBaseline(recoveredCp?.oracleBaseline);
+
+        let run2RepairCalls = 0;
+        const verifyResumed = await runVerifyFixLoop({
+          cwd: wt.path,
+          config: verifyConfig,
+          baseline: resumedBaseline,
+          resume: {
+            phase: recoveredCp.verify.phase,
+            fixRounds: recoveredCp.verify.fixRounds,
+            attempts: recoveredCp.verify.attempts,
+            ...(recoveredCp.verify.repairTurnDoneRound !== undefined
+              ? { repairTurnDoneRound: recoveredCp.verify.repairTurnDoneRound }
+              : {}),
+            ...(resumedBaseline ? { baseline: resumedBaseline } : {}),
+          },
+          requestFix: async () => {
+            run2RepairCalls += 1;
+            return false;
+          },
+        });
+
+        // Prove the preserved oracleBaseline still points to baseSha even if HEAD advances and modifies a test file.
+        fs.writeFileSync(
+          path.join(wt.path, "tests", "oracle.test.ts"),
+          "export const oracleIntact = false; // tampered after crash\n",
+          "utf8",
+        );
+        runGit(wt.path, ["add", "tests/oracle.test.ts"]);
+        runGit(wt.path, ["commit", "-qm", "tamper committed post-resume"]);
+        const headAfterTamper = runGit(wt.path, ["rev-parse", "HEAD"]);
+        const verifyTamperedCheck = await runVerifyFixLoop({
+          cwd: wt.path,
+          config: { ...verifyConfig, maxFixRounds: 0 },
+          resume: {
+            phase: "Verifying",
+            fixRounds: 0,
+            attempts: [],
+            ...(resumedBaseline ? { baseline: resumedBaseline } : {}),
+          },
+        });
+
+        const passed =
+          savedCp1 &&
+          savedCp2 &&
+          cp1.stage === "worktree_ready" &&
+          cp2.stage === "initial_turn_done" &&
+          preRecovery?.checkpoint?.stage === "verify_repair" &&
+          preRecovery.checkpoint.verify?.phase === "Repairing" &&
+          preRecovery.checkpoint.verify?.repairTurnDoneRound === 1 &&
+          preRecovery.checkpoint.resumable === false &&
+          recovery.requeued === 1 &&
+          recovery.deadLettered === 0 &&
+          recovered?.status === "RetryWait" &&
+          recoveredCp?.resumable === true &&
+          recoveredCp.stage === "verify_repair" &&
+          resumedBaseline?.headSha === baseSha &&
+          resumeAllowedWithWorktree === true &&
+          resumeRejectedMissingWorktree === true &&
+          run1RepairCalls === 1 &&
+          run2RepairCalls === 0 &&
+          verifyResumed.passed === true &&
+          verifyResumed.finalPhase === "Passed" &&
+          headAfterTamper !== baseSha &&
+          verifyTamperedCheck.passed === false &&
+          verifyTamperedCheck.oracleTampered === true &&
+          Boolean(verifyTamperedCheck.tamperedFiles?.includes("tests/oracle.test.ts"));
+
+        record(
+          "resume.pipeline-checkpoint-resumes-after-crash-without-reset",
+          passed,
+          `stages=${cp1.stage}->${cp2.stage}->${preRecovery?.checkpoint?.stage} resumable=${recoveredCp?.resumable} run1Fix=${run1RepairCalls} run2Fix=${run2RepairCalls} resumedPassed=${verifyResumed.passed} missingWtRejected=${resumeRejectedMissingWorktree} baselineTamperCaught=${verifyTamperedCheck.oracleTampered === true}`,
+        );
+        summary.resume = {
+          requeued: recovery.requeued,
+          resumable: recoveredCp?.resumable,
+          run1RepairCalls,
+          run2RepairCalls,
+          resumedPassed: verifyResumed.passed,
+          missingWorktreeRejected: resumeRejectedMissingWorktree,
+          baselineTamperCaught: verifyTamperedCheck.oracleTampered === true,
+        };
+      } finally {
+        store.close();
+      }
+    }
+
+    // 3. Wave 6 verified kernel bridges: hysteresis, circuit breaker, auto-rebase, cascade retry.
+    {
+      const low = defaultRssLowWatermark(1_000);
+      const rssInactiveInBand = stepDaemonRssBackpressure({
+        active: false,
+        measuredBytes: 900,
+        maxBytes: 1_000,
+      });
+      const rssEngage = stepDaemonRssBackpressure({
+        active: false,
+        measuredBytes: 1_000,
+        maxBytes: 1_000,
+      });
+      const rssHoldInBand = stepDaemonRssBackpressure({
+        active: true,
+        measuredBytes: 850,
+        maxBytes: 1_000,
+      });
+      const rssReleaseAtLow = stepDaemonRssBackpressure({
+        active: true,
+        measuredBytes: low,
+        maxBytes: 1_000,
+      });
+
+      const cbTrip = stepDaemonCircuitBreaker(
+        2,
+        { phase: "Closed", consecutiveFailures: 1 },
+        { type: "Failure", windowSpendExceeded: false },
+      );
+      const cbCooldownBlock = stepDaemonCircuitBreaker(
+        2,
+        cbTrip.next,
+        { type: "Trigger", cooldownElapsed: false, windowSpendExceeded: false, rateLimitReached: false },
+      );
+      const cbHalfOpen = stepDaemonCircuitBreaker(
+        2,
+        cbTrip.next,
+        { type: "Trigger", cooldownElapsed: true, windowSpendExceeded: false, rateLimitReached: false },
+      );
+      const cbCloseOnSuccess = stepDaemonCircuitBreaker(
+        2,
+        cbHalfOpen.next,
+        { type: "Success", windowSpendExceeded: false },
+      );
+      const cbResetClose = stepDaemonCircuitBreaker(2, cbTrip.next, { type: "Reset" });
+
+      const rbSkipAncestor = decideDaemonMergeAutoRebase({
+        dryRun: false,
+        autoRebase: true,
+        parentTrackedDirty: false,
+        targetIsAncestor: true,
+        onOwnBranch: true,
+      });
+      const rbConflictAbort = decideDaemonMergeAutoRebase({
+        dryRun: false,
+        autoRebase: true,
+        parentTrackedDirty: false,
+        targetIsAncestor: false,
+        onOwnBranch: true,
+        rebaseSucceeded: false,
+        abortLeftMidRebase: false,
+      });
+      const rbSucceeded = decideDaemonMergeAutoRebase({
+        dryRun: false,
+        autoRebase: true,
+        parentTrackedDirty: false,
+        targetIsAncestor: false,
+        onOwnBranch: true,
+        rebaseSucceeded: true,
+      });
+
+      const cascadeSkipFailedDep = decideDaemonFactoryCascadeRetry({
+        cascade: true,
+        childStatus: "DeadLetter",
+        pendingDeps: 0,
+        hasFailedDep: true,
+        onFailure: "fail",
+      });
+      const cascadeRequeueWaiting = decideDaemonFactoryCascadeRetry({
+        cascade: true,
+        childStatus: "DeadLetter",
+        pendingDeps: 1,
+        hasFailedDep: false,
+        onFailure: "fail",
+      });
+      const cascadeRequeueQueued = decideDaemonFactoryCascadeRetry({
+        cascade: true,
+        childStatus: "DeadLetter",
+        pendingDeps: 0,
+        hasFailedDep: false,
+        onFailure: "fail",
+      });
+
+      const passed =
+        low === 800 &&
+        !rssInactiveInBand.active &&
+        !rssInactiveInBand.changed &&
+        rssEngage.active &&
+        rssEngage.changed &&
+        rssHoldInBand.active &&
+        !rssHoldInBand.changed &&
+        !rssReleaseAtLow.active &&
+        rssReleaseAtLow.changed &&
+        cbTrip.next.phase === "Open" &&
+        cbTrip.action === "TripFailureLimit" &&
+        !cbCooldownBlock.dispatches &&
+        cbCooldownBlock.action === "DenyOpen" &&
+        cbHalfOpen.next.phase === "HalfOpen" &&
+        cbHalfOpen.action === "AllowHalfOpenProbe" &&
+        cbHalfOpen.dispatches &&
+        cbCloseOnSuccess.next.phase === "Closed" &&
+        cbCloseOnSuccess.action === "Close" &&
+        cbCloseOnSuccess.next.consecutiveFailures === 0 &&
+        cbResetClose.next.phase === "Closed" &&
+        cbResetClose.action === "Close" &&
+        rbSkipAncestor.action === "SkipAlreadyAncestor" &&
+        !rbSkipAncestor.attemptsRebase &&
+        rbConflictAbort.action === "RebaseAbortedParkDiverged" &&
+        rbConflictAbort.attemptsRebase &&
+        rbSucceeded.action === "RebaseSucceeded" &&
+        rbSucceeded.attemptsRebase &&
+        cascadeSkipFailedDep.action === "Skip" &&
+        !cascadeSkipFailedDep.requeue &&
+        cascadeRequeueWaiting.action === "RequeueWaiting" &&
+        cascadeRequeueWaiting.requeue &&
+        cascadeRequeueQueued.action === "RequeueQueued" &&
+        cascadeRequeueQueued.requeue;
+
+      record(
+        "proofs.wave6-verified-kernels-enforce-hysteresis-breaker-rebase-cascade",
+        passed,
+        `low=${low} rssHold=${rssHoldInBand.active}/${rssHoldInBand.changed} cb=${cbCooldownBlock.action}->${cbHalfOpen.action}->${cbResetClose.action} rb=${rbSkipAncestor.action}/${rbConflictAbort.action} cascade=${cascadeSkipFailedDep.action}/${cascadeRequeueQueued.action}`,
+      );
+      summary.kernels = {
+        rssLowWatermark: low,
+        breakerActions: [cbTrip.action, cbCooldownBlock.action, cbHalfOpen.action, cbResetClose.action],
+        rebaseActions: [rbSkipAncestor.action, rbSucceeded.action, rbConflictAbort.action],
+        cascadeActions: [cascadeSkipFailedDep.action, cascadeRequeueWaiting.action, cascadeRequeueQueued.action],
+      };
+    }
+
+    // 4. Operator control plane RPCs over real FabricDaemonServer + FabricDaemonClient.
+    {
+      const opsRoot = path.join(tempRoot, "w6-ops");
+      const agentDir = path.join(opsRoot, "agent");
+      const runtimeDir = path.join(opsRoot, "run");
+      const stateDir = path.join(opsRoot, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION);
+      const repoDir = path.join(opsRoot, "repo");
+      fs.mkdirSync(repoDir, { recursive: true });
+      initGitRepo(repoDir, { "README.md": "ops cert\n" });
+
+      const models = createModels();
+      const faux = fauxProvider({
+        provider: "offline",
+        models: [{ id: "fast", reasoning: true, input: ["text"] }],
+        tokensPerSecond: 100_000,
+      });
+      models.setProvider(faux.provider);
+      faux.setResponses(
+        Array.from({ length: 40 }, () => () => fauxAssistantMessage("ops-cert-ack")),
+      );
+      const listModels = () => [
+        {
+          provider: "offline",
+          id: "fast",
+          name: "Offline Fast",
+          key: "offline/fast",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 8_192,
+          input: ["text"],
+        },
+      ];
+      const defaultModel = () => ({ provider: "offline", modelId: "fast" });
+
+      const server = await FabricDaemonServer.start({
+        agentDir,
+        runtimeDir,
+        stateDir,
+        buildHash: "certw6ops",
+        maxShards: 1,
+        idleExitMs: 0,
+        inProcessShards: true,
+        models,
+        listModels,
+        defaultModel,
+      });
+      let client;
+      try {
+        client = await FabricDaemonClient.connectExisting({
+          agentDir,
+          runtimeDir,
+          stateDir,
+          buildHash: "certw6ops",
+        });
+        if (!client) throw new Error("Failed to connect FabricDaemonClient");
+
+        const watchedEvents = [];
+        const watchSub = await client.factoryEventsWatch({ topics: ["factory.*"] }, (ev) => {
+          watchedEvents.push(ev);
+        });
+
+        const actor = await client.factoryUpsertActor({
+          name: "ops-toggle-actor",
+          cwd: repoDir,
+          definition: {
+            instructions: "ops actor",
+            topics: ["factory.job.completed"],
+            timeoutMs: 10_000,
+          },
+        });
+
+        const disabled = await client.factoryActorSetEnabled(actor.id, false, repoDir);
+        const disabledJob = await client.factoryEnqueueJob({
+          prompt: "job-while-disabled",
+          cwd: repoDir,
+          worktree: false,
+        });
+        await waitForCondition(async () => {
+          const j = await client.factoryGetJob(disabledJob.id);
+          return j?.status === "Completed" ? j : undefined;
+        }, 10_000, "disabled job completion");
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const turnsWhileDisabled = (
+          await client.factoryListJobs({ kind: "actor_turn", limit: 20 })
+        ).jobs.filter((j) => j.payload.actorId === actor.id);
+
+        const enabled = await client.factoryActorSetEnabled(actor.name, true, repoDir);
+        const enabledJob = await client.factoryEnqueueJob({
+          prompt: "job-while-enabled",
+          cwd: repoDir,
+          worktree: false,
+        });
+        const turnWhileEnabled = await waitForCondition(async () => {
+          const { jobs } = await client.factoryListJobs({ kind: "actor_turn", limit: 20 });
+          return jobs.find((j) => j.payload.actorId === actor.id && j.status === "Completed");
+        }, 10_000, "enabled actor turn completion");
+
+        const initialDecisions = await client.factoryDecisionsList({ cwd: repoDir });
+        const mesh = new MeshStore(path.join(repoDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000);
+        const dStore = new DecisionStore(mesh, { id: "cert-agent", name: "cert-agent", kind: "agent" });
+        const d1 = await dStore.raise({
+          kind: "question",
+          title: "Pick target?",
+          options: [{ id: "staging", label: "Staging" }, { id: "prod", label: "Prod" }],
+        });
+        const d2 = await dStore.raise({
+          kind: "question",
+          title: "Cancel me?",
+          input: "text",
+        });
+
+        const openDecisions = await client.factoryDecisionsList({ cwd: repoDir, status: "open" });
+        const answered = await client.factoryDecisionsAnswer({
+          cwd: repoDir,
+          id: d1.id,
+          answer: "staging",
+          note: "cert verify",
+        });
+        const cancelled = await client.factoryDecisionsCancel({
+          cwd: repoDir,
+          id: d2.id,
+          reason: "cert cancel",
+        });
+
+        await waitForCondition(() => {
+          const topics = watchedEvents.map((ev) => ev.topic);
+          return topics.includes("factory.decision.created") &&
+            topics.includes("factory.decision.answered") &&
+            topics.includes("factory.decision.cancelled") &&
+            topics.includes("factory.job.completed") &&
+            topics.includes("factory.actor_turn.completed")
+            ? true
+            : undefined;
+        }, 10_000, "watched factory and decision events");
+
+        const countBeforeUnwatch = watchedEvents.length;
+        await client.factoryEventsUnwatch(watchSub.subscriptionId);
+        const postUnwatchJob = await client.factoryEnqueueJob({
+          prompt: "job-after-unwatch",
+          cwd: repoDir,
+          worktree: false,
+        });
+        await waitForCondition(async () => {
+          const j = await client.factoryGetJob(postUnwatchJob.id);
+          return j?.status === "Completed" ? j : undefined;
+        }, 10_000, "post-unwatch job completion");
+        await new Promise((resolve) => setTimeout(resolve, 120));
+
+        const listedDecisionEvents = await client.factoryEventsList({
+          topic: "factory.decision.*",
+          limit: 50,
+        });
+        const decisionTopics = listedDecisionEvents.events.map((ev) => ev.topic);
+        const allJobEvents = await client.factoryEventsList({
+          topic: "factory.job.completed",
+          limit: 50,
+        });
+
+        const passed =
+          disabled.actor.enabled === false &&
+          turnsWhileDisabled.length === 0 &&
+          enabled.actor.enabled === true &&
+          Boolean(enabledJob.id) &&
+          turnWhileEnabled.status === "Completed" &&
+          initialDecisions.decisions.length === 0 &&
+          openDecisions.decisions.length === 2 &&
+          answered.decision.status === "answered" &&
+          cancelled.decision.status === "cancelled" &&
+          decisionTopics.includes("factory.decision.created") &&
+          decisionTopics.includes("factory.decision.answered") &&
+          decisionTopics.includes("factory.decision.cancelled") &&
+          allJobEvents.events.length >= 3 &&
+          watchedEvents.length === countBeforeUnwatch;
+
+        record(
+          "ops.operator-control-plane-events-decisions-and-actor-toggle",
+          passed,
+          `disabledTurns=${turnsWhileDisabled.length} enabledTurn=${turnWhileEnabled.status} openDecisions=${openDecisions.decisions.length} decisionEvents=${decisionTopics.length} watchedBeforeUnwatch=${countBeforeUnwatch} watchedAfterUnwatch=${watchedEvents.length}`,
+        );
+        summary.controlPlane = {
+          disabledTurns: turnsWhileDisabled.length,
+          enabledActorTurnStatus: turnWhileEnabled.status,
+          openDecisions: openDecisions.decisions.length,
+          answeredStatus: answered.decision.status,
+          cancelledStatus: cancelled.decision.status,
+          watchedEventsBeforeUnwatch: countBeforeUnwatch,
+          unwatchHeld: watchedEvents.length === countBeforeUnwatch,
+        };
+      } finally {
+        client?.close();
+        await server.close();
+      }
+    }
+
+    return summary;
+  } finally {
+    for (const id of createdWorktreeIds) {
+      await manager.cleanup(id, true).catch(() => undefined);
+    }
+    for (const [key, value] of Object.entries(prevTmp)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+};
+
 export const runFactoryGateCert = async () => {
   const tempRoot = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-factory-cert-")),
@@ -1386,6 +2155,7 @@ export const runFactoryGateCert = async () => {
     const worktreeBwrapAndGc = await runWorktreeBwrapAndGcChecks(tempRoot, record);
     const rssBackpressure = await runRssBackpressureChecks(tempRoot, record);
     const wave5 = await runWave5Checks(tempRoot, record);
+    const wave6 = await runWave6Checks(tempRoot, record);
 
     const evaluation = {
       passed: checks.every((entry) => entry.passed),
@@ -1408,6 +2178,7 @@ export const runFactoryGateCert = async () => {
         worktreeBwrapAndGc,
         rssBackpressure,
         wave5,
+        wave6,
       },
       evaluation,
     };

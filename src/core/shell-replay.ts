@@ -1,14 +1,14 @@
 /** Retained monitor lines per task; burst gaps between them stay disclosed. */
-export const SHELL_REPLAY_LINES = 256;
+const SHELL_REPLAY_LINES = 256;
 /** Lines returned by one tasks.watch call; `more` signals the rest. */
-export const SHELL_WATCH_PAGE_LINES = 64;
+const SHELL_WATCH_PAGE_LINES = 64;
 
 /**
  * A cursor range `(after, next]` with no retained line. `burst` positions were
  * coalesced by the monitor inside one delivery interval; `evicted` positions
  * aged out of the replay ring before this cursor read them.
  */
-export interface ShellReplayLoss {
+interface ShellReplayLoss {
   after: number;
   next: number;
   reason: "burst" | "evicted";

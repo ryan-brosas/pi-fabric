@@ -17,7 +17,7 @@
 //
 // Imports pi-durable for types only, and no Node module.
 import type { Context } from "@earendil-works/chord/context";
-import type { JsonObject, TaskDocToken, ToolExecutionApi } from "@earendil-works/pi-durable";
+import type { TaskDocToken, ToolExecutionApi } from "@earendil-works/pi-durable";
 import { journalShimSource } from "./runtime/journal-shim.js";
 import type { FabricJournalDelivery, FabricJournalDriver, FabricJournalOutcome, FabricJournalStop } from "./runtime/kernel.js";
 import { stableDigest } from "./runtime/sha256.js";
@@ -60,7 +60,7 @@ export type FabricRunState = {
 };
 
 /** The journal document of one fabric_exec task; it retires with the task. */
-export const FabricRunDoc = {
+const FabricRunDoc = {
   definition: {
     kind: "pi-fabric.exec-run",
     version: 1,
@@ -78,10 +78,10 @@ export class FabricDurableJournalRefusal extends Error {
 const refusal = (reason: string): FabricDurableJournalRefusal =>
   new FabricDurableJournalRefusal(`fabric_exec could not resume after an interruption: ${reason}. The program did not run again.`);
 
-export const durableJournalDigest = (args: unknown): string => stableDigest(args ?? {});
+const durableJournalDigest = (args: unknown): string => stableDigest(args ?? {});
 
 /** The tool or action a bridge ref names: tools.call and tools.<name> carry it in their arguments. */
-export const callTarget = (ref: string, args: Record<string, unknown>): { ref: string; args: unknown } =>
+const callTarget = (ref: string, args: Record<string, unknown>): { ref: string; args: unknown } =>
   ref === "fabric.$call" && typeof args.ref === "string" ? { ref: args.ref, args: args.args ?? {} }
     : ref === "fabric.$nativeTool" && typeof args.name === "string" ? { ref: args.name, args: args.args ?? {} }
       : { ref, args };
@@ -253,5 +253,3 @@ export const maybeRanReport = (call: string, replayed: number): string => [
   "The program stopped here and this call was not repeated. Check whether it took effect, or ask the user, before running it or the rest of the program again.",
 ].join("\n");
 
-/** Extra JSON for the model-facing result of a journaled call; exported for tests. */
-export type FabricRunStateJson = FabricRunState & JsonObject;

@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resolveFabricIdentity } from "../main-agent.js";
 
-export const HANDOFF_CONTINUATION_MESSAGE_TYPE = "pi-fabric-handoff-continuation";
+const HANDOFF_CONTINUATION_MESSAGE_TYPE = "pi-fabric-handoff-continuation";
 
 const EXECUTOR_CONTINUATION_PROMPT = [
   "[Fabric continuation] Your nested trajectory handoff failed; the boundary result above contains the reason and any partial work. This did not complete your original assignment.",

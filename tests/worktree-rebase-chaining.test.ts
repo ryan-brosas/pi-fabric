@@ -175,6 +175,20 @@ describe("merge autoRebase", () => {
     expect(fs.existsSync(path.join(gitDir, "rebase-apply"))).toBe(false);
   });
 
+  it("skips auto-rebase when the parent checkout has tracked changes", async () => {
+    const manager = new WorktreeManager();
+    const id = "pd00000011112222";
+    const { root, lease } = await setupMovedBase(manager, id);
+    const branchBefore = git(lease.path, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(root, "a.txt"), "one\ntwo\ndirty\n");
+    const result = await manager.merge(id, { strategy: "ff-only", autoRebase: true });
+    expect(result.merged).toBe(false);
+    expect(result.rebased).toBeUndefined();
+    expect(git(lease.path, "rev-parse", "HEAD")).toBe(branchBefore);
+    const gitDir = path.resolve(lease.path, git(lease.path, "rev-parse", "--git-dir"));
+    expect(fs.existsSync(path.join(gitDir, "rebase-merge"))).toBe(false);
+  });
+
   it("dryRun never rebases", async () => {
     const manager = new WorktreeManager();
     const id = "dr00000011112222";

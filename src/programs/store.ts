@@ -14,7 +14,7 @@ import { writeJsonAtomicAsync } from "../core/atomic-write.js";
 // Promotion and retirement are host/user operations: the `programs` provider
 // never calls them.
 
-export type FabricProgramKind = "fabric" | "jev";
+type FabricProgramKind = "fabric" | "jev";
 export type FabricProgramKernel = "typescript" | "python";
 export type FabricProgramStatus = "candidate" | "promoted" | "retired";
 
@@ -59,12 +59,12 @@ interface ProgramIndex {
   names: Record<string, Array<{ digest: string; createdAt: number }>>;
 }
 
-export const PROGRAM_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+const PROGRAM_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const MAX_PROGRAM_NAME_CHARS = 64;
 export const MAX_PROGRAM_CODE_CHARS = 65_536;
 export const MAX_PROGRAM_DESCRIPTION_CHARS = 1_000;
-export const MAX_PROGRAM_SCHEMA_BYTES = 16 * 1024;
-export const MAX_PROGRAM_INPUT_BYTES = 64 * 1024;
+const MAX_PROGRAM_SCHEMA_BYTES = 16 * 1024;
+const MAX_PROGRAM_INPUT_BYTES = 64 * 1024;
 export const MAX_PROGRAM_REF_CHARS = 129;
 const MAX_PROGRAM_NAMES = 1_024;
 const MAX_PROGRAM_VERSIONS = 256;
@@ -105,7 +105,7 @@ export const programDigest = (content: Pick<FabricProgramRecord, "kind" | "kerne
 export const programRef = (record: Pick<FabricProgramRecord, "name" | "digest">, full = false): string =>
   `${record.name}@${full ? record.digest : record.digest.slice(0, MIN_DIGEST_PREFIX)}`;
 
-export const assertProgramName = (value: unknown): string => {
+const assertProgramName = (value: unknown): string => {
   if (typeof value !== "string" || value.length === 0 || value.length > MAX_PROGRAM_NAME_CHARS || !PROGRAM_NAME_PATTERN.test(value)) {
     throw new Error(`Invalid program name: use 1-${MAX_PROGRAM_NAME_CHARS} characters of [a-z0-9._-], starting with a letter or digit`);
   }
@@ -166,7 +166,7 @@ const normalizeJevProgram = (value: unknown): Record<string, unknown> => {
 };
 
 /** Validates save arguments into the content-addressed record (status candidate). */
-export const buildProgramRecord = (input: FabricProgramSaveInput, defaultKernel: FabricProgramKernel, now = Date.now()): FabricProgramRecord => {
+const buildProgramRecord = (input: FabricProgramSaveInput, defaultKernel: FabricProgramKernel, now = Date.now()): FabricProgramRecord => {
   const name = assertProgramName(input.name);
   const kind = input.kind ?? "fabric";
   if (kind !== "fabric" && kind !== "jev") throw new Error('Program kind must be "fabric" or "jev"');
@@ -225,7 +225,7 @@ const readRecordFile = (file: string): FabricProgramRecord | undefined => {
   return typed;
 };
 
-export const summarizeProgram = (record: FabricProgramRecord): FabricProgramSummary => ({
+const summarizeProgram = (record: FabricProgramRecord): FabricProgramSummary => ({
   ref: programRef(record),
   name: record.name,
   digest: record.digest,

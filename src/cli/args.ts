@@ -2,8 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import type { FabricThinking } from "../thinking.js";
 
-export type CliMode = "tui" | "text" | "json" | "rpc" | "compat-pi";
-
 export interface ParsedFabricCliArgs {
   subcommand?:
     | "mesh"

@@ -211,7 +211,7 @@ export interface BridgedCommandInfo {
   source: string;
 }
 
-export type BridgedInputResult =
+type BridgedInputResult =
   | { action: "handled" }
   | { action: "continue" }
   | {
@@ -219,7 +219,7 @@ export type BridgedInputResult =
       content: string | Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
     };
 
-export type BridgedUserBashResult =
+type BridgedUserBashResult =
   | { handled: true; exitCode: number; output: string }
   | { handled: false; command: string };
 

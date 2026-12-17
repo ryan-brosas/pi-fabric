@@ -522,6 +522,33 @@ async function listChangedFiles(cwd: string): Promise<string[]> {
   }
 }
 
+/** Serializable verify-loop progress handed to `onCheckpoint` and accepted back as `resume`. */
+export interface VerifyFixLoopCheckpointState {
+  phase: VerifiedVerifyGateState["phase"];
+  fixRounds: number;
+  attempts: CodingPipelineVerifyAttempt[];
+  tamperedFiles?: string[];
+  oracleTampered?: boolean;
+  /** Repair round whose repair turn was dispatched (set while Repairing). */
+  activeRepairRound?: number;
+  /** Repair round whose repair turn already finished (set while Repairing). */
+  repairTurnDoneRound?: number;
+}
+
+export interface VerifyFixLoopResume {
+  phase: string;
+  fixRounds: number;
+  attempts: readonly unknown[];
+  tamperedFiles?: readonly string[];
+  oracleTampered?: boolean;
+  activeRepairRound?: number;
+  repairTurnDoneRound?: number;
+  /** Original oracle baseline; never re-captured on resume. */
+  baseline?: OracleBaselineSnapshot;
+}
+
+const VERIFY_GATE_PHASES: readonly string[] = ["Idle", "Verifying", "Repairing", "Passed", "Failed"];
+
 export async function runVerifyFixLoop(params: {
   cwd: string;
   config: ResolvedVerifyConfig;
@@ -530,28 +557,113 @@ export async function runVerifyFixLoop(params: {
   requestFix?: (prompt: string, attempt: CodingPipelineVerifyAttempt, round: number) => Promise<boolean>;
   signal?: AbortSignal;
   onAttempt?: (attempt: CodingPipelineVerifyAttempt) => void;
+  /** Resume a crashed loop from a persisted checkpoint instead of starting from Idle. */
+  resume?: VerifyFixLoopResume;
+  /** Called after every state change; failures are swallowed. Not called on abort. */
+  onCheckpoint?: (state: VerifyFixLoopCheckpointState) => void | Promise<void>;
 }): Promise<CodingPipelineVerifyResult> {
-  const { cwd, config, requestFix, signal, onAttempt } = params;
+  const { cwd, config, requestFix, signal, onAttempt, resume, onCheckpoint } = params;
   const maxFixRounds = config.maxFixRounds;
   const oraclePolicy: VerifyOraclePolicy = config.protectTests ?? "existing";
-  let baseline = params.baseline;
-  if (baseline === undefined && oraclePolicy !== false) {
+  let baseline = resume?.baseline ?? params.baseline;
+  if (baseline === undefined && oraclePolicy !== false && !resume) {
     baseline = await captureOracleBaseline(cwd, {
       ...(config.protectedTestPatterns ? { extraPatterns: config.protectedTestPatterns } : {}),
     });
   }
 
-  let state: VerifiedVerifyGateState = { phase: "Idle", fixRounds: 0 };
   const attempts: CodingPipelineVerifyAttempt[] = [];
   const allTamperedFiles = new Set<string>();
   let anyOracleTampered = false;
+  let state: VerifiedVerifyGateState = { phase: "Idle", fixRounds: 0 };
+  let resumePhase: VerifiedVerifyGateState["phase"] = "Idle";
+  if (resume) {
+    for (const raw of resume.attempts) attempts.push(raw as CodingPipelineVerifyAttempt);
+    for (const file of resume.tamperedFiles ?? []) allTamperedFiles.add(file);
+    for (const attempt of attempts) {
+      for (const file of attempt.tamperedFiles ?? []) allTamperedFiles.add(file);
+      if (attempt.oracleTampered) anyOracleTampered = true;
+    }
+    if (resume.oracleTampered) anyOracleTampered = true;
+    if (VERIFY_GATE_PHASES.includes(resume.phase) && resume.phase !== "Idle") {
+      resumePhase = resume.phase as VerifiedVerifyGateState["phase"];
+      // Repairing with no attempt to repair from degrades to a fresh verify.
+      if (resumePhase === "Repairing" && attempts.length === 0) resumePhase = "Verifying";
+      state = { phase: resumePhase, fixRounds: resume.fixRounds };
+    }
+  }
 
-  let outcome = stepDaemonVerifyGate(maxFixRounds, state, {
-    type: "Evaluate",
-    hasVerify: true,
-    passed: false,
-  });
-  state = outcome.next;
+  const emit = async (extra: {
+    activeRepairRound?: number;
+    repairTurnDoneRound?: number;
+  } = {}): Promise<void> => {
+    if (!onCheckpoint) return;
+    try {
+      await onCheckpoint({
+        phase: state.phase,
+        fixRounds: state.fixRounds,
+        attempts: attempts.slice(),
+        ...(allTamperedFiles.size > 0 ? { tamperedFiles: [...allTamperedFiles].sort() } : {}),
+        ...(anyOracleTampered ? { oracleTampered: true } : {}),
+        ...extra,
+      });
+    } catch {
+      // Checkpoint persistence is best effort and must not break verification.
+    }
+  };
+
+  let outcome: ReturnType<typeof stepDaemonVerifyGate>;
+  if (state.phase === "Idle") {
+    outcome = stepDaemonVerifyGate(maxFixRounds, state, {
+      type: "Evaluate",
+      hasVerify: true,
+      passed: false,
+    });
+    state = outcome.next;
+  }
+
+  /** Runs (or skips, when already done) one repair turn. Returns false when the loop must stop. */
+  const repair = async (
+    attempt: CodingPipelineVerifyAttempt,
+    repairAlreadyDone: boolean,
+  ): Promise<boolean> => {
+    if (!repairAlreadyDone) {
+      if (!requestFix) {
+        outcome = stepDaemonVerifyGate(maxFixRounds, state, { type: "Abort" });
+        state = outcome.next;
+        return false;
+      }
+      const attemptIndex = attempts.lastIndexOf(attempt);
+      const previousDiagnostics =
+        attemptIndex > 0 ? attempts[attemptIndex - 1]?.diagnostics : undefined;
+      const changedFiles = await listChangedFiles(cwd);
+      const prompt = formatVerifyRepairPrompt(attempt, state.fixRounds, maxFixRounds, {
+        ...(previousDiagnostics ? { previousDiagnostics } : {}),
+        ...(changedFiles.length > 0 ? { changedFiles } : {}),
+      });
+      let fixed = false;
+      try {
+        fixed = await requestFix(prompt, attempt, state.fixRounds);
+      } catch {
+        fixed = false;
+      }
+      if (!fixed || signal?.aborted) {
+        outcome = stepDaemonVerifyGate(maxFixRounds, state, { type: "Abort" });
+        state = outcome.next;
+        return false;
+      }
+      await emit({ activeRepairRound: state.fixRounds, repairTurnDoneRound: state.fixRounds });
+    }
+    outcome = stepDaemonVerifyGate(maxFixRounds, state, { type: "RepairDone" });
+    state = outcome.next;
+    await emit();
+    return true;
+  };
+
+  if (resumePhase === "Repairing") {
+    const lastAttempt = attempts[attempts.length - 1]!;
+    await repair(lastAttempt, resume?.repairTurnDoneRound === state.fixRounds);
+  }
 
   while (state.phase === "Verifying") {
     if (signal?.aborted) {
@@ -616,32 +728,10 @@ export async function runVerifyFixLoop(params: {
       oracleTampered,
     });
     state = outcome.next;
+    await emit(state.phase === "Repairing" ? { activeRepairRound: state.fixRounds } : {});
 
     if (outcome.action === "DispatchFix") {
-      if (!requestFix) {
-        outcome = stepDaemonVerifyGate(maxFixRounds, state, { type: "Abort" });
-        state = outcome.next;
-        break;
-      }
-      const previousDiagnostics = attempts.length > 1 ? attempts[attempts.length - 2]?.diagnostics : undefined;
-      const changedFiles = await listChangedFiles(cwd);
-      const prompt = formatVerifyRepairPrompt(attempt, state.fixRounds, maxFixRounds, {
-        ...(previousDiagnostics ? { previousDiagnostics } : {}),
-        ...(changedFiles.length > 0 ? { changedFiles } : {}),
-      });
-      let fixed = false;
-      try {
-        fixed = await requestFix(prompt, attempt, state.fixRounds);
-      } catch {
-        fixed = false;
-      }
-      if (!fixed || signal?.aborted) {
-        outcome = stepDaemonVerifyGate(maxFixRounds, state, { type: "Abort" });
-        state = outcome.next;
-        break;
-      }
-      outcome = stepDaemonVerifyGate(maxFixRounds, state, { type: "RepairDone" });
-      state = outcome.next;
+      if (!(await repair(attempt, false))) break;
     }
   }
 

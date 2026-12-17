@@ -266,7 +266,7 @@ const serializedBytes = (value: unknown): number =>
   Buffer.byteLength(JSON.stringify(value), "utf8");
 
 /** Drops trailing operations (never totals) until the projection fits. */
-export const trimFabricAssessmentTrace = (
+const trimFabricAssessmentTrace = (
   trace: FabricAssessmentTraceV1,
   maxBytes: number,
 ): FabricAssessmentTraceV1 => {

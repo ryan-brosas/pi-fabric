@@ -27,7 +27,7 @@ import type { VerifiedVerifyGatePhase } from "../verified/daemon.js";
 import type { FabricWritePolicy } from "./write-guard.js";
 
 /** Fabric run transports plus adapter-owned ("hosted") runs. */
-export type AgentRunTransport = FabricAgentTransport | "hosted";
+type AgentRunTransport = FabricAgentTransport | "hosted";
 
 /**
  * A terminal outcome Fabric cannot vouch for: the run may or may not have done
@@ -410,7 +410,7 @@ export interface AgentRunCarryOver {
 }
 
 /** `agents.launchWrapper` for one launch, with the run facts the wrapper receives. */
-export interface AgentLaunchWrapper {
+interface AgentLaunchWrapper {
   /** Argv prefix; the transport runs `[...argv, runtime, workerPath, ...workerArguments]`. */
   argv: string[];
   /** The run directory holding the status, lifecycle, log and steer files. */

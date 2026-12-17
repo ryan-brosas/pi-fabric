@@ -22,7 +22,7 @@ import {
 export const MAX_COMPACTION_SEED_CHARS = 8192;
 
 /** Pi custom-message type of the seed Fabric sends after a committed compaction. */
-export const COMPACTION_SEED_MESSAGE_TYPE = "fabric-compaction-seed";
+const COMPACTION_SEED_MESSAGE_TYPE = "fabric-compaction-seed";
 
 /**
  * Pi delivery for a seed: a message that starts a turn, queued as a

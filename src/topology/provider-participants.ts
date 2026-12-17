@@ -20,11 +20,11 @@ import type {
   FabricParticipantSource,
 } from "./types.js";
 
-export const PROVIDER_PARTICIPANT_PREFIX = "provider:";
+const PROVIDER_PARTICIPANT_PREFIX = "provider:";
 /** Owned-work cancellation reason passed to `stop()` when a program ends early. */
 export const PROGRAM_CANCELLED_REASON = "program_cancelled";
 /** Total bound for the parallel owned-work stop sweep after cancellation. */
-export const OWNED_WORK_STOP_TIMEOUT_MS = 5_000;
+const OWNED_WORK_STOP_TIMEOUT_MS = 5_000;
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const KIND_PATTERN = /^[a-z][a-z0-9._-]{0,31}$/;
@@ -37,7 +37,7 @@ const MAX_ACTIVE = 256;
 const MAX_SETTLED = 64;
 const SETTLED_STATUSES = new Set(["completed", "failed", "stopped"]);
 
-export type ProviderParticipantStatus = "running" | FabricParticipantSettlement["status"];
+type ProviderParticipantStatus = "running" | FabricParticipantSettlement["status"];
 
 export interface ProviderParticipantStopOutcome {
   ref: string;

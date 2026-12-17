@@ -5,7 +5,7 @@ const PHASES = ["Staged", "Active", "Retiring", "Closing", "Closed", "Failed"] a
 const EVENTS = ["Inspect", "Activate", "Retire", "DropOwner", "Revoke", "Retain", "Release", "Begin", "End", "Shut", "Complete", "Abort"] as const;
 const COMMANDS = ["Denied", "Granted", "StartClose"] as const;
 
-export type BindingPhase = { $: (typeof PHASES)[number] };
+type BindingPhase = { $: (typeof PHASES)[number] };
 export interface BindingLife { $: "Life"; phase: BindingPhase; owner: boolean; holds: number; calls: number; revoked: boolean }
 export type BindingEvent = { $: "Inspect" | "Activate" | "Retire" | "DropOwner" | "Revoke" | "Release" | "End" | "Shut" | "Complete" | "Abort" } | { $: "Retain" | "Begin"; cleanup: boolean };
 export interface BindingOutcome { $: "Outcome"; next: BindingLife; command: { $: (typeof COMMANDS)[number] } }

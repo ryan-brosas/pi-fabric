@@ -12,7 +12,7 @@ import type { ResolvedFabricAction } from "./action-registry.js";
 // A hook that throws, times out, or answers malformed fails closed as a deny.
 
 /** "program": a fabric_exec program. "jev": a Jev program launched from one. */
-export type FabricActionPolicyCallerV1 = "program" | "jev";
+type FabricActionPolicyCallerV1 = "program" | "jev";
 
 export interface FabricActionPolicyContextV1 {
   caller: FabricActionPolicyCallerV1;
@@ -32,7 +32,7 @@ export interface FabricActionPolicyInputV1 {
   signal: AbortSignal;
 }
 
-export type FabricActionPolicyDecisionV1 =
+type FabricActionPolicyDecisionV1 =
   | { decision: "allow" }
   | { decision: "deny"; reason: string }
   | { decision: "hold"; reason: string }
@@ -50,7 +50,7 @@ export interface FabricActionPolicyVerdict {
   reason?: string;
 }
 
-export const DEFAULT_ACTION_POLICY_HOOK_TIMEOUT_MS = 5_000;
+const DEFAULT_ACTION_POLICY_HOOK_TIMEOUT_MS = 5_000;
 const MAX_REASON_CHARS = 500;
 
 // Same alphabet as a decisions `source`, so a name is safe in an error message.

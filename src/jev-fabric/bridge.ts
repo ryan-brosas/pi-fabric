@@ -29,7 +29,7 @@ export interface DurableShellBridgeOptions {
   notify?: ((request: DurableNotifyRequest) => Promise<(command: string) => string>) | undefined;
 }
 
-export interface DurableNotifyRequest {
+interface DurableNotifyRequest {
   topic: string;
   kind?: string | undefined;
   taskId: string;

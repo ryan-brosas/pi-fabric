@@ -26,7 +26,7 @@ const KNOWN_STANDARD_GLOBALS: ReadonlySet<string> = new Set([
 ]);
 
 // The Worker-safe half (no node:path) lives in transpile.ts; re-exported for existing importers.
-export { transpileFabricCodeWithSourceMap, wrapFabricGuestCode, type FabricTranspileResult } from "./transpile.js";
+export { transpileFabricCodeWithSourceMap, wrapFabricGuestCode } from "./transpile.js";
 
 export interface FabricTypeError {
   line: number;

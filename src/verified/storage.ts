@@ -17,7 +17,7 @@ const serialize = (value: unknown): string => {
   return json;
 };
 
-export type StorageTransition =
+type StorageTransition =
   | { kind: "put"; key: string; value: unknown; identity: MeshIdentity; version: number; highWater: number }
   | { kind: "delete"; key: string; version: number; highWater: number }
   | { kind: "unchanged" };

@@ -3,11 +3,11 @@ import type { JevRequest, JevResponse } from "../jev/types.js";
 import { sanitizeMcpRefPart } from "../ref-names.js";
 import { scoreActionSearch, type ResolvedFabricAction } from "./action-registry.js";
 
-export const DEFAULT_SEMANTIC_CANDIDATE_LIMIT = 127;
-export const DEFAULT_SEMANTIC_MIN_PROBABILITY = 0.2;
+const DEFAULT_SEMANTIC_CANDIDATE_LIMIT = 127;
+const DEFAULT_SEMANTIC_MIN_PROBABILITY = 0.2;
 const DESCRIPTION_BYTES = 512;
 
-export type SemanticSearchErrorCode =
+type SemanticSearchErrorCode =
   | "disabled"
   | "empty_query"
   | "invalid_search_mode"
@@ -19,7 +19,7 @@ export type SemanticSearchErrorCode =
   | "rate_limited"
   | "service_unavailable";
 
-export type SemanticSearchBackend =
+type SemanticSearchBackend =
   | {
       requested: "semantic";
       used: "semantic";
@@ -61,7 +61,7 @@ const truncateUtf8 = (value: string, maxBytes: number): string => {
 const stableHash = (value: string): string =>
   createHash("sha256").update(value).digest("hex");
 
-export const mcpServerOf = (action: ResolvedFabricAction): string | undefined => {
+const mcpServerOf = (action: ResolvedFabricAction): string | undefined => {
   if (action.provider !== "mcp") return undefined;
   if (action.name.startsWith("$")) return undefined;
   if (typeof action.namespace === "string" && action.namespace.length > 0) return action.namespace;
@@ -80,7 +80,7 @@ const blockedSet = (blockedServers: readonly string[]): Set<string> => {
   return blocked;
 };
 
-export const isMcpServerBlocked = (
+const isMcpServerBlocked = (
   server: string | undefined,
   blockedServers: readonly string[],
 ): boolean => {

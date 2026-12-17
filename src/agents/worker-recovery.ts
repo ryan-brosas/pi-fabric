@@ -40,7 +40,7 @@ export const WORKER_RECOVERY_MAX_BYTES = 8 * 1_048_576;
 const boundedString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= MAX_STRING;
 
-export const workerRecoveryPath = (runDirectory: string): string =>
+const workerRecoveryPath = (runDirectory: string): string =>
   path.join(runDirectory, WORKER_RECOVERY_FILE);
 
 export const writeWorkerRecovery = (runDirectory: string, record: WorkerRecoveryRecord): void => {

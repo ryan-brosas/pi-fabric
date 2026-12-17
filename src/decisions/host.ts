@@ -29,7 +29,7 @@ import {
 // (approvals.headless "decision") and routed child dialogs
 // (agents.childQuestions "route").
 
-export const DEFAULT_HEADLESS_APPROVAL_TIMEOUT_MS = 300_000;
+const DEFAULT_HEADLESS_APPROVAL_TIMEOUT_MS = 300_000;
 const DEFAULT_CHILD_QUESTION_TIMEOUT_MS = 600_000;
 const CANCELLED: AgentChildQuestionResponse = { cancelled: true };
 

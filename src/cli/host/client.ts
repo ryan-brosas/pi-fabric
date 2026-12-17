@@ -58,7 +58,7 @@ export interface InteractiveHostClientOptions {
   requestTimeoutMs?: number;
 }
 
-export function readLiveInteractiveHostOwner(paths: InteractiveHostPaths): InteractiveHostOwnerRecord | undefined {
+function readLiveInteractiveHostOwner(paths: InteractiveHostPaths): InteractiveHostOwnerRecord | undefined {
   try {
     const raw = JSON.parse(fs.readFileSync(paths.ownerPath, "utf8")) as Partial<InteractiveHostOwnerRecord>;
     if (

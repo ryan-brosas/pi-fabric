@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const MAX_RUNNER_MODULE_ENTRIES = 64;
-export const MAX_RUNNER_MODULE_SPECIFIER_CHARS = 4_096;
+const MAX_RUNNER_MODULE_SPECIFIER_CHARS = 4_096;
 const ABS_PATH_SPECIFIER_PATTERN = /^(?:\/|[A-Za-z]:[\\/])/;
 const ABS_FILE_URL_PREFIX_PATTERN = /^file:\/\/(?:\/|localhost\/)/i;
 const ABS_FILE_URL_PATHNAME_PATTERN = /^\/(?:[A-Za-z]:\/|[^/])/;

@@ -37,7 +37,7 @@ interface FabricPrewalkContinuation extends FabricPrewalkArm {
 // The readiness kind a claim snapshotted, kept on the handing-off and
 // continuation statuses so read-only surfaces can distinguish a consumed
 // recorded plan from an arm that never recorded one.
-export type FabricPrewalkClaimedReadiness = "planned" | "disabled" | "unplanned";
+type FabricPrewalkClaimedReadiness = "planned" | "disabled" | "unplanned";
 
 export type FabricPrewalkStatus =
   | { state: "idle" }

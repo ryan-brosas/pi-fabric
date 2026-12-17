@@ -7,7 +7,7 @@ import { modelCompactionKey, outputReserveBreached } from "./threshold.js";
 // programs decide what to do with the band (request a compaction, narrow the
 // carry list, hand off, or ignore it).
 
-export type CompactionPressureBand = "ok" | "warn" | "urgent" | "unknown";
+type CompactionPressureBand = "ok" | "warn" | "urgent" | "unknown";
 
 export interface CompactionPressure {
   tokens: number | null;

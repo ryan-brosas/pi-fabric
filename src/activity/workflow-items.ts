@@ -6,8 +6,7 @@ import {
 
 import { isWorkflowItemId, WORKFLOW_ITEM_ID_MAX_CHARS } from "./store.js";
 
-export { isWorkflowItemId, WORKFLOW_ITEM_ID_MAX_CHARS };
-export const WORKFLOW_ITEM_META_MAX_BYTES = 2 * 1024;
+const WORKFLOW_ITEM_META_MAX_BYTES = 2 * 1024;
 const MAX_META_DEPTH = 8;
 const MAX_LABEL_CHARS = 120;
 

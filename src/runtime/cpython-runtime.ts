@@ -58,7 +58,7 @@ const executable = async (binary: string, cwd: string): Promise<string> => {
 // bwrap as a usable one. The seccomp filter rides in on fd 4, so a probe can
 // leave the seccomp arguments off.
 export const LINUX_BWRAP_ISOLATION_ARGS = ["--ro-bind", "/", "/", "--unshare-all", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev"] as const;
-export const LINUX_BWRAP_SECCOMP_ARGS = ["--seccomp", "4"] as const;
+const LINUX_BWRAP_SECCOMP_ARGS = ["--seccomp", "4"] as const;
 
 const launch = async (binary: string, enforce: boolean, cwd: string): Promise<{ command: string; args: string[]; seccomp?: Buffer }> => {
   const python = await executable(binary, cwd);

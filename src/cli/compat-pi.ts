@@ -235,7 +235,7 @@ async function flushStdout(): Promise<void> {
   }
 }
 
-export async function pickSessionInteractively(
+async function pickSessionInteractively(
   cwd: string,
   sessionDir: string | undefined,
   agentDir: string,

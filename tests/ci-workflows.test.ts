@@ -132,6 +132,20 @@ describe("CI Node runtime prerequisites", () => {
     for (const name of required) expect(files.filter(file => file === `tests/${name}.test.ts`)).toHaveLength(1);
   });
 
+  it("runs factory gate certification on Linux only, right after the bundled kernel check", () => {
+    const workflow = readWorkflow("test.yml");
+    const steps = stepsOf(workflow, "check");
+    const dist = steps.findIndex((step) => step.run === "bun run proof:dist");
+    const certify = steps.findIndex((step) => step.run === "bun run certify:factory");
+    expect(dist).toBeGreaterThanOrEqual(0);
+    expect(certify).toBe(dist + 1);
+    expect(steps[certify]!.name).toBe("Run factory gate certification");
+    expect(steps[certify]!.if).toBe(OS_GATES.linux);
+    expect(runText(workflow, "windows")).not.toContain("bun run certify:factory");
+    expect(runText(workflow, "linux")).toContain("bun run certify:factory");
+    expect((manifest.scripts as Record<string, string>)["certify:factory"]).toBeTruthy();
+  });
+
   it("checks conventional commit messages in Linux CI", () => {
     const steps = stepsOf(readWorkflow("test.yml"), "static");
     const step = steps.find((entry) => entry.run === "bun run lint:commits");

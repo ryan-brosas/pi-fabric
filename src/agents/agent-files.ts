@@ -14,7 +14,7 @@ import { isFabricRunnerId } from "./runner-registry.js";
  * lazyEntryPoints in scripts/build.mjs). Nothing here runs at startup.
  */
 
-export type AgentFileScope = "user" | "project";
+type AgentFileScope = "user" | "project";
 
 export interface AgentFileRoots {
   /** Directory that holds the project's .pi folder; the root Fabric already uses for the mesh. */
@@ -26,13 +26,13 @@ export interface AgentFileRoots {
 }
 
 /** Folders searched for agent files, lowest to highest precedence. The one place that names them. */
-export const AGENT_FILE_FOLDERS: ReadonlyArray<{ scope: AgentFileScope; dir(roots: { agentDir: string; projectRoot: string }): string }> = [
+const AGENT_FILE_FOLDERS: ReadonlyArray<{ scope: AgentFileScope; dir(roots: { agentDir: string; projectRoot: string }): string }> = [
   { scope: "user", dir: ({ agentDir }) => path.join(agentDir, "agents") },
   { scope: "project", dir: ({ projectRoot }) => path.join(projectRoot, ".pi", "agents") },
 ];
 
 /** Request fields an agent file can fill. A field the caller passes on the call always wins. */
-export interface AgentFileRequest {
+interface AgentFileRequest {
   systemPrompt?: string;
   model?: string;
   tools?: string[];
@@ -66,7 +66,7 @@ export interface AgentFileListing {
   error?: string;
 }
 
-export class AgentFileError extends Error {}
+class AgentFileError extends Error {}
 
 const MAX_AGENT_FILE_BYTES = 256 * 1024;
 const MAX_FILES_PER_FOLDER = 500;
@@ -90,7 +90,7 @@ const isMapping = (value: unknown): value is Record<string, unknown> =>
 const show = (value: unknown): string => JSON.stringify(String(value).slice(0, 40));
 
 /** Parse one agent file. Every refusal names the file and, where it can, the line. */
-export const parseAgentFile = (source: string, file: string, scope: AgentFileScope): AgentDefinition => {
+const parseAgentFile = (source: string, file: string, scope: AgentFileScope): AgentDefinition => {
   const fail = (detail: string, line?: number): never => {
     throw new AgentFileError("Agent file " + file + (line === undefined ? "" : ":" + line) + ": " + detail);
   };

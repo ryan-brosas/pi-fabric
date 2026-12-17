@@ -2,15 +2,6 @@ import type { CapturedToolCatalog } from "../capture/catalog.js";
 import type { FabricKernel } from "../runtime/kernel.js";
 import { isCodemodeScriptGuideline, PI_CORE_TOOL_NAMES } from "./pi-tools.js";
 
-/**
- * An override line about "a codemode script" describes Pi's native codemode
- * results (`nativeTools.*`, or `tools.*` in the native profile), not the
- * Fabric results of `pi.*` and `extensions.*`. Dropped here (and relabelled
- * "nativeTools only: " on the fabric_exec description in the additive profile);
- * the compatibility block below states what holds for programs.
- */
-export { isCodemodeScriptGuideline };
-
 /** Fabric-authored program contract for an anchor-aware read override (hashline). */
 export const ANCHOR_READ_COMPATIBILITY_GUIDANCE = [
   "Program results with this read override:",
@@ -64,6 +55,13 @@ export const coreOverridePromptGuidance = (
     if (entry.definition.promptSnippet) {
       lines.push(`Additional guidance for \`pi.${name}\`: ${entry.definition.promptSnippet}`);
     }
+    /**
+     * An override line about "a codemode script" describes Pi's native codemode
+     * results (`nativeTools.*`, or `tools.*` in the native profile), not the
+     * Fabric results of `pi.*` and `extensions.*`. Dropped here (and relabelled
+     * "nativeTools only: " on the fabric_exec description in the additive profile);
+     * the compatibility block below states what holds for programs.
+     */
     const guidelines = (entry.definition.promptGuidelines ?? []).filter((guideline) => !isCodemodeScriptGuideline(guideline));
     if (guidelines.length > 0) {
       lines.push(`Guidelines for \`pi.${name}\`:`);

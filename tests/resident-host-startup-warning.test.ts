@@ -17,7 +17,6 @@ const CANCEL_FAILURE = "Timed out acquiring Fabric mesh lock (startup-warning te
 vi.mock("../src/decisions/host.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/decisions/host.js")>();
   return {
-    DEFAULT_HEADLESS_APPROVAL_TIMEOUT_MS: actual.DEFAULT_HEADLESS_APPROVAL_TIMEOUT_MS,
     routeChildQuestion: actual.routeChildQuestion,
     requestHeadlessApproval: actual.requestHeadlessApproval,
     cancelOrphanedChildQuestions: async () => {

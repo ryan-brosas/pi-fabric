@@ -29,7 +29,7 @@ import path from "node:path";
  * group and other write from it, and creates the folder without following links.
  */
 export const DURABLE_WORKER_POLICY_ENTRY_TYPE = "context-aware.policy.v1";
-export const DURABLE_WORKER_DECLARED_BY = "pi-fabric/durable-worker";
+const DURABLE_WORKER_DECLARED_BY = "pi-fabric/durable-worker";
 
 // Pi migrates an older header and rewrites the file; a newer Pi never reads this as newer than itself.
 const SESSION_HEADER_VERSION = 3;

@@ -38,7 +38,7 @@ export async function sweepFabricJournals(directory: string, now = Date.now()): 
 }
 
 /** Match native headless trust: only global/explicit extensions can decide trust. */
-export async function resolveDurableProjectTrust(options: {
+async function resolveDurableProjectTrust(options: {
   cwd: string; agentDir: string; extensionsResult: LoadExtensionsResult;
   defaultProjectTrust: "ask" | "always" | "never";
 }): Promise<boolean> {

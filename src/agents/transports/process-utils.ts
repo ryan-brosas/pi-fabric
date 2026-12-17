@@ -223,7 +223,7 @@ export const workerCommand = async (
  * Environment the `agents.launchWrapper` process receives, so it can choose
  * grants without parsing worker arguments. Empty without a wrapper.
  */
-export const launchWrapperEnvironment = (request: AgentTransportLaunch): Record<string, string> => {
+const launchWrapperEnvironment = (request: AgentTransportLaunch): Record<string, string> => {
   const wrapper = request.launchWrapper;
   if (!wrapper) return {};
   return {
@@ -242,7 +242,7 @@ export const launchWrapperEnvironment = (request: AgentTransportLaunch): Record<
  * `resolveRuntime` lets a transport whose service has its own PATH pin the
  * runtime before the wrapper prefix is added.
  */
-export const launchArgv = async (
+const launchArgv = async (
   request: AgentTransportLaunch,
   resolveRuntime?: (runtime: string) => Promise<string>,
 ): Promise<string[]> => {

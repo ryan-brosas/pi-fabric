@@ -5,7 +5,7 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { foldUserStaleness, type StalenessOp } from "../verified/context.js";
 import { isPiCustomMessageEntry, isUserSourcedCustomMessage } from "./normalize.js";
 
-export const stalenessOp = (entry: SessionEntry): StalenessOp => {
+const stalenessOp = (entry: SessionEntry): StalenessOp => {
   if (entry.type === "compaction") return "compaction";
   if (entry.type === "message") return (entry.message as { role?: unknown }).role === "user" ? "user" : "other";
   if (entry.type === "custom_message" && isPiCustomMessageEntry(entry)) {
@@ -25,14 +25,14 @@ const textOf = (content: unknown): string => {
     .join("\n");
 };
 
-export interface UserAnchor {
+interface UserAnchor {
   entryId: string;
   timestamp: string;
   text: string;
 }
 
 /** The latest user message on the supplied path: a user-role message or a user-sourced custom message. */
-export const latestUserAnchor = (entries: readonly SessionEntry[]): UserAnchor | undefined => {
+const latestUserAnchor = (entries: readonly SessionEntry[]): UserAnchor | undefined => {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     if (stalenessOp(entry) !== "user") continue;
@@ -66,7 +66,7 @@ export const userActivity = (entries: readonly SessionEntry[]): UserActivity | u
   };
 };
 
-export const formatElapsed = (ms: number): string => {
+const formatElapsed = (ms: number): string => {
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return "under a minute";
   const hours = Math.floor(minutes / 60);

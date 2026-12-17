@@ -1,7 +1,7 @@
 import { boundedExcerpt, utf8Bytes } from "./bounds.js";
 import type { CompactionEvent } from "./normalize.js";
 
-export const MAX_RECENT_EXCHANGES = 3;
+const MAX_RECENT_EXCHANGES = 3;
 // Three exchanges plus the section heading fit inside the 12 KiB allocation.
 const MAX_EXCHANGE_BYTES = 3968;
 

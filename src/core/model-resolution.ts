@@ -2,7 +2,7 @@ import type { FabricThinking } from "../thinking.js";
 import { PROVIDER_MODEL_RE, normalizeModelAliases, type FabricModelAliases } from "./model-aliases.js";
 
 export { normalizeModelAliases };
-export type { FabricModelAlias, FabricModelAliases } from "./model-aliases.js";
+export type { FabricModelAliases } from "./model-aliases.js";
 
 /** How a Pi `model` selector is matched. Omitted keeps alias, closest and fuzzy resolution. */
 export type FabricModelMatch = "exact";

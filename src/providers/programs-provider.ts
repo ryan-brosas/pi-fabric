@@ -100,7 +100,7 @@ const descriptors: FabricActionDescriptor[] = [
   },
 ];
 
-export const normalizeProgramsArgs = actionArgNormalizer(() => descriptors);
+const normalizeProgramsArgs = actionArgNormalizer(() => descriptors);
 
 export class ProgramsProvider implements FabricProvider {
   readonly name = "programs";

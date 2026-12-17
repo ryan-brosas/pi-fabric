@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { executeFile } from "./transports/process-utils.js";
 
-export const DEFAULT_WORKTREE_ROOT = ".pi/fabric/worktrees";
+const DEFAULT_WORKTREE_ROOT = ".pi/fabric/worktrees";
 export const FABRIC_WORKTREE_EXCLUDE = `${DEFAULT_WORKTREE_ROOT}/`;
 
 /** A nonempty repository-relative directory, never Git's administrative tree. */

@@ -20,7 +20,6 @@ import { stableJsonHash } from "../core/stable-hash.js";
 import { journalShimSource } from "./journal-shim.js";
 import type { FabricJournalDelivery, FabricJournalDriver, FabricJournalOutcome, FabricJournalStop } from "./kernel.js";
 
-export { journalShimSource };
 
 // Crash-replay journal for one durable fabric_exec call (QuickJS only).
 //
@@ -156,7 +155,7 @@ const writeAll = (fd: number, data: Buffer): void => {
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 /** Digest of one call's arguments; replay compares it with the reissued call. */
-export const journalDigest = (args: unknown): string =>
+const journalDigest = (args: unknown): string =>
   createHash("sha256").update(JSON.stringify(args) ?? "null").digest("base64url").slice(0, 22);
 
 const require = createRequire(import.meta.url);

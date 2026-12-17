@@ -12,6 +12,8 @@ import { FabricDaemonClient } from "../src/daemon/client.js";
 import { DaemonFactoryStore } from "../src/daemon/factory-store.js";
 import { DaemonIndexDb } from "../src/daemon/index-db.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
+import { DecisionStore } from "../src/decisions/store.js";
+import { MeshStore } from "../src/mesh/store.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distCliEntry = path.join(repoRoot, "dist", "cli", "index.js");
@@ -39,11 +41,12 @@ afterEach(async () => {
 
 function runCliProcess(
   args: string[],
-  options: { stdin?: string; env?: Record<string, string> } = {},
+  options: { stdin?: string; env?: Record<string, string>; cwd?: string } = {},
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [distCliEntry, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
+      ...(options.cwd ? { cwd: options.cwd } : {}),
       env: { ...process.env, ...options.env },
     });
     let stdout = "";
@@ -1406,5 +1409,440 @@ describe("daemon CLI chaining, rebase, failover and skill flags", () => {
   it("rejects empty values for the new value flags", async () => {
     await expect(runDaemonCli(["jobs", "enqueue", "x", "--skill", " "])).rejects.toThrow("--skill must be non-empty");
     await expect(runDaemonCli(["jobs", "enqueue", "x", "--base-ref", ""])).rejects.toThrow("--base-ref must be non-empty");
+  });
+});
+
+describe("Wave 6 daemon CLI events, decisions, and actors enable/disable", () => {
+  const captureCli = async (args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
+    let stdout = "";
+    let stderr = "";
+    const outSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      stdout += String(chunk);
+      return true;
+    }) as typeof process.stdout.write);
+    const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      const code = await runDaemonCli(args);
+      return { code, stdout, stderr };
+    } finally {
+      outSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  };
+
+  const isolatedFlags = (): string[] => {
+    const root = makeTempDir("pf-cli-w6-flags-");
+    return [
+      "--agent-dir",
+      path.join(root, "agent"),
+      "--runtime-dir",
+      path.join(root, "run"),
+      "--state-dir",
+      path.join(root, "state"),
+    ];
+  };
+
+  it("documents events, decisions, and actors enable/disable in --help and validates flags/args", async () => {
+    const helpRes = await captureCli(["--help"]);
+    expect(helpRes.code).toBe(0);
+    for (const token of [
+      "events",
+      "decisions",
+      "enable|disable",
+      "--topic",
+      "--after",
+      "--follow",
+      "--answer",
+      "--note",
+      "--reason",
+    ]) {
+      expect(helpRes.stdout).toContain(token);
+    }
+
+    // events validation and stopped-daemon behavior
+    const eventsBadPos = await captureCli(["events", "unexpected"]);
+    expect(eventsBadPos.code).toBe(2);
+    expect(eventsBadPos.stderr).toContain("Usage: pi-fabric daemon events");
+
+    await expect(runDaemonCli(["events", "--after", "-1"])).rejects.toThrow("Invalid --after value");
+    await expect(runDaemonCli(["events", "--topic", "  "])).rejects.toThrow("--topic must be non-empty");
+
+    const eventsStopped = await captureCli(["events", "--json", ...isolatedFlags()]);
+    expect(eventsStopped.code).toBe(0);
+    expect(JSON.parse(eventsStopped.stdout)).toEqual([]);
+
+    const followStopped = await captureCli(["events", "--follow", "--json", ...isolatedFlags()]);
+    expect(followStopped.code).toBe(1);
+    expect(JSON.parse(followStopped.stdout)).toEqual({ running: false });
+
+    // decisions validation
+    const decBadAction = await captureCli(["decisions", "bogus"]);
+    expect(decBadAction.code).toBe(2);
+    expect(decBadAction.stderr).toContain("expected list|answer|cancel");
+
+    const decListBadPos = await captureCli(["decisions", "list", "extra"]);
+    expect(decListBadPos.code).toBe(2);
+    expect(decListBadPos.stderr).toContain("Usage: pi-fabric daemon decisions");
+
+    const decAnsMissingId = await captureCli(["decisions", "answer"]);
+    expect(decAnsMissingId.code).toBe(2);
+    expect(decAnsMissingId.stderr).toContain("Usage: pi-fabric daemon decisions answer");
+
+    const decAnsMissingChoice = await captureCli(["decisions", "answer", "dec-1"]);
+    expect(decAnsMissingChoice.code).toBe(2);
+    expect(decAnsMissingChoice.stderr).toContain("Usage: pi-fabric daemon decisions answer");
+
+    const decAnsAmbiguous = await captureCli(["decisions", "answer", "dec-1", "extra", "--answer", "yes"]);
+    expect(decAnsAmbiguous.code).toBe(2);
+    expect(decAnsAmbiguous.stderr).toContain("Usage: pi-fabric daemon decisions answer");
+
+    await expect(runDaemonCli(["decisions", "answer", "dec-1", "--answer", " "])).rejects.toThrow(
+      "--answer must be non-empty",
+    );
+
+    const decCancelMissing = await captureCli(["decisions", "cancel"]);
+    expect(decCancelMissing.code).toBe(2);
+    expect(decCancelMissing.stderr).toContain("Usage: pi-fabric daemon decisions cancel");
+
+    const decCancelExtra = await captureCli(["decisions", "cancel", "dec-1", "extra"]);
+    expect(decCancelExtra.code).toBe(2);
+    expect(decCancelExtra.stderr).toContain("Usage: pi-fabric daemon decisions cancel");
+
+    // actors enable/disable validation
+    const actorsUnknown = await captureCli(["actors", "bogus"]);
+    expect(actorsUnknown.code).toBe(2);
+    expect(actorsUnknown.stderr).toContain("expected get|upsert|delete|enable|disable|ask|tell");
+
+    const enableMissing = await captureCli(["actors", "enable"]);
+    expect(enableMissing.code).toBe(2);
+    expect(enableMissing.stderr).toContain("Usage: pi-fabric daemon actors enable");
+
+    const disableMissing = await captureCli(["actors", "disable"]);
+    expect(disableMissing.code).toBe(2);
+    expect(disableMissing.stderr).toContain("Usage: pi-fabric daemon actors disable");
+
+    const enableExtra = await captureCli(["actors", "enable", "a1", "extra"]);
+    expect(enableExtra.code).toBe(2);
+    expect(enableExtra.stderr).toContain("Usage: pi-fabric daemon actors enable");
+  });
+
+  it("supports events --follow (NDJSON + human) with clean SIGINT stop and positional decision answers", async () => {
+    const stopMock = vi.fn(async () => {});
+    let capturedWatchHandler: ((ev: unknown) => void) | undefined;
+    const fakeClient = {
+      closed: false,
+      factoryEventsWatch: vi.fn(async (_params: unknown, onEvent: (ev: unknown) => void) => {
+        capturedWatchHandler = onEvent;
+        return { subscriptionId: "sub-1", stop: stopMock };
+      }),
+      factoryDecisionsAnswer: vi.fn(async (params: { id: string; answer: string; note?: string; cwd?: string }) => ({
+        decision: {
+          id: params.id,
+          title: "Approve?",
+          status: "answered",
+          cwd: params.cwd,
+        },
+      })),
+      close: vi.fn(),
+    };
+    vi.spyOn(FabricDaemonClient, "connectExisting").mockResolvedValue(fakeClient as unknown as FabricDaemonClient);
+
+    // 1. Positional answer forwarding
+    const repoArg = path.resolve("/tmp/repo-dec");
+    const posAns = await captureCli(["decisions", "answer", "dec-42", "approve", "--note", "lgtm", "--cwd", repoArg, "--json"]);
+    expect(posAns.code, posAns.stderr).toBe(0);
+    expect(fakeClient.factoryDecisionsAnswer).toHaveBeenCalledWith({
+      id: "dec-42",
+      answer: "approve",
+      note: "lgtm",
+      cwd: repoArg,
+    });
+    expect(JSON.parse(posAns.stdout)).toMatchObject({ id: "dec-42", status: "answered" });
+
+    // 2. --follow --json NDJSON stream and SIGINT stop
+    let ndjsonOut = "";
+    const outSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      ndjsonOut += String(chunk);
+      return true;
+    }) as typeof process.stdout.write);
+    try {
+      const followPromise = runDaemonCli(["events", "--follow", "--topic", "factory.*", "--after", "2", "--json"]);
+      await vi.waitFor(() => expect(capturedWatchHandler).toBeDefined());
+      expect(fakeClient.factoryEventsWatch).toHaveBeenCalledWith(
+        { topics: ["factory.*"], afterSeq: 2 },
+        expect.any(Function),
+      );
+      capturedWatchHandler!({
+        seq: 3,
+        id: "ev-3",
+        topic: "factory.job.completed",
+        source: "engine",
+        payload: { jobId: "j-1" },
+        createdAt: 1_700_000_000_000,
+      });
+      process.emit("SIGINT", "SIGINT");
+      const code = await followPromise;
+      expect(code).toBe(0);
+      expect(stopMock).toHaveBeenCalledTimes(1);
+      const line = JSON.parse(ndjsonOut.trim());
+      expect(line).toMatchObject({ seq: 3, topic: "factory.job.completed", source: "engine" });
+    } finally {
+      outSpy.mockRestore();
+    }
+  });
+
+  it("executes events, decisions (list/answer/cancel), and actors enable/disable live against daemon", async () => {
+    const root = makeTempDir("pf-cli-w6-live-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir });
+    if (!client) throw new Error("Failed to connect to test daemon");
+    cleanups.push(() => client.close());
+
+    const pathFlags = ["--agent-dir", agentDir, "--runtime-dir", runtimeDir, "--state-dir", stateDir];
+
+    // 1. actors enable / disable
+    const actor = await client.factoryUpsertActor({
+      name: "ops-watcher",
+      cwd: repoDir,
+      definition: { instructions: "Watch ops.", topics: ["factory.*"] },
+    });
+    expect(actor.enabled).toBe(true);
+
+    const disableRes = await runCliProcess([
+      "daemon",
+      "actors",
+      "disable",
+      "ops-watcher",
+      "--cwd",
+      repoDir,
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(disableRes.code, disableRes.stderr).toBe(0);
+    expect(JSON.parse(disableRes.stdout)).toMatchObject({ id: actor.id, name: "ops-watcher", enabled: false });
+
+    const enableRes = await runCliProcess([
+      "daemon",
+      "actors",
+      "enable",
+      actor.id,
+      "--cwd",
+      repoDir,
+      ...pathFlags,
+    ]);
+    expect(enableRes.code, enableRes.stderr).toBe(0);
+    expect(enableRes.stdout).toContain(`Enabled actor ops-watcher (${actor.id}`);
+    expect((await client.factoryGetActor(actor.id, repoDir))?.enabled).toBe(true);
+
+    // 2. decisions list / answer / cancel
+    // Initialize server DecisionStore watcher for repoDir, then raise two decisions.
+    const emptyList = await runCliProcess(["daemon", "decisions", "--cwd", repoDir, "--json", ...pathFlags]);
+    expect(emptyList.code, emptyList.stderr).toBe(0);
+    expect(JSON.parse(emptyList.stdout)).toEqual([]);
+
+    const mesh = new MeshStore(path.join(repoDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000);
+    const dStore = new DecisionStore(mesh, { id: "agent-1", name: "agent-1", kind: "agent" });
+    const d1 = await dStore.raise({
+      kind: "question",
+      title: "Deploy target?",
+      options: [{ id: "staging", label: "Staging" }, { id: "prod", label: "Prod" }],
+    });
+    const d2 = await dStore.raise({
+      kind: "question",
+      title: "Keep artifact?",
+      input: "text",
+    });
+
+    const listDefault = await runCliProcess(["daemon", "decisions", "--cwd", repoDir, "--json", ...pathFlags]);
+    expect(listDefault.code, listDefault.stderr).toBe(0);
+    const listedIds = (JSON.parse(listDefault.stdout) as Array<{ id: string }>).map((d) => d.id);
+    expect(listedIds).toEqual(expect.arrayContaining([d1.id, d2.id]));
+
+    const ansRes = await runCliProcess([
+      "daemon",
+      "decisions",
+      "answer",
+      d1.id,
+      "--answer",
+      "staging",
+      "--note",
+      "canary ok",
+      "--cwd",
+      repoDir,
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(ansRes.code, ansRes.stderr).toBe(0);
+    expect(JSON.parse(ansRes.stdout)).toMatchObject({ id: d1.id, status: "answered" });
+
+    const cancelRes = await runCliProcess([
+      "daemon",
+      "decisions",
+      "cancel",
+      d2.id,
+      "--reason",
+      "superseded",
+      "--cwd",
+      repoDir,
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(cancelRes.code, cancelRes.stderr).toBe(0);
+    expect(JSON.parse(cancelRes.stdout)).toMatchObject({ id: d2.id, status: "cancelled" });
+
+    const openAfter = await runCliProcess([
+      "daemon",
+      "decisions",
+      "list",
+      "--status",
+      "open",
+      "--cwd",
+      repoDir,
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(openAfter.code, openAfter.stderr).toBe(0);
+    expect(JSON.parse(openAfter.stdout)).toEqual([]);
+
+    // 3. events list (JSON + human) & --follow SIGINT against real process
+    const evListJson = await runCliProcess([
+      "daemon",
+      "events",
+      "--topic",
+      "factory.decision.*",
+      "--after",
+      "0",
+      "--limit",
+      "20",
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(evListJson.code, evListJson.stderr).toBe(0);
+    const decisionEvents = JSON.parse(evListJson.stdout) as Array<{ seq: number; topic: string; source: string }>;
+    expect(decisionEvents.some((e) => e.topic === "factory.decision.answered")).toBe(true);
+    expect(decisionEvents.some((e) => e.topic === "factory.decision.cancelled")).toBe(true);
+
+    const evListHuman = await runCliProcess([
+      "daemon",
+      "events",
+      "--topic",
+      "factory.decision.answered",
+      "--limit",
+      "5",
+      ...pathFlags,
+    ]);
+    expect(evListHuman.code, evListHuman.stderr).toBe(0);
+    expect(evListHuman.stdout).toMatch(/#\d+ factory\.decision\.answered source=server/);
+
+    // Real spawned `--follow --after 0 --json` exits 0 cleanly on SIGINT after streaming replayed NDJSON.
+    const followChild = spawn(
+      process.execPath,
+      [distCliEntry, "daemon", "events", "--follow", "--after", "0", "--topic", "factory.decision.*", "--json", ...pathFlags],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    cleanups.push(() => {
+      if (followChild.exitCode === null && followChild.signalCode === null) followChild.kill("SIGKILL");
+    });
+    let followStdout = "";
+    let followStderr = "";
+    followChild.stdout.on("data", (d: Buffer) => {
+      followStdout += d.toString("utf8");
+    });
+    followChild.stderr.on("data", (d: Buffer) => {
+      followStderr += d.toString("utf8");
+    });
+    const followClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      followChild.on("error", reject);
+      followChild.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    await vi.waitFor(() => expect(followStdout).toContain("factory.decision.answered"), { timeout: 10_000 });
+    followChild.kill("SIGINT");
+    const { code: followCode, signal: followSignal } = await followClosed;
+    expect(followSignal).toBeNull();
+    expect(followCode, followStderr).toBe(0);
+    const ndjsonLines = followStdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { topic: string });
+    expect(ndjsonLines.some((e) => e.topic === "factory.decision.answered")).toBe(true);
+  });
+
+  it("defaults daemon decisions list/answer/cancel cwd to process.cwd() when --cwd is omitted", async () => {
+    const root = makeTempDir("pf-cli-decisions-cwd-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "cli-test@example.com"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "CLI Test"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "hi\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "test-cli-decisions-cwd",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+    });
+    cleanups.push(() => server.close());
+
+    const mesh = new MeshStore(path.join(repoDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000);
+    const dStore = new DecisionStore(mesh, { id: "agent-cwd", name: "agent-cwd", kind: "agent" });
+    const d1 = await dStore.raise({
+      kind: "question",
+      title: "Pick target without --cwd",
+      options: [{ id: "alpha", label: "Alpha" }],
+    });
+    const d2 = await dStore.raise({
+      kind: "question",
+      title: "Cancel without --cwd",
+      input: "text",
+    });
+
+    const pathFlags = ["--agent-dir", agentDir, "--runtime-dir", runtimeDir, "--state-dir", stateDir];
+
+    const listRes = await runCliProcess(["daemon", "decisions", "--json", ...pathFlags], { cwd: repoDir });
+    expect(listRes.code, listRes.stderr).toBe(0);
+    expect((JSON.parse(listRes.stdout) as Array<{ id: string }>).map((d) => d.id)).toEqual(
+      expect.arrayContaining([d1.id, d2.id]),
+    );
+
+    const ansRes = await runCliProcess(
+      ["daemon", "decisions", "answer", d1.id, "--answer", "alpha", "--json", ...pathFlags],
+      { cwd: repoDir },
+    );
+    expect(ansRes.code, ansRes.stderr).toBe(0);
+    expect(JSON.parse(ansRes.stdout)).toMatchObject({ id: d1.id, status: "answered" });
+
+    const cancelRes = await runCliProcess(
+      ["daemon", "decisions", "cancel", d2.id, "--reason", "not needed", "--json", ...pathFlags],
+      { cwd: repoDir },
+    );
+    expect(cancelRes.code, cancelRes.stderr).toBe(0);
+    expect(JSON.parse(cancelRes.stdout)).toMatchObject({ id: d2.id, status: "cancelled" });
   });
 });

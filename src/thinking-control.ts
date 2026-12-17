@@ -23,9 +23,9 @@ export { FABRIC_THINKING_ENTRY_TYPE };
 export const MAX_THINKING_OVERRIDE_TURNS = 20;
 export const MAX_THINKING_REASON_CHARS = 256;
 
-export type FabricThinkingScope = "turn" | "turns" | "session";
+type FabricThinkingScope = "turn" | "turns" | "session";
 
-export interface FabricThinkingOverride {
+interface FabricThinkingOverride {
   level: FabricThinking;
   scope: FabricThinkingScope;
   /** `turns` scope only: agent_end events left before reverting. */

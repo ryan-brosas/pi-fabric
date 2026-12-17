@@ -51,7 +51,7 @@ const descriptors: FabricActionDescriptor[] = [
   },
 ];
 
-export const normalizeThinkingArgs = actionArgNormalizer(() => descriptors);
+const normalizeThinkingArgs = actionArgNormalizer(() => descriptors);
 
 export class ThinkingProvider implements FabricProvider {
   readonly name = "thinking";
