@@ -1239,6 +1239,10 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       maxTriggersPerWindow: 60,
       triggerWindowMs: 3_600_000,
       cooldownMs: 900_000,
+      maxRssMb: 4096,
+      autoGcIntervalMs: 3_600_000,
+      autoGcOlderThanDays: 30,
+      autoGcPruneParkedWorktrees: false,
     });
     expect(normalizeFabricConfig({}).agents.factory).toEqual(DEFAULT_FABRIC_CONFIG.agents.factory);
 
@@ -1261,6 +1265,10 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       maxTriggersPerWindow: 0,
       triggerWindowMs: 30_000,
       cooldownMs: 5_000,
+      maxRssMb: 4096,
+      autoGcIntervalMs: 3_600_000,
+      autoGcOlderThanDays: 30,
+      autoGcPruneParkedWorktrees: false,
     });
 
     const lowClamped = normalizeFabricConfig({
@@ -1282,6 +1290,10 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       maxTriggersPerWindow: 0,
       triggerWindowMs: 10_000,
       cooldownMs: 1_000,
+      maxRssMb: 4096,
+      autoGcIntervalMs: 3_600_000,
+      autoGcOlderThanDays: 30,
+      autoGcPruneParkedWorktrees: false,
     });
 
     const highClamped = normalizeFabricConfig({
@@ -1303,6 +1315,10 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       maxTriggersPerWindow: 10_000,
       triggerWindowMs: 86_400_000,
       cooldownMs: 86_400_000,
+      maxRssMb: 4096,
+      autoGcIntervalMs: 3_600_000,
+      autoGcOlderThanDays: 30,
+      autoGcPruneParkedWorktrees: false,
     });
 
     const nonFinite = normalizeFabricConfig({
@@ -1391,5 +1407,60 @@ describe("agents.factory circuit breaker config and trust boundaries", () => {
       maxWindowSpendUsd: 50,
       cooldownMs: 60_000,
     });
+  });
+});
+
+describe("Wave 5 coding pipeline and shared daemon config", () => {
+  it("normalizes agents.codingPipeline.defaultAutoRebase as a boolean", () => {
+    expect(normalizeFabricConfig({ agents: { codingPipeline: { defaultAutoRebase: true } } }).agents.codingPipeline)
+      .toEqual({ defaultAutoRebase: true });
+    expect(normalizeFabricConfig({ agents: { codingPipeline: { defaultAutoRebase: false } } }).agents.codingPipeline)
+      .toEqual({ defaultAutoRebase: false });
+    expect(
+      normalizeFabricConfig({ agents: { codingPipeline: { defaultAutoRebase: "yes" } } }).agents.codingPipeline
+        ?.defaultAutoRebase,
+    ).toBeUndefined();
+  });
+
+  it("strips agents.sharedDaemon.bashSandbox from project config and rejects project saves", () => {
+    const root = temporaryDirectory();
+    const cwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({ agents: { sharedDaemon: { bashSandbox: "bwrap" } } }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({
+        agents: {
+          sharedDaemon: { bashSandbox: "off" },
+          codingPipeline: { defaultAutoRebase: true },
+        },
+      }),
+    );
+    const loaded = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(loaded.agents.sharedDaemon?.bashSandbox).toBe("bwrap");
+    expect(loaded.agents.codingPipeline?.defaultAutoRebase).toBe(true);
+
+    // Without a global value, the project value must not leak through.
+    fs.rmSync(path.join(agentDir, "fabric.json"));
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.sharedDaemon?.bashSandbox).toBeUndefined();
+
+    expect(() =>
+      saveFabricConfig(
+        { cwd, agentDir, projectTrusted: true, scope: "project" },
+        { agents: { sharedDaemon: { bashSandbox: "off" } } },
+      ),
+    ).toThrow("agents.sharedDaemon.bashSandbox can only be set in global Fabric configuration");
+
+    saveFabricConfig(
+      { cwd, agentDir, projectTrusted: true, scope: "global" },
+      { agents: { sharedDaemon: { bashSandbox: "bwrap" } } },
+    );
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.sharedDaemon?.bashSandbox).toBe("bwrap");
   });
 });
