@@ -1725,7 +1725,9 @@ export class AgentsProvider implements FabricProvider {
       case "retryJob":
         return {
           handled: true,
-          value: await this.#withDaemonClient(true, (client) => client.factoryRetryJob(String(args.id))),
+          value: await this.#withDaemonClient(true, (client) =>
+            client.factoryRetryJob(String(args.id), args.cascade === true ? { cascade: true } : undefined),
+          ),
         };
       case "cancelJob":
         return {

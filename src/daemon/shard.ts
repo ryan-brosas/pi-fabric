@@ -26,7 +26,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { AgentUsage, CodingPipelineSettlement } from "../agents/types.js";
+import type { AgentUsage, CodingPipelineSettlement, CodingPipelineVerifyInput } from "../agents/types.js";
 import type {
   AgentWorktreeDiffResult,
   AgentWorktreeMergeResult,
@@ -56,6 +56,7 @@ import {
   type DaemonFactoryEnqueueParams,
   type DaemonFactoryJob,
   type DaemonFactoryJobsFilter,
+  type DaemonFactoryRetryResult,
   type DaemonFactorySchedule,
   type DaemonFactoryScheduleUpsertParams,
   type DaemonFactoryStatusSnapshot,
@@ -140,7 +141,7 @@ export interface DaemonShardCoordinatorBridge {
   factoryEnqueueJob?(params: DaemonFactoryEnqueueParams): Promise<DaemonFactoryJob>;
   factoryGetJob?(id: string): Promise<DaemonFactoryJob | null>;
   factoryListJobs?(filter?: DaemonFactoryJobsFilter): Promise<DaemonFactoryJob[]>;
-  factoryRetryJob?(id: string): Promise<DaemonFactoryJob>;
+  factoryRetryJob?(id: string, options?: { cascade?: boolean }): Promise<DaemonFactoryRetryResult>;
   factoryCancelJob?(id: string): Promise<DaemonFactoryJob>;
   factoryDiffJob?(id: string, options?: { maxChars?: number; files?: readonly string[] }): Promise<AgentWorktreeDiffResult>;
   factoryMergeJob?(
@@ -153,6 +154,8 @@ export interface DaemonShardCoordinatorBridge {
       deleteBranch?: boolean;
       autoCommit?: boolean;
       parkOnDirtyParent?: boolean;
+      verify?: CodingPipelineVerifyInput;
+      onlyWhenBaseMoved?: boolean;
     },
   ): Promise<AgentWorktreeMergeResult>;
   factoryUpsertSchedule?(params: DaemonFactoryScheduleUpsertParams): Promise<DaemonFactorySchedule>;
@@ -781,7 +784,10 @@ export class DaemonShard {
           }
           const id = typeof args.id === "string" ? args.id : "";
           if (!id) throw new FabricDurableRefusal("agents.retryJob requires id");
-          return options.bridge.factoryRetryJob(id);
+          return options.bridge.factoryRetryJob(
+            id,
+            args.cascade === true ? { cascade: true } : undefined,
+          );
         },
         cancelJob: async (args) => {
           if (!options.bridge.factoryCancelJob) {
@@ -894,7 +900,10 @@ export class DaemonShard {
         retryJob: async (args) => {
           const id = typeof args.id === "string" ? args.id : "";
           if (!id) throw new FabricDurableRefusal("factory.retryJob requires id");
-          return requireFactoryBridge("factoryRetryJob")(id);
+          return requireFactoryBridge("factoryRetryJob")(
+            id,
+            args.cascade === true ? { cascade: true } : undefined,
+          );
         },
         cancelJob: async (args) => {
           const id = typeof args.id === "string" ? args.id : "";
@@ -917,6 +926,12 @@ export class DaemonShard {
         mergeJob: async (args) => {
           const id = typeof args.id === "string" ? args.id : "";
           if (!id) throw new FabricDurableRefusal("factory.mergeJob requires id");
+          const verify =
+            typeof args.verify === "boolean" ||
+            typeof args.verify === "string" ||
+            (typeof args.verify === "object" && args.verify !== null && !Array.isArray(args.verify))
+              ? (args.verify as CodingPipelineVerifyInput)
+              : undefined;
           return requireFactoryBridge("factoryMergeJob")(id, {
             ...(args.strategy === "ff-only" || args.strategy === "merge" || args.strategy === "squash"
               ? { strategy: args.strategy }
@@ -927,6 +942,8 @@ export class DaemonShard {
             ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
             ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
             ...(typeof args.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: args.parkOnDirtyParent } : {}),
+            ...(verify !== undefined ? { verify } : {}),
+            ...(typeof args.onlyWhenBaseMoved === "boolean" ? { onlyWhenBaseMoved: args.onlyWhenBaseMoved } : {}),
           });
         },
         schedule: async (args, { api, context }) => {

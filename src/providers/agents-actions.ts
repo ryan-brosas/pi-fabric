@@ -1053,7 +1053,19 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
         maxAttempts: { type: "integer", minimum: 1, maximum: 20 },
         runAt: { type: "number" },
         idempotencyKey: { type: "string" },
+        rootId: { type: "string" },
+        parentJobId: { type: "string" },
+        dependsOn: { type: "array", items: { type: "string" } },
+        onDependencyFailure: { type: "string", enum: ["fail", "block", "skip"] },
         name: { type: "string" },
+        worktree: { type: "boolean" },
+        worktreeSetup: { type: "string" },
+        verify: {},
+        autoCommit: { type: "boolean" },
+        autoMerge: {},
+        commitMessage: { type: "string" },
+        seed: { type: "string", enum: ["context-pack"] },
+        injectUpstream: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -1067,7 +1079,7 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
       properties: {
         status: {
           type: "string",
-          enum: ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"],
+          enum: ["WaitingDeps", "Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"],
         },
         pool: { type: "string" },
         kind: { type: "string", enum: ["prompt", "agent", "actor_turn"] },
@@ -1087,7 +1099,15 @@ export const AGENTS_ACTION_DESCRIPTORS: FabricActionDescriptor[] = [
   {
     name: "retryJob",
     description: "Reset a failed/dead-lettered/cancelled daemon factory job back to Queued.",
-    inputSchema: idSchema,
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        cascade: { type: "boolean" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
     risk: "agent",
   },
   {

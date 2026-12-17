@@ -207,6 +207,46 @@ const asVerifiedJobPhase = (status: string): VerifiedJobPhase | undefined =>
     ? status
     : undefined;
 
+const topologicalSortSubgraph = (
+  createdAtById: ReadonlyMap<string, number>,
+  edges: readonly { from: string; to: string }[],
+): string[] => {
+  const compareIds = (a: string, b: string): number =>
+    (createdAtById.get(a) ?? 0) - (createdAtById.get(b) ?? 0) || (a < b ? -1 : a > b ? 1 : 0);
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  for (const id of createdAtById.keys()) {
+    inDegree.set(id, 0);
+    adj.set(id, []);
+  }
+  for (const edge of edges) {
+    if (!createdAtById.has(edge.from) || !createdAtById.has(edge.to)) continue;
+    adj.get(edge.from)!.push(edge.to);
+    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
+  }
+  const ready: string[] = [];
+  for (const [id, deg] of inDegree) {
+    if (deg === 0) ready.push(id);
+  }
+  ready.sort(compareIds);
+  const ordered: string[] = [];
+  while (ready.length > 0) {
+    const current = ready.shift()!;
+    ordered.push(current);
+    let added = false;
+    for (const next of adj.get(current) ?? []) {
+      const nextDeg = (inDegree.get(next) ?? 0) - 1;
+      inDegree.set(next, nextDeg);
+      if (nextDeg === 0) {
+        ready.push(next);
+        added = true;
+      }
+    }
+    if (added) ready.sort(compareIds);
+  }
+  return ordered;
+};
+
 const rowToJob = (row: JobRow, dependsOn?: string[]): DaemonFactoryJob => {
   const onDependencyFailure = normalizeDepPolicy(row.on_dep_failure);
   return {
@@ -860,6 +900,14 @@ export class DaemonFactoryStore {
   }
 
   retryJob(id: string, now = Date.now()): DaemonFactoryJob {
+    return this.retryJobWithDag(id, { cascade: false }, now).job;
+  }
+
+  retryJobWithDag(
+    id: string,
+    options: { cascade?: boolean } = {},
+    now = Date.now(),
+  ): { job: DaemonFactoryJob; retriedDescendants: DaemonFactoryJob[] } {
     return this.#transaction(() => {
       const job = this.getJob(id);
       if (!job) throw new Error(`Unknown factory job: ${id}`);
@@ -878,17 +926,80 @@ export class DaemonFactoryStore {
           hasFailedDep: failedDepId !== undefined,
         });
         if (decision.action === "CascadeFail") {
-          throw new Error(`Cannot retry factory job ${id}: upstream dependency ${failedDepId ?? "unknown"} failed/cancelled`);
+          throw new Error(
+            `Cannot retry factory job ${id}: upstream dependency ${failedDepId ?? "unknown"} failed/cancelled`,
+          );
         }
         nextStatus = decision.action === "PromoteQueued" ? "Queued" : "WaitingDeps";
       }
-      this.#db
-        .prepare(
-          "UPDATE factory_jobs SET status = ?, attempts = 0, error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL, next_run_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .run(nextStatus, now, now, id);
-      return this.getJob(id)!;
+      const resetStmt = this.#db.prepare(
+        "UPDATE factory_jobs SET status = ?, attempts = 0, error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL, next_run_at = ?, updated_at = ? WHERE id = ?",
+      );
+      resetStmt.run(nextStatus, now, now, id);
+      const retriedRoot = this.getJob(id)!;
+      const retriedDescendants: DaemonFactoryJob[] = [];
+
+      if (options.cascade === true) {
+        const orderedIds = this.#collectTopologicalDescendantsInTx(id);
+        for (const childId of orderedIds) {
+          const child = this.getJob(childId);
+          if (!child || (child.status !== "DeadLetter" && child.status !== "Cancelled")) {
+            continue;
+          }
+          const { pendingDeps, failedDepId } = this.#inspectJobDepsInTx(childId);
+          const policy = child.onDependencyFailure ?? "fail";
+          const decision = decideDaemonFactoryDag({
+            phase: "WaitingDeps",
+            pendingDeps,
+            event: "Evaluate",
+            onFailure: policy,
+            hasFailedDep: failedDepId !== undefined,
+          });
+          if (decision.action === "CascadeFail") {
+            continue;
+          }
+          const childNextStatus: DaemonFactoryJobStatus =
+            decision.action === "PromoteQueued" ? "Queued" : "WaitingDeps";
+          resetStmt.run(childNextStatus, now, now, childId);
+          const updatedChild = this.getJob(childId);
+          if (updatedChild) retriedDescendants.push(updatedChild);
+        }
+      }
+
+      return { job: retriedRoot, retriedDescendants };
     });
+  }
+
+  #collectTopologicalDescendantsInTx(rootId: string): string[] {
+    const createdAtById = new Map<string, number>();
+    const edges: Array<{ from: string; to: string }> = [];
+    const seen = new Set<string>([rootId]);
+    const queue: string[] = [rootId];
+    const childrenStmt = this.#db.prepare(
+      `SELECT d.job_id, j.created_at
+       FROM factory_job_deps d
+       INNER JOIN factory_jobs j ON j.id = d.job_id
+       WHERE d.depends_on_job_id = ?
+       ORDER BY j.created_at ASC, d.job_id ASC`,
+    );
+
+    while (queue.length > 0) {
+      const currentId = queue.shift()!;
+      const rows = childrenStmt.all(currentId) as unknown as Array<{ job_id: string; created_at: number }>;
+      for (const row of rows) {
+        if (row.job_id === rootId) continue;
+        if (currentId !== rootId) {
+          edges.push({ from: currentId, to: row.job_id });
+        }
+        if (!seen.has(row.job_id)) {
+          seen.add(row.job_id);
+          createdAtById.set(row.job_id, row.created_at);
+          queue.push(row.job_id);
+        }
+      }
+    }
+
+    return topologicalSortSubgraph(createdAtById, edges);
   }
 
   cancelJob(id: string, now = Date.now()): DaemonFactoryJob {

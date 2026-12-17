@@ -1823,4 +1823,107 @@ describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed br
     expect(store.claimNextDueJobs(1, t0 + 1_000)).toHaveLength(0);
     expect(store.claimNextDueJobs(1, futureRunAt).map((j) => j.id)).toEqual([delayedChild.id]);
   });
+
+  it("retries a DAG subtree in topological order with retryJobWithDag and respects diamond upstream failures", async () => {
+    const dir = makeTempDir("pf-factory-dag-subtree-retry-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const t0 = 1_700_900_000_000;
+    const root = store.enqueueJob({ prompt: "root", maxAttempts: 1, cwd: dir }, t0);
+    const externalFail = store.enqueueJob({ prompt: "external-fail", maxAttempts: 1, cwd: dir }, t0 + 1);
+    const childA = store.enqueueJob({ prompt: "child-A", dependsOn: [root.id], cwd: dir }, t0 + 2);
+    const childB = store.enqueueJob({ prompt: "child-B", dependsOn: [root.id], cwd: dir }, t0 + 3);
+    const diamondOk = store.enqueueJob(
+      { prompt: "diamond-ok", dependsOn: [childA.id, childB.id], cwd: dir },
+      t0 + 4,
+    );
+    const skipChild = store.enqueueJob(
+      { prompt: "skip-child", dependsOn: [root.id], onDependencyFailure: "skip", cwd: dir },
+      t0 + 5,
+    );
+    const blockedByExternal = store.enqueueJob(
+      { prompt: "blocked-by-external", dependsOn: [childA.id, externalFail.id], cwd: dir },
+      t0 + 6,
+    );
+    const downstreamOfBlocked = store.enqueueJob(
+      { prompt: "downstream-of-blocked", dependsOn: [blockedByExternal.id], cwd: dir },
+      t0 + 7,
+    );
+    const skipWithExternal = store.enqueueJob(
+      {
+        prompt: "skip-with-external",
+        dependsOn: [childA.id, externalFail.id],
+        onDependencyFailure: "skip",
+        maxAttempts: 1,
+        cwd: dir,
+      },
+      t0 + 8,
+    );
+
+    // Fail externalFail -> cascades to blockedByExternal & downstreamOfBlocked; skipWithExternal stays WaitingDeps on childA.
+    store.claimNextDueJobs(2, t0 + 10);
+    store.markJobRunning(externalFail.id, undefined, t0 + 11);
+    store.failJobWithDag(externalFail.id, "ext boom", () => 0, t0 + 12);
+    expect(store.getJob(blockedByExternal.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(downstreamOfBlocked.id)?.status).toBe("DeadLetter");
+
+    // Fail root -> cascades to childA, childB, diamondOk; skipChild promotes and completes.
+    store.markJobRunning(root.id, undefined, t0 + 13);
+    store.failJobWithDag(root.id, "root boom", () => 0, t0 + 14);
+    expect(store.getJob(root.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(childA.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(childB.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(diamondOk.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(skipChild.id)?.status).toBe("Queued");
+
+    store.claimNextDueJobs(1, t0 + 20);
+    store.markJobRunning(skipChild.id, undefined, t0 + 21);
+    store.completeJobWithDag(skipChild.id, { ok: true }, undefined, t0 + 22);
+    expect(store.getJob(skipChild.id)?.status).toBe("Completed");
+    expect(store.getJob(skipWithExternal.id)?.status).toBe("Queued");
+    store.claimNextDueJobs(1, t0 + 23);
+    store.markJobRunning(skipWithExternal.id, undefined, t0 + 24);
+    store.failJobWithDag(skipWithExternal.id, "skip child own failure", () => 0, t0 + 25);
+    expect(store.getJob(skipWithExternal.id)?.status).toBe("DeadLetter");
+
+    // Cannot retry childA while root is still DeadLetter.
+    expect(() => store.retryJobWithDag(childA.id, { cascade: false }, t0 + 30)).toThrow(/upstream dependency/);
+
+    // Cascade retry from root:
+    // - root -> Queued
+    // - childA, childB, diamondOk -> WaitingDeps (in topological order, childA/childB before diamondOk)
+    // - skipChild stays Completed (skipped)
+    // - blockedByExternal and downstreamOfBlocked stay DeadLetter (externalFail still DeadLetter)
+    // - skipWithExternal -> WaitingDeps (skip policy ignores externalFail, waits on childA)
+    const result = store.retryJobWithDag(root.id, { cascade: true }, t0 + 40);
+    expect(result.job.status).toBe("Queued");
+    expect(result.job.attempts).toBe(0);
+    expect(result.job.error).toBeUndefined();
+
+    const retriedIds = result.retriedDescendants.map((j) => j.id);
+    expect(retriedIds).toEqual([childA.id, childB.id, diamondOk.id, skipWithExternal.id]);
+    expect(result.retriedDescendants.every((j) => j.status === "WaitingDeps" && j.attempts === 0)).toBe(true);
+    expect(store.getJob(skipChild.id)?.status).toBe("Completed");
+    expect(store.getJob(blockedByExternal.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(downstreamOfBlocked.id)?.status).toBe("DeadLetter");
+
+    // Non-cascade retry leaves descendants alone.
+    const root2 = store.enqueueJob({ prompt: "root2", maxAttempts: 1, cwd: dir }, t0 + 50);
+    const child2 = store.enqueueJob({ prompt: "child2", dependsOn: [root2.id], cwd: dir }, t0 + 51);
+    store.claimNextDueJobs(2, t0 + 60);
+    store.markJobRunning(root2.id, undefined, t0 + 61);
+    store.failJobWithDag(root2.id, "boom2", () => 0, t0 + 62);
+    expect(store.getJob(child2.id)?.status).toBe("DeadLetter");
+
+    const single = store.retryJobWithDag(root2.id, { cascade: false }, t0 + 70);
+    expect(single.job.status).toBe("Queued");
+    expect(single.retriedDescendants).toEqual([]);
+    expect(store.getJob(child2.id)?.status).toBe("DeadLetter");
+
+    // Running root cannot be retried.
+    expect(store.claimNextDueJobs(1, t0 + 71).map((j) => j.id)).toEqual([root2.id]);
+    store.markJobRunning(root2.id, undefined, t0 + 72);
+    expect(() => store.retryJobWithDag(root2.id, { cascade: true }, t0 + 73)).toThrow(/active factory job/);
+  });
 });
