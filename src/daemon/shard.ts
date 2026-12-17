@@ -53,6 +53,8 @@ import {
   type DaemonFactoryActor,
   type DaemonFactoryActorUpsertParams,
   type DaemonFactoryEnqueueParams,
+  type DaemonFactoryEvent,
+  type DaemonFactoryEventsFilter,
   type DaemonFactoryJob,
   type DaemonFactoryJobsFilter,
   type DaemonFactoryRetryResult,
@@ -172,6 +174,7 @@ export interface DaemonShardCoordinatorBridge {
   factoryDeleteActor?(idOrName: string, cwd?: string): Promise<{ deleted: boolean }>;
   factoryAskActor?(idOrName: string, message: string, data?: unknown, timeoutMs?: number, cwd?: string): Promise<unknown>;
   factoryTellActor?(idOrName: string, message: string, data?: unknown, cwd?: string): Promise<unknown>;
+  factoryListEvents?(filter?: DaemonFactoryEventsFilter): Promise<DaemonFactoryEvent[]>;
 }
 
 export interface DaemonShardOptions {
@@ -906,10 +909,39 @@ export class DaemonShard {
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
           const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
           const rootId = meta?.rootId ?? meta?.externalId;
+          const actorId =
+            meta?.kind === "actor" && meta.externalId.startsWith("actor:")
+              ? meta.externalId.slice("actor:".length)
+              : undefined;
+          const basePayload =
+            args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)
+              ? (args.payload as Record<string, unknown>)
+              : undefined;
+          const originActorId =
+            typeof args.originActorId === "string"
+              ? args.originActorId
+              : typeof basePayload?.originActorId === "string"
+                ? basePayload.originActorId
+                : actorId;
+          const hopDepth =
+            typeof args.hopDepth === "number"
+              ? args.hopDepth
+              : typeof basePayload?.hopDepth === "number"
+                ? basePayload.hopDepth
+                : undefined;
           return requireFactoryBridge("factoryEnqueueJob")({
             ...(args as DaemonFactoryEnqueueParams),
             ...(cwd ? { cwd } : {}),
             ...(rootId ? { rootId } : {}),
+            ...(originActorId || hopDepth !== undefined
+              ? {
+                  payload: {
+                    ...(basePayload ?? {}),
+                    ...(originActorId ? { originActorId } : {}),
+                    ...(hopDepth !== undefined ? { hopDepth } : {}),
+                  },
+                }
+              : {}),
           });
         },
         jobs: {
@@ -1030,6 +1062,15 @@ export class DaemonShard {
           if (!id || !message) throw new FabricDurableRefusal("factory.tellActor requires id and message");
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
           return requireFactoryBridge("factoryTellActor")(id, message, args.data, meta?.cwd);
+        },
+        events: {
+          repeatable: true,
+          run: async (args) =>
+            requireFactoryBridge("factoryListEvents")({
+              ...(typeof args.afterSeq === "number" ? { afterSeq: args.afterSeq } : {}),
+              ...(typeof args.topic === "string" ? { topic: args.topic } : {}),
+              ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+            }),
         },
       },
     };
@@ -2297,5 +2338,3 @@ export class DaemonShard {
     }
   }
 }
-
-export type { JsonValue };

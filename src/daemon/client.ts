@@ -37,7 +37,14 @@ import {
   type DaemonFactoryActor,
   type DaemonFactoryActorUpsertParams,
   type DaemonFactoryBreakerState,
+  type DaemonFactoryDecisionAnswerParams,
+  type DaemonFactoryDecisionCancelParams,
+  type DaemonFactoryDecisionListParams,
+  type DaemonFactoryDecisionSummary,
   type DaemonFactoryEnqueueParams,
+  type DaemonFactoryEvent,
+  type DaemonFactoryEventsFilter,
+  type DaemonFactoryEventWatchParams,
   type DaemonFactoryJob,
   type DaemonFactoryJobDiffParams,
   type DaemonFactoryJobMergeParams,
@@ -113,6 +120,7 @@ export interface DaemonClientWatchHandlers {
   onUiState?: (state: DaemonUiStateSnapshot) => void;
   onUiPromptRequest?: (prompt: DaemonUiPromptRequest) => void;
   onUiPromptCancelled?: (requestId: string) => void;
+  onFactoryEvent?: (event: DaemonFactoryEvent) => void;
 }
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -393,6 +401,9 @@ export class FabricDaemonClient {
         break;
       case "ui_prompt_cancelled":
         handlers.onUiPromptCancelled?.(ev.requestId);
+        break;
+      case "factory_event":
+        handlers.onFactoryEvent?.(ev.event);
         break;
     }
   }
@@ -730,6 +741,81 @@ export class FabricDaemonClient {
 
   factoryResetBreaker(scopeKey: string): Promise<{ reset: boolean }> {
     return this.call("factory.breakers.reset", { scopeKey });
+  }
+
+  factoryEventsList(filter: DaemonFactoryEventsFilter = {}): Promise<{ events: DaemonFactoryEvent[] }> {
+    return this.call("factory.events.list", filter);
+  }
+
+  async factoryEventsWatch(
+    params: DaemonFactoryEventWatchParams = {},
+    onEvent?: (event: DaemonFactoryEvent) => void,
+  ): Promise<{ subscriptionId: string; stop(): Promise<void> }> {
+    const subscriptionId = randomUUID().slice(0, 16);
+    const handlers: DaemonClientWatchHandlers = {
+      ...(onEvent ? { onFactoryEvent: onEvent } : {}),
+    };
+    this.#subscriptions.set(subscriptionId, handlers);
+    this.#syncSocketRef();
+    let res: { subscriptionId: string };
+    try {
+      res = await this.call<{ subscriptionId: string }>("factory.events.watch", {
+        ...params,
+        subscriptionId,
+      });
+    } catch (error) {
+      this.#subscriptions.delete(subscriptionId);
+      this.#syncSocketRef();
+      throw error;
+    }
+    if (res.subscriptionId !== subscriptionId) {
+      this.#subscriptions.delete(subscriptionId);
+      this.#subscriptions.set(res.subscriptionId, handlers);
+      this.#syncSocketRef();
+    }
+    return {
+      subscriptionId: res.subscriptionId,
+      stop: async () => {
+        await this.factoryEventsUnwatch(res.subscriptionId);
+      },
+    };
+  }
+
+  async factoryEventsUnwatch(subscriptionId: string): Promise<{ ok: boolean }> {
+    this.#subscriptions.delete(subscriptionId);
+    this.#syncSocketRef();
+    if (this.closed) return { ok: true };
+    return this.call<{ ok: boolean }>("factory.events.unwatch", { subscriptionId }).catch(() => ({ ok: true }));
+  }
+
+  factoryDecisionsList(
+    params: DaemonFactoryDecisionListParams = {},
+  ): Promise<{ decisions: DaemonFactoryDecisionSummary[] }> {
+    return this.call("factory.decisions.list", params);
+  }
+
+  factoryDecisionsAnswer(
+    params: DaemonFactoryDecisionAnswerParams,
+  ): Promise<{ decision: DaemonFactoryDecisionSummary }> {
+    return this.call("factory.decisions.answer", params);
+  }
+
+  factoryDecisionsCancel(
+    params: DaemonFactoryDecisionCancelParams,
+  ): Promise<{ decision: DaemonFactoryDecisionSummary }> {
+    return this.call("factory.decisions.cancel", params);
+  }
+
+  factoryActorSetEnabled(
+    idOrName: string,
+    enabled: boolean,
+    cwd?: string,
+  ): Promise<{ actor: DaemonFactoryActor }> {
+    return this.call("factory.actors.setEnabled", {
+      id: idOrName,
+      enabled,
+      ...(cwd ? { cwd } : {}),
+    });
   }
 
   gc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
