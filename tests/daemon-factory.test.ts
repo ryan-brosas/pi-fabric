@@ -1,9 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import {
+  createAssistantMessageEventStream,
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import {
+  DaemonFactoryEngine,
   DaemonFactoryStore,
   FabricDaemonClient,
   FabricDaemonServer,
@@ -533,5 +541,926 @@ describe("FabricDaemonServer + FabricDaemonClient factory integration", () => {
     expect(db.get("act-1")?.status).toBe("idle");
     expect(db.get("ag-1")?.status).toBe("failed");
     expect(db.get("ag-2")?.status).toBe("failed");
+  });
+});
+
+describe("DaemonFactoryStore + DaemonFactoryEngine circuit breakers", () => {
+  it("migrates pre-Wave-2 factory.sqlite schemas idempotently while preserving existing rows", async () => {
+    const dir = makeTempDir("pf-factory-migrate-");
+    const dbPath = path.join(dir, "factory.sqlite");
+    const now = 1_700_000_000_000;
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE factory_jobs (
+        id TEXT PRIMARY KEY,
+        pool TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        next_run_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        conversation_id TEXT,
+        result_json TEXT,
+        error TEXT,
+        idempotency_key TEXT,
+        root_id TEXT,
+        cwd TEXT NOT NULL
+      );
+      CREATE TABLE factory_schedules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        cron_expr TEXT,
+        interval_ms INTEGER,
+        run_at INTEGER,
+        job_kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        pool TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        cwd TEXT NOT NULL
+      );
+      CREATE TABLE factory_actors (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        mesh_root TEXT,
+        definition_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at INTEGER,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        cursor_offset INTEGER NOT NULL DEFAULT 0,
+        cursor_seq INTEGER
+      );
+    `);
+    raw
+      .prepare(
+        `INSERT INTO factory_jobs (id, pool, kind, payload_json, status, priority, attempts, max_attempts, next_run_at, created_at, updated_at, cwd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("job-legacy-1", "default", "prompt", JSON.stringify({ prompt: "legacy" }), "Completed", 0, 0, 3, now, now, now, dir);
+    raw
+      .prepare(
+        `INSERT INTO factory_schedules (id, name, kind, interval_ms, job_kind, payload_json, pool, priority, max_attempts, enabled, next_run_at, created_at, updated_at, cwd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("sched-legacy-1", "legacy-sched", "interval", 5000, "prompt", JSON.stringify({ prompt: "ping" }), "default", 0, 3, 1, now + 5000, now, now, dir);
+    raw
+      .prepare(
+        `INSERT INTO factory_actors (id, name, cwd, definition_json, status, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("actor-legacy-1", "legacy-actor", dir, JSON.stringify({ instructions: "Watch." }), "idle", 1, now, now);
+    raw.close();
+
+    const store = await DaemonFactoryStore.open(dbPath);
+    cleanups.push(() => store.close());
+
+    expect(store.getJob("job-legacy-1")?.payload).toEqual({ prompt: "legacy" });
+    expect(store.getJob("job-legacy-1")?.costUsd).toBeUndefined();
+    expect(store.getSchedule("sched-legacy-1")?.name).toBe("legacy-sched");
+    expect(store.getActor("actor-legacy-1")?.name).toBe("legacy-actor");
+    expect(store.listBreakers()).toEqual([]);
+    expect(store.statusSnapshot(0, 4, now)).toMatchObject({ openBreakers: 0, rollingSpendUsd: 0 });
+
+    const verifyRaw = new DatabaseSync(dbPath);
+    const jobCols = (verifyRaw.prepare("PRAGMA table_info(factory_jobs)").all() as Array<{ name: string }>).map((r) => r.name);
+    const schedCols = (verifyRaw.prepare("PRAGMA table_info(factory_schedules)").all() as Array<{ name: string }>).map((r) => r.name);
+    const breakerTable = verifyRaw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'factory_breakers'")
+      .get() as { name: string } | undefined;
+    verifyRaw.close();
+
+    expect(jobCols).toContain("cost_usd");
+    expect(jobCols).toContain("trigger_source");
+    expect(schedCols).toContain("limits_json");
+    expect(breakerTable?.name).toBe("factory_breakers");
+
+    // Second open must remain idempotent.
+    const store2 = await DaemonFactoryStore.open(dbPath);
+    cleanups.push(() => store2.close());
+    expect(store2.getJob("job-legacy-1")?.id).toBe("job-legacy-1");
+  });
+
+  it("trips consecutive-failure schedule breaker, denies during cooldown, allows ONE half-open probe, and handles probe pass/fail", async () => {
+    const dir = makeTempDir("pf-factory-cb-fail-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_000_000_000;
+    let mode: "fail" | "pass" | "hold" = "fail";
+    let holdResolve: (() => void) | undefined;
+    let runCount = 0;
+    const trips: Array<{ scopeKey: string; reason: string; action: string }> = [];
+
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 2,
+        maxWindowSpendUsd: 0,
+        maxTriggersPerWindow: 0,
+        cooldownMs: 5_000,
+      },
+      runPromptJob: async () => {
+        runCount++;
+        if (mode === "hold") {
+          await new Promise<void>((resolve) => {
+            holdResolve = resolve;
+          });
+          throw new Error("probe failed");
+        }
+        if (mode === "fail") {
+          throw new Error(`boom-${runCount}`);
+        }
+        return { result: { ok: true } };
+      },
+      runActorTurn: async () => ({ result: { ok: true } }),
+      onBreakerTripped: (ev) => trips.push({ scopeKey: ev.scopeKey, reason: ev.reason, action: ev.action }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const sched = engine.upsertSchedule({
+      name: "flaky",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "check" },
+      cwd: dir,
+    });
+    const scopeKey = `schedule:${sched.id}`;
+
+    // Failure 1: stays closed.
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(runCount).toBe(1);
+    expect(engine.listBreakers().find((b) => b.scopeKey === scopeKey)?.state).toBe("closed");
+
+    // Failure 2: trips open for 5_000ms.
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(runCount).toBe(2);
+    const openBreaker = engine.listBreakers().find((b) => b.scopeKey === scopeKey);
+    expect(openBreaker?.state).toBe("open");
+    expect(openBreaker?.consecutiveFailures).toBe(2);
+    expect(openBreaker?.tripCount).toBe(1);
+    expect(openBreaker?.openUntil).toBe(clock + 5_000);
+    expect(trips.some((t) => t.scopeKey === scopeKey && t.action === "TripFailureLimit")).toBe(true);
+    expect(engine.status().openBreakers).toBe(2); // global + schedule
+
+    // During cooldown: schedule ticks do not enqueue or run jobs.
+    clock += 2_000;
+    await engine.stepOnce();
+    expect(runCount).toBe(2);
+    expect(engine.listJobs()).toHaveLength(2);
+
+    // After cooldown: only ONE half-open probe is admitted while probe is in flight.
+    clock += 3_500;
+    mode = "hold";
+    const probeStep = engine.stepOnce();
+    await waitFor(() => (holdResolve ? true : undefined));
+    expect(runCount).toBe(3);
+    expect(engine.listBreakers().find((b) => b.scopeKey === scopeKey)?.state).toBe("half_open");
+
+    // Concurrent tick during in-flight probe must deny a second probe.
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(runCount).toBe(3);
+
+    // Probe fails -> immediately re-opens breaker.
+    holdResolve!();
+    holdResolve = undefined;
+    await probeStep;
+    const reopened = engine.listBreakers().find((b) => b.scopeKey === scopeKey);
+    expect(reopened?.state).toBe("open");
+    expect(reopened?.tripCount).toBe(2);
+    expect(reopened?.trippedReason).toBe("Half-open probe failed");
+
+    // After second cooldown, healthy probe succeeds -> breaker closes and resets failures.
+    clock += 5_500;
+    mode = "pass";
+    await engine.stepOnce();
+    expect(runCount).toBe(4);
+    const closed = engine.listBreakers().find((b) => b.scopeKey === scopeKey);
+    expect(closed?.state).toBe("closed");
+    expect(closed?.consecutiveFailures).toBe(0);
+    expect(closed?.trippedReason).toBeUndefined();
+    expect(engine.status().openBreakers).toBe(0);
+  });
+
+  it("blocks schedules and mesh triggers on rolling spend (including failed verify/retry costs) and recovers on window expiry or reset", async () => {
+    const dir = makeTempDir("pf-factory-cb-spend-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_000_000_000;
+    let shouldFail = true;
+    let nextCost = 0.6;
+    let runCount = 0;
+
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 0,
+        maxWindowSpendUsd: 1.0,
+        spendWindowMs: 10_000,
+        maxTriggersPerWindow: 0,
+        cooldownMs: 2_000,
+      },
+      runPromptJob: async () => {
+        runCount++;
+        if (shouldFail) {
+          const err = new Error("verify failed") as Error & { costUsd?: number };
+          err.costUsd = nextCost;
+          throw err;
+        }
+        return { result: { ok: true }, costUsd: nextCost };
+      },
+      runActorTurn: async () => ({ result: { ok: true }, costUsd: 0.1 }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const sched = engine.upsertSchedule({
+      name: "expensive-sched",
+      kind: "interval",
+      intervalMs: 5_000,
+      maxAttempts: 2,
+      payload: { prompt: "work" },
+      cwd: dir,
+    });
+    const actor = engine.upsertActor({
+      name: "mesh-worker",
+      cwd: dir,
+      definition: { instructions: "Handle event.", topics: ["repo.*"] },
+    });
+
+    // Attempt 1 fails with RetryWait and $0.60 spend (still under $1.00).
+    clock += 5_000;
+    await engine.stepOnce();
+    expect(runCount).toBe(1);
+    expect(engine.status().rollingSpendUsd).toBeCloseTo(0.6, 5);
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("closed");
+
+    // Attempt 2 fails with DeadLetter and $0.50 spend -> total $1.10 >= $1.00 -> trips spend breaker.
+    clock += 1_500;
+    nextCost = 0.5;
+    await engine.stepOnce();
+    expect(runCount).toBe(2);
+    const globalBreaker = engine.listBreakers().find((b) => b.scopeKey === "global");
+    expect(globalBreaker?.state).toBe("open");
+    expect(globalBreaker?.trippedReason).toContain("Rolling spend");
+
+    // Subsequent schedule tick and mesh event are both blocked while spend stays in window.
+    clock += 3_500;
+    await engine.stepOnce();
+    engine.processMeshEvent({
+      id: "ev-blocked",
+      sequence: 1,
+      kind: "message",
+      createdAt: clock,
+      topic: "repo.push",
+      from: { id: "user:1", name: "u", kind: "main" },
+      text: "push",
+    });
+    expect(runCount).toBe(2);
+    expect(engine.getActor(actor.id)?.cursorSeq).toBe(1);
+
+    // After spend window expires, half-open probe succeeds and recovers.
+    clock += 10_001;
+    shouldFail = false;
+    nextCost = 0.25;
+    await engine.stepOnce();
+    expect(runCount).toBe(3);
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("closed");
+    expect(engine.listBreakers().find((b) => b.scopeKey === `schedule:${sched.id}`)?.state).toBe("closed");
+  });
+
+  it("wires global agents.factory config, failed verify spend, and factory.breakers.list/reset over daemon RPC", async () => {
+    const root = makeTempDir("pf-factory-rpc-cb-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION);
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        configVersion: 3,
+        agents: {
+          factory: {
+            maxConsecutiveFailures: 5,
+            maxWindowSpendUsd: 0.2,
+            spendWindowMs: 60_000,
+            maxTriggersPerWindow: 60,
+            triggerWindowMs: 60_000,
+            cooldownMs: 60_000,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "costly",
+      models: [
+        {
+          id: "expensive",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 500_000, output: 500_000, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+      tokensPerSecond: 100_000,
+    });
+    const baseStreamSimple = faux.provider.streamSimple.bind(faux.provider);
+    models.setProvider({
+      ...faux.provider,
+      streamSimple: (model, context, opts) => {
+        const inner = baseStreamSimple(model, context, opts);
+        const outer = createAssistantMessageEventStream();
+        void (async () => {
+          for await (const ev of inner) {
+            if (ev.type === "done" && ev.message?.usage) {
+              ev.message.usage.cost = { input: 0.15, output: 0.15, cacheRead: 0, cacheWrite: 0, total: 0.3 };
+            }
+            outer.push(ev);
+          }
+          const finalMsg = await inner.result();
+          if (finalMsg?.usage) {
+            finalMsg.usage.cost = { input: 0.15, output: 0.15, cacheRead: 0, cacheWrite: 0, total: 0.3 };
+          }
+          outer.end(finalMsg);
+        })();
+        return outer;
+      },
+    });
+    faux.setResponses(Array.from({ length: 20 }, () => () => fauxAssistantMessage("done work")));
+
+    const { client } = await startFactoryDaemon(
+      {
+        models,
+        listModels: () => [
+          {
+            provider: "costly",
+            id: "expensive",
+            name: "Costly",
+            key: "costly/expensive",
+            reasoning: false,
+            contextWindow: 128_000,
+            maxTokens: 4_096,
+            input: ["text"],
+          },
+        ],
+        defaultModel: () => ({ provider: "costly", modelId: "expensive" }),
+      },
+      { agentDir, runtimeDir, stateDir, idleExitMs: 0 },
+    );
+
+    const job = await client.factoryEnqueueJob({
+      prompt: "run failing verify",
+      cwd: workDir,
+      worktree: false,
+      maxAttempts: 1,
+      verify: { command: "node -e \"process.exit(1)\"", maxFixRounds: 0 },
+    });
+    const dead = await waitFor(async () => {
+      const current = await client.factoryGetJob(job.id);
+      return current?.status === "DeadLetter" ? current : undefined;
+    }, 10_000);
+    expect(dead.costUsd ?? 0).toBeGreaterThanOrEqual(0.2);
+
+    const breakersBefore = await client.factoryListBreakers();
+    const globalBefore = breakersBefore.find((b) => b.scopeKey === "global");
+    expect(globalBefore?.state).toBe("open");
+    expect(globalBefore?.windowSpendUsd ?? 0).toBeGreaterThanOrEqual(0.2);
+
+    expect(await client.factoryResetBreaker("global")).toEqual({ reset: true });
+    const breakersAfter = await client.factoryListBreakers();
+    const globalAfter = breakersAfter.find((b) => b.scopeKey === "global");
+    expect(globalAfter?.state).toBe("closed");
+    expect(globalAfter?.windowSpendUsd).toBe(0);
+  });
+
+  it("rate-limits mesh event storms while advancing the actor cursor cleanly", async () => {
+    const dir = makeTempDir("pf-factory-cb-mesh-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_000_000_000;
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 0,
+        maxWindowSpendUsd: 0,
+        maxTriggersPerWindow: 10,
+        triggerWindowMs: 10_000,
+        cooldownMs: 5_000,
+      },
+      runPromptJob: async () => ({ result: { ok: true } }),
+      runActorTurn: async () => ({ result: { ok: true } }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const actor = engine.upsertActor({
+      name: "storm-actor",
+      cwd: dir,
+      definition: {
+        instructions: "React.",
+        topics: ["burst.*"],
+        limits: { maxTriggersPerWindow: 3 },
+      },
+    });
+
+    for (let seq = 1; seq <= 5; seq++) {
+      engine.processMeshEvent({
+        id: `ev-${seq}`,
+        sequence: seq,
+        kind: "message",
+        createdAt: clock,
+        topic: "burst.ping",
+        from: { id: "sender:1", name: "sender", kind: "main" },
+        text: `msg-${seq}`,
+      });
+    }
+
+    expect(engine.listJobs({ kind: "actor_turn" })).toHaveLength(3);
+    expect(engine.getActor(actor.id)?.cursorSeq).toBe(5);
+    expect(engine.listBreakers().find((b) => b.scopeKey === `mesh:${actor.id}`)?.state).toBe("open");
+
+    // Resetting the breakers allows new events without replaying blocked sequences 4..5.
+    expect(engine.resetBreaker(`mesh:${actor.id}`)).toBe(true);
+    expect(engine.resetBreaker("global")).toBe(true);
+
+    clock += 100;
+    engine.processMeshEvent({
+      id: "ev-6",
+      sequence: 6,
+      kind: "message",
+      createdAt: clock,
+      topic: "burst.ping",
+      from: { id: "sender:1", name: "sender", kind: "main" },
+      text: "msg-6",
+    });
+    const jobs = engine.listJobs({ kind: "actor_turn" });
+    expect(jobs).toHaveLength(4);
+    expect(jobs.some((j) => j.idempotencyKey === `mesh:${actor.id}:4`)).toBe(false);
+    expect(jobs.some((j) => j.idempotencyKey === `mesh:${actor.id}:6`)).toBe(true);
+  });
+
+  it("enforces strictly non-weakening per-schedule and per-actor limits against global config", async () => {
+    const dir = makeTempDir("pf-factory-cb-merge-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_000_000_000;
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 3,
+        maxWindowSpendUsd: 5,
+        spendWindowMs: 60_000,
+        maxTriggersPerWindow: 4,
+        triggerWindowMs: 60_000,
+        cooldownMs: 5_000,
+      },
+      runPromptJob: async () => {
+        throw new Error("always fail");
+      },
+      runActorTurn: async () => ({ result: { ok: true } }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    // Weakening schedule attempts to disable failures/rate limits and shrink windows/cooldown.
+    const weakSched = engine.upsertSchedule({
+      name: "weak-sched",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "weak" },
+      cwd: dir,
+      limits: {
+        maxConsecutiveFailures: 0,
+        maxWindowSpendUsd: 500,
+        spendWindowMs: 500,
+        maxTriggersPerWindow: 0,
+        triggerWindowMs: 500,
+        cooldownMs: 100,
+      },
+    });
+
+    // Tightening schedule lowers failure limit to 2 and extends cooldown to 10_000ms.
+    const tightSched = engine.upsertSchedule({
+      name: "tight-sched",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      enabled: false,
+      payload: { prompt: "tight" },
+      cwd: dir,
+      limits: {
+        maxConsecutiveFailures: 2,
+        cooldownMs: 10_000,
+      },
+    });
+
+    for (let i = 0; i < 3; i++) {
+      clock += 1_000;
+      await engine.stepOnce();
+    }
+    const weakBreaker = engine.listBreakers().find((b) => b.scopeKey === `schedule:${weakSched.id}`);
+    expect(weakBreaker?.state).toBe("open");
+    expect(weakBreaker?.consecutiveFailures).toBe(3);
+    // Non-weakening: global 5_000ms cooldown wins over 100ms override.
+    expect(weakBreaker?.openUntil).toBe(clock + 5_000);
+
+    // Disable weakSched, reset global, enable tightSched -> tightSched trips at 2 with 10_000ms cooldown.
+    engine.upsertSchedule({ ...weakSched, enabled: false });
+    engine.resetBreaker("global");
+    engine.upsertSchedule({ ...tightSched, enabled: true });
+
+    for (let i = 0; i < 2; i++) {
+      clock += 1_000;
+      await engine.stepOnce();
+    }
+    const tightBreaker = engine.listBreakers().find((b) => b.scopeKey === `schedule:${tightSched.id}`);
+    expect(tightBreaker?.state).toBe("open");
+    expect(tightBreaker?.consecutiveFailures).toBe(2);
+    expect(tightBreaker?.openUntil).toBe(clock + 10_000);
+
+    // Actor tightens rate limit to 1 trigger while trying to shrink triggerWindowMs.
+    engine.resetBreaker("global");
+    const tightActor = engine.upsertActor({
+      name: "tight-actor",
+      cwd: dir,
+      definition: {
+        instructions: "React once.",
+        topics: ["tight.*"],
+        limits: { maxTriggersPerWindow: 1, triggerWindowMs: 100 },
+      },
+    });
+
+    engine.processMeshEvent({
+      id: "t1",
+      sequence: 1,
+      kind: "message",
+      createdAt: clock,
+      topic: "tight.one",
+      from: { id: "sender:1", name: "sender", kind: "main" },
+      text: "one",
+    });
+    clock += 500; // Past ignored 100ms window, still inside global 60_000ms window.
+    engine.processMeshEvent({
+      id: "t2",
+      sequence: 2,
+      kind: "message",
+      createdAt: clock,
+      topic: "tight.two",
+      from: { id: "sender:1", name: "sender", kind: "main" },
+      text: "two",
+    });
+    expect(engine.listJobs({ kind: "actor_turn" })).toHaveLength(1);
+    expect(engine.listBreakers().find((b) => b.scopeKey === `mesh:${tightActor.id}`)?.state).toBe("open");
+  });
+
+  it("keeps global breaker un-wedged when scope denies, idempotency duplicates, or mesh sequence is stale", async () => {
+    const dir = makeTempDir("pf-factory-cb-atomic-");
+    const dbPath = path.join(dir, "factory.sqlite");
+    const store = await DaemonFactoryStore.open(dbPath);
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_100_000_000;
+    let shouldFail = true;
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 2,
+        maxWindowSpendUsd: 25,
+        spendWindowMs: 60_000,
+        maxTriggersPerWindow: 20,
+        triggerWindowMs: 60_000,
+        cooldownMs: 5_000,
+      },
+      runPromptJob: async () => {
+        if (shouldFail) throw new Error("boom");
+        return { result: { ok: true }, costUsd: 0.05 };
+      },
+      runActorTurn: async () => ({ result: { ok: true }, costUsd: 0.05 }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const schedA = engine.upsertSchedule({
+      name: "sched-a",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "a" },
+      cwd: dir,
+      limits: { maxConsecutiveFailures: 1, cooldownMs: 30_000 },
+    });
+
+    // Trigger schedA once -> fails immediately, tripping schedA for 30s; global stays closed (failures=1).
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(engine.listBreakers().find((b) => b.scopeKey === `schedule:${schedA.id}`)?.state).toBe("open");
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("closed");
+
+    // Trip global via another failure from schedB -> both open (global cooldown 5s, schedA remaining 29s).
+    const schedB = engine.upsertSchedule({
+      name: "sched-b",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "b" },
+      cwd: dir,
+      limits: { maxConsecutiveFailures: 2, cooldownMs: 5_000 },
+    });
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("open");
+
+    // Advance past global's 5s cooldown, still well inside schedA's 30s cooldown.
+    shouldFail = false;
+    clock += 5_500;
+    // Disable schedB temporarily so only schedA evaluates while schedA is open & global is eligible to probe.
+    engine.upsertSchedule({ ...schedB, enabled: false });
+    await engine.stepOnce();
+
+    // Global must still be 'open' (NOT wedged in 'half_open') because schedA denied!
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("open");
+
+    // Duplicate idempotencyKey must also not probe global into half_open when schedA fails dup check.
+    const dupRes = store.enqueueTriggeredJob(
+      {
+        kind: "prompt",
+        payload: { prompt: "dup" },
+        cwd: dir,
+        idempotencyKey: `sched:${schedA.id}:${schedA.createdAt + 1_000}`,
+        triggerSource: `schedule:${schedA.id}`,
+      },
+      {
+        scopeKey: `schedule:${schedA.id}`,
+        globalPolicy: {
+          maxConsecutiveFailures: 2,
+          maxWindowSpendUsd: 25,
+          spendWindowMs: 60_000,
+          maxTriggersPerWindow: 20,
+          triggerWindowMs: 60_000,
+          cooldownMs: 5_000,
+        },
+        scopePolicy: {
+          maxConsecutiveFailures: 1,
+          maxWindowSpendUsd: 25,
+          spendWindowMs: 60_000,
+          maxTriggersPerWindow: 20,
+          triggerWindowMs: 60_000,
+          cooldownMs: 30_000,
+        },
+      },
+      clock,
+    );
+    expect(dupRes.enqueued).toBe(false);
+    expect(dupRes.deduplicated).toBe(true);
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("open");
+
+    // Now re-enable schedB: schedB can probe global and close it cleanly.
+    engine.upsertSchedule({ ...schedB, enabled: true });
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("closed");
+
+    // Mesh cursorSeq guard: deliver seq 10, then replay stale seq 9 -> ignored before touching breakers/jobs.
+    const actor = engine.upsertActor({
+      name: "seq-actor",
+      cwd: dir,
+      definition: { instructions: "watch", topics: ["seq.*"] },
+    });
+    clock += 100;
+    engine.processMeshEvent({
+      id: "seq-10",
+      sequence: 10,
+      kind: "message",
+      createdAt: clock,
+      topic: "seq.hit",
+      from: { id: "sender:1", name: "sender", kind: "main" },
+      text: "fresh",
+    });
+    engine.processMeshEvent({
+      id: "seq-9",
+      sequence: 9,
+      kind: "message",
+      createdAt: clock,
+      topic: "seq.hit",
+      from: { id: "sender:1", name: "sender", kind: "main" },
+      text: "stale",
+    });
+    const actorJobs = engine.listJobs({ kind: "actor_turn" });
+    expect(actorJobs).toHaveLength(1);
+    expect(actorJobs[0]?.idempotencyKey).toBe(`mesh:${actor.id}:10`);
+  });
+
+  it("keeps job_seq monotonic after resetBreaker + pruneTerminalJobs emptying factory_jobs", async () => {
+    const dir = makeTempDir("pf-factory-cb-seq-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_200_000_000;
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 10,
+        maxWindowSpendUsd: 1.0,
+        spendWindowMs: 3_600_000,
+        maxTriggersPerWindow: 100,
+        triggerWindowMs: 60_000,
+        cooldownMs: 30_000,
+      },
+      runPromptJob: async () => ({ result: { ok: true }, costUsd: 0.7 }),
+      runActorTurn: async () => ({ result: { ok: true }, costUsd: 0.7 }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const sched = engine.upsertSchedule({
+      name: "seq-spend",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "spend" },
+      cwd: dir,
+    });
+
+    // Two ticks ($0.70 + $0.70 = $1.40 >= $1.00) -> global trips open; job_seq reached 2.
+    clock += 1_000;
+    await engine.stepOnce();
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("open");
+
+    // Reset both breakers (reset_seq = 2), then prune ALL terminal jobs so factory_jobs becomes empty!
+    expect(engine.resetBreaker("global")).toBe(true);
+    expect(engine.resetBreaker(`schedule:${sched.id}`)).toBe(true);
+    clock += 10_000;
+    const pruned = store.pruneTerminalJobs(0, false, clock + 1_000);
+    expect(pruned).toBe(2);
+    expect(store.listJobs()).toHaveLength(0);
+
+    // Next job gets job_seq = 3 (> reset_seq = 2), NOT rowid = 1 (< reset_rowid = 2)!
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(store.sumRollingSpendUsd("global", 3_600_000, clock)).toBeCloseTo(0.7, 5);
+    expect(store.countRollingTriggers("global", 60_000, clock)).toBe(1);
+
+    // One more job pushes new spend to $1.40 -> trips again as expected!
+    clock += 1_000;
+    await engine.stepOnce();
+    expect(engine.listBreakers().find((b) => b.scopeKey === "global")?.state).toBe("open");
+  });
+
+  it("migrates legacy pre-job_seq factory_jobs and reset_rowid breakers without losing watermarks", async () => {
+    const dir = makeTempDir("pf-factory-legacy-seq-");
+    const dbPath = path.join(dir, "factory.sqlite");
+    const now = 1_700_300_000_000;
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE factory_jobs (
+        id TEXT PRIMARY KEY,
+        pool TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        next_run_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        conversation_id TEXT,
+        result_json TEXT,
+        error TEXT,
+        idempotency_key TEXT,
+        root_id TEXT,
+        cwd TEXT NOT NULL,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        trigger_source TEXT
+      );
+      CREATE TABLE factory_schedules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        cron_expr TEXT,
+        interval_ms INTEGER,
+        run_at INTEGER,
+        job_kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        pool TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        limits_json TEXT,
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        cwd TEXT NOT NULL
+      );
+      CREATE TABLE factory_actors (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        mesh_root TEXT,
+        definition_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at INTEGER,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        cursor_offset INTEGER NOT NULL DEFAULT 0,
+        cursor_seq INTEGER
+      );
+      CREATE TABLE factory_breakers (
+        scope_key TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'closed',
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        trip_count INTEGER NOT NULL DEFAULT 0,
+        tripped_reason TEXT,
+        opened_at INTEGER,
+        open_until INTEGER,
+        last_failure_at INTEGER,
+        last_success_at INTEGER,
+        reset_rowid INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    raw
+      .prepare(
+        `INSERT INTO factory_jobs (id, pool, kind, payload_json, status, priority, attempts, max_attempts, next_run_at, created_at, updated_at, cwd, cost_usd, trigger_source)
+         VALUES (?, ?, ?, ?, 'Completed', 0, 0, 3, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("legacy-pre-reset", "default", "prompt", JSON.stringify({ prompt: "old" }), now, now, now, dir, 9.5, "schedule:s1");
+    raw
+      .prepare(
+        `INSERT INTO factory_breakers (scope_key, state, consecutive_failures, trip_count, reset_rowid, updated_at)
+         VALUES ('global', 'closed', 0, 1, 1, ?)`,
+      )
+      .run(now);
+    raw.close();
+
+    const store = await DaemonFactoryStore.open(dbPath);
+    cleanups.push(() => store.close());
+
+    // Pre-reset spend (rowid=1 -> migrated job_seq=1) remains masked by reset_seq=1.
+    expect(store.sumRollingSpendUsd("global", 3_600_000, now)).toBe(0);
+
+    // Enqueueing a new job allocates job_seq=2 (> reset_seq=1) and counts cleanly once claimed -> running -> completed.
+    const nextJob = store.enqueueJob({ prompt: "after migration", cwd: dir, triggerSource: "schedule:s1" }, now + 100);
+    const claimed = store.claimNextDueJobs(1, now + 150);
+    expect(claimed.map((j) => j.id)).toEqual([nextJob.id]);
+    store.markJobRunning(nextJob.id, undefined, now + 160);
+    store.completeJob(nextJob.id, { ok: true }, undefined, now + 200, 1.25);
+    expect(store.sumRollingSpendUsd("global", 3_600_000, now + 200)).toBeCloseTo(1.25, 5);
   });
 });

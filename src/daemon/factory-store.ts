@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { stepDaemonFactoryJob } from "../verified/daemon.js";
+import { budgetAdmits } from "../verified/budget.js";
+import { decideDaemonCircuitBreaker, stepDaemonFactoryJob } from "../verified/daemon.js";
 import { nextCronAt, validateCron } from "./cron.js";
 import type {
   DaemonFactoryActor,
   DaemonFactoryActorDefinition,
   DaemonFactoryActorUpsertParams,
+  DaemonFactoryBreakerLimits,
+  DaemonFactoryBreakerState,
   DaemonFactoryEnqueueParams,
   DaemonFactoryJob,
   DaemonFactoryJobKind,
@@ -18,6 +21,22 @@ import type {
   DaemonFactoryScheduleUpsertParams,
   DaemonFactoryStatusSnapshot,
 } from "./protocol.js";
+
+export interface ResolvedFactoryBreakerPolicy {
+  maxConsecutiveFailures: number;
+  maxWindowSpendUsd: number;
+  spendWindowMs: number;
+  maxTriggersPerWindow: number;
+  triggerWindowMs: number;
+  cooldownMs: number;
+}
+
+interface BreakerTrippedEvent {
+  scopeKey: string;
+  reason: string;
+  action: string;
+  openUntil?: number;
+}
 
 interface JobRow {
   id: string;
@@ -39,6 +58,8 @@ interface JobRow {
   idempotency_key: string | null;
   root_id: string | null;
   cwd: string;
+  cost_usd: number;
+  trigger_source: string | null;
 }
 
 interface ScheduleRow {
@@ -54,11 +75,27 @@ interface ScheduleRow {
   priority: number;
   max_attempts: number;
   enabled: number;
+  limits_json: string | null;
   next_run_at: number | null;
   last_run_at: number | null;
   created_at: number;
   updated_at: number;
   cwd: string;
+}
+
+interface BreakerRow {
+  scope_key: string;
+  state: string;
+  consecutive_failures: number;
+  trip_count: number;
+  tripped_reason: string | null;
+  opened_at: number | null;
+  open_until: number | null;
+  last_failure_at: number | null;
+  last_success_at: number | null;
+  reset_rowid: number | null;
+  reset_seq: number | null;
+  updated_at: number;
 }
 
 interface ActorRow {
@@ -86,6 +123,42 @@ const safeJsonParse = <T>(raw: string | null | undefined, fallback: T): T => {
   }
 };
 
+const sanitizeBreakerLimits = (limits: DaemonFactoryBreakerLimits | undefined): DaemonFactoryBreakerLimits | undefined => {
+  if (!limits) return undefined;
+  const out: DaemonFactoryBreakerLimits = {};
+  const nonNegInt = (value: unknown, field: string): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new Error(`Invalid breaker limit ${field}: expected non-negative finite number`);
+    }
+    return Math.trunc(value);
+  };
+  const posInt = (value: unknown, field: string): number | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+      throw new Error(`Invalid breaker limit ${field}: expected positive finite number`);
+    }
+    return Math.trunc(value);
+  };
+  const maxConsecutiveFailures = nonNegInt(limits.maxConsecutiveFailures, "maxConsecutiveFailures");
+  if (maxConsecutiveFailures !== undefined) out.maxConsecutiveFailures = maxConsecutiveFailures;
+  if (limits.maxWindowSpendUsd !== undefined) {
+    if (typeof limits.maxWindowSpendUsd !== "number" || !Number.isFinite(limits.maxWindowSpendUsd) || limits.maxWindowSpendUsd < 0) {
+      throw new Error("Invalid breaker limit maxWindowSpendUsd: expected non-negative finite number");
+    }
+    out.maxWindowSpendUsd = limits.maxWindowSpendUsd;
+  }
+  const spendWindowMs = posInt(limits.spendWindowMs, "spendWindowMs");
+  if (spendWindowMs !== undefined) out.spendWindowMs = spendWindowMs;
+  const maxTriggersPerWindow = nonNegInt(limits.maxTriggersPerWindow, "maxTriggersPerWindow");
+  if (maxTriggersPerWindow !== undefined) out.maxTriggersPerWindow = maxTriggersPerWindow;
+  const triggerWindowMs = posInt(limits.triggerWindowMs, "triggerWindowMs");
+  if (triggerWindowMs !== undefined) out.triggerWindowMs = triggerWindowMs;
+  const cooldownMs = posInt(limits.cooldownMs, "cooldownMs");
+  if (cooldownMs !== undefined) out.cooldownMs = cooldownMs;
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
 const rowToJob = (row: JobRow): DaemonFactoryJob => ({
   id: row.id,
   pool: row.pool,
@@ -106,26 +179,49 @@ const rowToJob = (row: JobRow): DaemonFactoryJob => ({
   ...(row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}),
   ...(row.root_id ? { rootId: row.root_id } : {}),
   cwd: row.cwd,
+  ...(typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd > 0 ? { costUsd: row.cost_usd } : {}),
+  ...(row.trigger_source ? { triggerSource: row.trigger_source } : {}),
 });
 
-const rowToSchedule = (row: ScheduleRow): DaemonFactorySchedule => ({
-  id: row.id,
-  name: row.name,
-  kind: (row.kind === "interval" || row.kind === "once" ? row.kind : "cron") as DaemonFactoryScheduleKind,
-  ...(row.cron_expr ? { cronExpr: row.cron_expr } : {}),
-  ...(row.interval_ms !== null ? { intervalMs: row.interval_ms } : {}),
-  ...(row.run_at !== null ? { runAt: row.run_at } : {}),
-  jobKind: (row.job_kind === "agent" || row.job_kind === "actor_turn" ? row.job_kind : "prompt") as DaemonFactoryJobKind,
-  payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
-  pool: row.pool,
-  priority: row.priority,
-  maxAttempts: row.max_attempts,
-  enabled: row.enabled === 1,
-  ...(row.next_run_at !== null ? { nextRunAt: row.next_run_at } : {}),
-  ...(row.last_run_at !== null ? { lastRunAt: row.last_run_at } : {}),
-  createdAt: row.created_at,
+const rowToSchedule = (row: ScheduleRow): DaemonFactorySchedule => {
+  const limits = row.limits_json
+    ? sanitizeBreakerLimits(safeJsonParse<DaemonFactoryBreakerLimits | undefined>(row.limits_json, undefined))
+    : undefined;
+  return {
+    id: row.id,
+    name: row.name,
+    kind: (row.kind === "interval" || row.kind === "once" ? row.kind : "cron") as DaemonFactoryScheduleKind,
+    ...(row.cron_expr ? { cronExpr: row.cron_expr } : {}),
+    ...(row.interval_ms !== null ? { intervalMs: row.interval_ms } : {}),
+    ...(row.run_at !== null ? { runAt: row.run_at } : {}),
+    jobKind: (row.job_kind === "agent" || row.job_kind === "actor_turn" ? row.job_kind : "prompt") as DaemonFactoryJobKind,
+    payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
+    pool: row.pool,
+    priority: row.priority,
+    maxAttempts: row.max_attempts,
+    enabled: row.enabled === 1,
+    ...(limits ? { limits } : {}),
+    ...(row.next_run_at !== null ? { nextRunAt: row.next_run_at } : {}),
+    ...(row.last_run_at !== null ? { lastRunAt: row.last_run_at } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    cwd: row.cwd,
+  };
+};
+
+const rowToBreaker = (row: BreakerRow, windowSpendUsd: number, windowTriggers: number): DaemonFactoryBreakerState => ({
+  scopeKey: row.scope_key,
+  state: (row.state === "open" || row.state === "half_open" ? row.state : "closed") as DaemonFactoryBreakerState["state"],
+  consecutiveFailures: row.consecutive_failures,
+  tripCount: row.trip_count,
+  ...(row.tripped_reason ? { trippedReason: row.tripped_reason } : {}),
+  ...(row.opened_at !== null ? { openedAt: row.opened_at } : {}),
+  ...(row.open_until !== null ? { openUntil: row.open_until } : {}),
+  ...(row.last_failure_at !== null ? { lastFailureAt: row.last_failure_at } : {}),
+  ...(row.last_success_at !== null ? { lastSuccessAt: row.last_success_at } : {}),
+  windowSpendUsd,
+  windowTriggers,
   updatedAt: row.updated_at,
-  cwd: row.cwd,
 });
 
 const rowToActor = (row: ActorRow): DaemonFactoryActor => ({
@@ -205,7 +301,10 @@ export class DaemonFactoryStore {
         error TEXT,
         idempotency_key TEXT,
         root_id TEXT,
-        cwd TEXT NOT NULL
+        cwd TEXT NOT NULL,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        trigger_source TEXT,
+        job_seq INTEGER NOT NULL DEFAULT 0
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_jobs_idem
         ON factory_jobs(idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -225,6 +324,7 @@ export class DaemonFactoryStore {
         priority INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL DEFAULT 3,
         enabled INTEGER NOT NULL DEFAULT 1,
+        limits_json TEXT,
         next_run_at INTEGER,
         last_run_at INTEGER,
         created_at INTEGER NOT NULL,
@@ -251,19 +351,85 @@ export class DaemonFactoryStore {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_actors_cwd_name
         ON factory_actors(cwd, name);
+
+      CREATE TABLE IF NOT EXISTS factory_breakers (
+        scope_key TEXT PRIMARY KEY,
+        state TEXT NOT NULL DEFAULT 'closed',
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        trip_count INTEGER NOT NULL DEFAULT 0,
+        tripped_reason TEXT,
+        opened_at INTEGER,
+        open_until INTEGER,
+        last_failure_at INTEGER,
+        last_success_at INTEGER,
+        reset_rowid INTEGER,
+        reset_seq INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS factory_meta (
+        key TEXT PRIMARY KEY,
+        value_int INTEGER NOT NULL DEFAULT 0
+      );
     `);
+    const jobColumns = new Set(
+      (db.prepare("PRAGMA table_info(factory_jobs)").all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    if (!jobColumns.has("cost_usd")) {
+      db.exec("ALTER TABLE factory_jobs ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0");
+    }
+    if (!jobColumns.has("trigger_source")) {
+      db.exec("ALTER TABLE factory_jobs ADD COLUMN trigger_source TEXT");
+    }
+    if (!jobColumns.has("job_seq")) {
+      db.exec("ALTER TABLE factory_jobs ADD COLUMN job_seq INTEGER NOT NULL DEFAULT 0");
+    }
+    db.exec("UPDATE factory_jobs SET job_seq = rowid WHERE job_seq = 0");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_trigger_time ON factory_jobs(trigger_source, created_at)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_seq ON factory_jobs(job_seq)");
+    db.exec(`
+      INSERT INTO factory_meta (key, value_int)
+      VALUES ('next_job_seq', COALESCE((SELECT MAX(job_seq) FROM factory_jobs), 0))
+      ON CONFLICT(key) DO UPDATE SET value_int = MAX(value_int, excluded.value_int)
+    `);
+
+    const scheduleColumns = new Set(
+      (db.prepare("PRAGMA table_info(factory_schedules)").all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    if (!scheduleColumns.has("limits_json")) {
+      db.exec("ALTER TABLE factory_schedules ADD COLUMN limits_json TEXT");
+    }
+
+    const breakerColumns = new Set(
+      (db.prepare("PRAGMA table_info(factory_breakers)").all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    if (!breakerColumns.has("reset_rowid")) {
+      db.exec("ALTER TABLE factory_breakers ADD COLUMN reset_rowid INTEGER");
+    }
+    if (!breakerColumns.has("reset_seq")) {
+      db.exec("ALTER TABLE factory_breakers ADD COLUMN reset_seq INTEGER");
+    }
+    db.exec("UPDATE factory_breakers SET reset_seq = reset_rowid WHERE reset_seq IS NULL AND reset_rowid IS NOT NULL");
     return new DaemonFactoryStore(db);
   }
 
-  enqueueJob(params: DaemonFactoryEnqueueParams, now = Date.now()): DaemonFactoryJob {
-    const idempotencyKey = params.idempotencyKey?.trim() || undefined;
-    if (idempotencyKey) {
-      const existing = this.#db
-        .prepare("SELECT * FROM factory_jobs WHERE idempotency_key = ?")
-        .get(idempotencyKey) as JobRow | undefined;
-      if (existing) return rowToJob(existing);
-    }
+  enqueueJob(params: DaemonFactoryEnqueueParams & { triggerSource?: string }, now = Date.now()): DaemonFactoryJob {
+    return this.#transaction(() => {
+      const idempotencyKey = params.idempotencyKey?.trim() || undefined;
+      if (idempotencyKey) {
+        const existing = this.#db
+          .prepare("SELECT * FROM factory_jobs WHERE idempotency_key = ?")
+          .get(idempotencyKey) as JobRow | undefined;
+        if (existing) return rowToJob(existing);
+      }
+      return this.#insertJobInTx(params, now, idempotencyKey);
+    });
+  }
 
+  #insertJobInTx(
+    params: DaemonFactoryEnqueueParams & { triggerSource?: string },
+    now: number,
+    idempotencyKey?: string,
+  ): DaemonFactoryJob {
     const kind: DaemonFactoryJobKind = params.kind ?? (params.actorId ? "actor_turn" : "prompt");
     const payload = normalizePayload(params);
     if (kind === "actor_turn") {
@@ -291,13 +457,18 @@ export class DaemonFactoryStore {
     const maxAttempts = Math.max(1, Math.min(20, Math.trunc(params.maxAttempts ?? 3)));
     const nextRunAt = typeof params.runAt === "number" && Number.isFinite(params.runAt) ? Math.trunc(params.runAt) : now;
     const cwd = path.resolve(params.cwd ?? process.cwd());
+    const triggerSource =
+      typeof params.triggerSource === "string" && params.triggerSource.trim()
+        ? params.triggerSource.trim()
+        : null;
+    const jobSeq = this.#nextJobSeqInTx();
 
     this.#db
       .prepare(
         `INSERT INTO factory_jobs (
           id, pool, kind, payload_json, status, priority, attempts, max_attempts,
-          next_run_at, created_at, updated_at, idempotency_key, root_id, cwd
-        ) VALUES (?, ?, ?, ?, 'Queued', ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+          next_run_at, created_at, updated_at, idempotency_key, root_id, cwd, trigger_source, job_seq
+        ) VALUES (?, ?, ?, ?, 'Queued', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -312,6 +483,8 @@ export class DaemonFactoryStore {
         idempotencyKey ?? null,
         params.rootId ?? null,
         cwd,
+        triggerSource,
+        jobSeq,
       );
 
     return this.getJob(id)!;
@@ -400,7 +573,13 @@ export class DaemonFactoryStore {
     return this.getJob(id);
   }
 
-  completeJob(id: string, result: unknown, conversationId?: string, now = Date.now()): DaemonFactoryJob | undefined {
+  completeJob(
+    id: string,
+    result: unknown,
+    conversationId?: string,
+    now = Date.now(),
+    costUsd?: number,
+  ): DaemonFactoryJob | undefined {
     const job = this.getJob(id);
     if (!job) return undefined;
     const step = stepDaemonFactoryJob(
@@ -409,11 +588,12 @@ export class DaemonFactoryStore {
       { type: "Complete" },
     );
     if (step.next.phase !== "Completed" || step.action !== "RecordComplete") return undefined;
+    const addCost = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
     this.#db
       .prepare(
-        "UPDATE factory_jobs SET status = ?, result_json = ?, error = NULL, conversation_id = COALESCE(?, conversation_id), finished_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE factory_jobs SET status = ?, result_json = ?, error = NULL, conversation_id = COALESCE(?, conversation_id), cost_usd = cost_usd + ?, finished_at = ?, updated_at = ? WHERE id = ?",
       )
-      .run(step.next.phase, JSON.stringify(result ?? null), conversationId ?? null, now, now, id);
+      .run(step.next.phase, JSON.stringify(result ?? null), conversationId ?? null, addCost, now, now, id);
     return this.getJob(id);
   }
 
@@ -422,6 +602,7 @@ export class DaemonFactoryStore {
     error: string,
     backoffMsFn: (attempts: number) => number,
     now = Date.now(),
+    costUsd?: number,
   ): DaemonFactoryJob | undefined {
     const job = this.getJob(id);
     if (!job) return undefined;
@@ -433,11 +614,12 @@ export class DaemonFactoryStore {
     if (step.next.phase !== "RetryWait" && step.next.phase !== "DeadLetter") return undefined;
     const isTerminal = step.next.phase === "DeadLetter";
     const nextRunAt = isTerminal ? job.nextRunAt : now + Math.max(0, Math.trunc(backoffMsFn(step.next.attempts)));
+    const addCost = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
     this.#db
       .prepare(
-        "UPDATE factory_jobs SET status = ?, attempts = ?, error = ?, next_run_at = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE factory_jobs SET status = ?, attempts = ?, error = ?, next_run_at = ?, cost_usd = cost_usd + ?, finished_at = ?, updated_at = ? WHERE id = ?",
       )
-      .run(step.next.phase, step.next.attempts, error, nextRunAt, isTerminal ? now : null, now, id);
+      .run(step.next.phase, step.next.attempts, error, nextRunAt, addCost, isTerminal ? now : null, now, id);
     return this.getJob(id);
   }
 
@@ -542,6 +724,7 @@ export class DaemonFactoryStore {
     const jobKind: DaemonFactoryJobKind = params.jobKind ?? existing?.jobKind ?? "prompt";
     const pool = params.pool?.trim() || existing?.pool || "default";
     const cwd = path.resolve(params.cwd ?? existing?.cwd ?? process.cwd());
+    const limits = params.limits !== undefined ? sanitizeBreakerLimits(params.limits) : existing?.limits;
 
     let nextRunAt: number | null = null;
     if (params.kind === "cron") {
@@ -566,8 +749,8 @@ export class DaemonFactoryStore {
       .prepare(
         `INSERT INTO factory_schedules (
           id, name, kind, cron_expr, interval_ms, run_at, job_kind, payload_json,
-          pool, priority, max_attempts, enabled, next_run_at, last_run_at, created_at, updated_at, cwd
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          pool, priority, max_attempts, enabled, limits_json, next_run_at, last_run_at, created_at, updated_at, cwd
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           kind = excluded.kind,
@@ -580,6 +763,7 @@ export class DaemonFactoryStore {
           priority = excluded.priority,
           max_attempts = excluded.max_attempts,
           enabled = excluded.enabled,
+          limits_json = excluded.limits_json,
           next_run_at = excluded.next_run_at,
           updated_at = excluded.updated_at,
           cwd = excluded.cwd`,
@@ -597,6 +781,7 @@ export class DaemonFactoryStore {
         priority,
         maxAttempts,
         enabled ? 1 : 0,
+        limits ? JSON.stringify(limits) : null,
         nextRunAt,
         existing?.lastRunAt ?? null,
         existing?.createdAt ?? now,
@@ -653,6 +838,10 @@ export class DaemonFactoryStore {
   }
 
   upsertActor(params: DaemonFactoryActorUpsertParams, now = Date.now()): DaemonFactoryActor {
+    const limits = sanitizeBreakerLimits(params.definition.limits);
+    const definition: DaemonFactoryActorDefinition = limits
+      ? { ...params.definition, limits }
+      : params.definition;
     const cwd = path.resolve(params.cwd);
     const existing =
       (params.id ? this.getActor(params.id) : undefined) ??
@@ -680,7 +869,7 @@ export class DaemonFactoryStore {
         params.name,
         cwd,
         meshRoot ?? null,
-        JSON.stringify(params.definition),
+        JSON.stringify(definition),
         existing?.status ?? "idle",
         enabled ? 1 : 0,
         existing?.lastRunAt ?? null,
@@ -760,7 +949,428 @@ export class DaemonFactoryStore {
     return Number(jobRow?.cnt ?? 0) + Number(schedRow?.cnt ?? 0) + Number(actorRow?.cnt ?? 0);
   }
 
-  statusSnapshot(activeJobs: number, maxConcurrent: number): DaemonFactoryStatusSnapshot {
+  sumRollingSpendUsd(scopeKey: string, windowMs: number, now = Date.now()): number {
+    const safeWindow = Number.isFinite(windowMs) && windowMs > 0 ? Math.trunc(windowMs) : 0;
+    if (safeWindow === 0) return 0;
+    const cutoff = now - safeWindow;
+    const resetSeq = this.#getResetSeq(scopeKey);
+    const row =
+      scopeKey === "global"
+        ? (this.#db
+            .prepare("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM factory_jobs WHERE created_at >= ? AND job_seq > ?")
+            .get(cutoff, resetSeq) as { total: number } | undefined)
+        : (this.#db
+            .prepare(
+              "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM factory_jobs WHERE trigger_source = ? AND created_at >= ? AND job_seq > ?",
+            )
+            .get(scopeKey, cutoff, resetSeq) as { total: number } | undefined);
+    return Number(row?.total ?? 0);
+  }
+
+  countRollingTriggers(scopeKey: string, windowMs: number, now = Date.now()): number {
+    const safeWindow = Number.isFinite(windowMs) && windowMs > 0 ? Math.trunc(windowMs) : 0;
+    if (safeWindow === 0) return 0;
+    const cutoff = now - safeWindow;
+    const resetSeq = this.#getResetSeq(scopeKey);
+    const row =
+      scopeKey === "global"
+        ? (this.#db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM factory_jobs WHERE trigger_source IS NOT NULL AND created_at >= ? AND job_seq > ?",
+            )
+            .get(cutoff, resetSeq) as { cnt: number } | undefined)
+        : (this.#db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM factory_jobs WHERE trigger_source = ? AND created_at >= ? AND job_seq > ?",
+            )
+            .get(scopeKey, cutoff, resetSeq) as { cnt: number } | undefined);
+    return Number(row?.cnt ?? 0);
+  }
+
+  #planTriggerBreaker(
+    scopeKey: string,
+    policy: ResolvedFactoryBreakerPolicy,
+    now: number,
+  ): {
+    action: "Allow" | "DenyOpen" | "AllowHalfOpenProbe" | "TripSpendLimit" | "TripFailureLimit" | "TripRateLimit";
+    reason?: string;
+    windowSpendUsd: number;
+    windowTriggers: number;
+  } {
+    const row = this.#ensureBreakerRow(scopeKey, now);
+    const windowSpendUsd = this.sumRollingSpendUsd(scopeKey, policy.spendWindowMs, now);
+    const windowTriggers = this.countRollingTriggers(scopeKey, policy.triggerWindowMs, now);
+    const windowSpendExceeded =
+      policy.maxWindowSpendUsd > 0 && !budgetAdmits(windowSpendUsd, policy.maxWindowSpendUsd);
+    const isOpen = row.state === "open" || row.state === "half_open";
+    const cooldownElapsed = isOpen ? (row.open_until === null ? true : now >= row.open_until) : false;
+
+    const decision = decideDaemonCircuitBreaker({
+      isOpen,
+      cooldownElapsed,
+      consecutiveFailures: Math.max(0, Math.trunc(row.consecutive_failures)),
+      maxConsecutiveFailures: Math.max(0, Math.trunc(policy.maxConsecutiveFailures)),
+      windowSpendExceeded,
+      windowTriggers: Math.max(0, Math.trunc(windowTriggers)),
+      maxTriggersPerWindow: Math.max(0, Math.trunc(policy.maxTriggersPerWindow)),
+    });
+
+    if (decision.action === "TripSpendLimit") {
+      return {
+        action: decision.action,
+        reason: `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`,
+        windowSpendUsd,
+        windowTriggers,
+      };
+    }
+    if (decision.action === "TripFailureLimit") {
+      return {
+        action: decision.action,
+        reason: `Consecutive failures ${row.consecutive_failures} reached limit ${policy.maxConsecutiveFailures}`,
+        windowSpendUsd,
+        windowTriggers,
+      };
+    }
+    if (decision.action === "TripRateLimit") {
+      return {
+        action: decision.action,
+        reason: `Trigger count ${windowTriggers} reached rate limit ${policy.maxTriggersPerWindow}`,
+        windowSpendUsd,
+        windowTriggers,
+      };
+    }
+    if (decision.action === "DenyOpen") {
+      return {
+        action: decision.action,
+        reason: row.tripped_reason ?? "Circuit breaker is open",
+        windowSpendUsd,
+        windowTriggers,
+      };
+    }
+    return {
+      action: decision.action,
+      windowSpendUsd,
+      windowTriggers,
+    };
+  }
+
+  #applyBreakerTrip(
+    scopeKey: string,
+    action: string,
+    reason: string,
+    cooldownMs: number,
+    now: number,
+  ): BreakerTrippedEvent {
+    const openUntil = now + Math.max(1, Math.trunc(cooldownMs));
+    this.#db
+      .prepare(
+        `UPDATE factory_breakers
+         SET state = 'open',
+             opened_at = ?,
+             open_until = ?,
+             trip_count = trip_count + 1,
+             tripped_reason = ?,
+             updated_at = ?
+         WHERE scope_key = ?`,
+      )
+      .run(now, openUntil, reason, now, scopeKey);
+    return { scopeKey, reason, action, openUntil };
+  }
+
+  #applyHalfOpenProbe(scopeKey: string, cooldownMs: number, now: number): void {
+    const openUntil = now + Math.max(1, Math.trunc(cooldownMs));
+    this.#db
+      .prepare(
+        `UPDATE factory_breakers
+         SET state = 'half_open',
+             open_until = ?,
+             updated_at = ?
+         WHERE scope_key = ?`,
+      )
+      .run(openUntil, now, scopeKey);
+  }
+
+  enqueueTriggeredJob(
+    params: DaemonFactoryEnqueueParams & { triggerSource: string },
+    opts: {
+      scopeKey: string;
+      globalPolicy: ResolvedFactoryBreakerPolicy;
+      scopePolicy: ResolvedFactoryBreakerPolicy;
+    },
+    now = Date.now(),
+  ): {
+    enqueued: boolean;
+    deduplicated?: boolean;
+    job?: DaemonFactoryJob;
+    tripped: BreakerTrippedEvent[];
+  } {
+    return this.#transaction(() => {
+      const idempotencyKey = params.idempotencyKey?.trim() || undefined;
+      if (idempotencyKey) {
+        const existing = this.#db
+          .prepare("SELECT * FROM factory_jobs WHERE idempotency_key = ?")
+          .get(idempotencyKey) as JobRow | undefined;
+        if (existing) {
+          return {
+            enqueued: false,
+            deduplicated: true,
+            job: rowToJob(existing),
+            tripped: [],
+          };
+        }
+      }
+
+      const globalPlan = this.#planTriggerBreaker("global", opts.globalPolicy, now);
+      if (
+        globalPlan.action === "TripSpendLimit" ||
+        globalPlan.action === "TripFailureLimit" ||
+        globalPlan.action === "TripRateLimit"
+      ) {
+        const event = this.#applyBreakerTrip(
+          "global",
+          globalPlan.action,
+          globalPlan.reason ?? "Circuit breaker tripped",
+          opts.globalPolicy.cooldownMs,
+          now,
+        );
+        return { enqueued: false, tripped: [event] };
+      }
+      if (globalPlan.action === "DenyOpen") {
+        return { enqueued: false, tripped: [] };
+      }
+
+      let scopePlan:
+        | {
+            action: "Allow" | "DenyOpen" | "AllowHalfOpenProbe" | "TripSpendLimit" | "TripFailureLimit" | "TripRateLimit";
+            reason?: string;
+            windowSpendUsd: number;
+            windowTriggers: number;
+          }
+        | undefined;
+      if (opts.scopeKey !== "global") {
+        scopePlan = this.#planTriggerBreaker(opts.scopeKey, opts.scopePolicy, now);
+        if (
+          scopePlan.action === "TripSpendLimit" ||
+          scopePlan.action === "TripFailureLimit" ||
+          scopePlan.action === "TripRateLimit"
+        ) {
+          const event = this.#applyBreakerTrip(
+            opts.scopeKey,
+            scopePlan.action,
+            scopePlan.reason ?? "Circuit breaker tripped",
+            opts.scopePolicy.cooldownMs,
+            now,
+          );
+          return { enqueued: false, tripped: [event] };
+        }
+        if (scopePlan.action === "DenyOpen") {
+          return { enqueued: false, tripped: [] };
+        }
+      }
+
+      const job = this.#insertJobInTx(params, now, idempotencyKey);
+      if (globalPlan.action === "AllowHalfOpenProbe") {
+        this.#applyHalfOpenProbe("global", opts.globalPolicy.cooldownMs, now);
+      }
+      if (scopePlan?.action === "AllowHalfOpenProbe") {
+        this.#applyHalfOpenProbe(opts.scopeKey, opts.scopePolicy.cooldownMs, now);
+      }
+      return { enqueued: true, job, tripped: [] };
+    });
+  }
+
+  recordTriggerOutcome(
+    scopeKey: string,
+    outcome: "completed" | "failed",
+    policy: ResolvedFactoryBreakerPolicy,
+    now = Date.now(),
+  ): { breaker: DaemonFactoryBreakerState; tripped?: BreakerTrippedEvent } {
+    return this.#transaction(() => {
+      const row = this.#ensureBreakerRow(scopeKey, now);
+      const windowSpendUsd = this.sumRollingSpendUsd(scopeKey, policy.spendWindowMs, now);
+      const windowTriggers = this.countRollingTriggers(scopeKey, policy.triggerWindowMs, now);
+      const windowSpendExceeded =
+        policy.maxWindowSpendUsd > 0 && !budgetAdmits(windowSpendUsd, policy.maxWindowSpendUsd);
+
+      if (outcome === "completed") {
+        if (windowSpendExceeded) {
+          const reason = `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`;
+          const openUntil = now + Math.max(1, Math.trunc(policy.cooldownMs));
+          this.#db
+            .prepare(
+              `UPDATE factory_breakers
+               SET state = 'open',
+                   consecutive_failures = 0,
+                   tripped_reason = ?,
+                   opened_at = ?,
+                   open_until = ?,
+                   trip_count = trip_count + 1,
+                   last_success_at = ?,
+                   updated_at = ?
+               WHERE scope_key = ?`,
+            )
+            .run(reason, now, openUntil, now, now, scopeKey);
+          const updated = this.#getBreakerRow(scopeKey)!;
+          return {
+            breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers),
+            tripped: { scopeKey, reason, action: "TripSpendLimit", openUntil },
+          };
+        }
+
+        this.#db
+          .prepare(
+            `UPDATE factory_breakers
+             SET state = 'closed',
+                 consecutive_failures = 0,
+                 tripped_reason = NULL,
+                 opened_at = NULL,
+                 open_until = NULL,
+                 last_success_at = ?,
+                 updated_at = ?
+             WHERE scope_key = ?`,
+          )
+          .run(now, now, scopeKey);
+        const updated = this.#getBreakerRow(scopeKey)!;
+        return { breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers) };
+      }
+
+      const nextFailures = row.consecutive_failures + 1;
+      let tripAction: string | undefined;
+      let tripReason: string | undefined;
+      if (windowSpendExceeded) {
+        tripAction = "TripSpendLimit";
+        tripReason = `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`;
+      } else if (row.state === "half_open") {
+        tripAction = "TripFailureLimit";
+        tripReason = "Half-open probe failed";
+      } else if (policy.maxConsecutiveFailures > 0 && nextFailures >= policy.maxConsecutiveFailures) {
+        tripAction = "TripFailureLimit";
+        tripReason = `Consecutive failures ${nextFailures} reached limit ${policy.maxConsecutiveFailures}`;
+      }
+
+      if (tripAction && tripReason) {
+        const openUntil = now + Math.max(1, Math.trunc(policy.cooldownMs));
+        this.#db
+          .prepare(
+            `UPDATE factory_breakers
+             SET state = 'open',
+                 consecutive_failures = ?,
+                 tripped_reason = ?,
+                 opened_at = ?,
+                 open_until = ?,
+                 trip_count = trip_count + 1,
+                 last_failure_at = ?,
+                 updated_at = ?
+             WHERE scope_key = ?`,
+          )
+          .run(nextFailures, tripReason, now, openUntil, now, now, scopeKey);
+        const updated = this.#getBreakerRow(scopeKey)!;
+        return {
+          breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers),
+          tripped: { scopeKey, reason: tripReason, action: tripAction, openUntil },
+        };
+      }
+
+      this.#db
+        .prepare(
+          `UPDATE factory_breakers
+           SET consecutive_failures = ?,
+               last_failure_at = ?,
+               updated_at = ?
+           WHERE scope_key = ?`,
+        )
+        .run(nextFailures, now, now, scopeKey);
+      const updated = this.#getBreakerRow(scopeKey)!;
+      return { breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers) };
+    });
+  }
+
+  checkSpendBreaker(
+    scopeKey: string,
+    policy: ResolvedFactoryBreakerPolicy,
+    now = Date.now(),
+  ): { breaker: DaemonFactoryBreakerState; tripped?: BreakerTrippedEvent } {
+    return this.#transaction(() => {
+      const row = this.#ensureBreakerRow(scopeKey, now);
+      const windowSpendUsd = this.sumRollingSpendUsd(scopeKey, policy.spendWindowMs, now);
+      const windowTriggers = this.countRollingTriggers(scopeKey, policy.triggerWindowMs, now);
+      const windowSpendExceeded =
+        policy.maxWindowSpendUsd > 0 && !budgetAdmits(windowSpendUsd, policy.maxWindowSpendUsd);
+      if (windowSpendExceeded && row.state !== "open") {
+        const reason = `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`;
+        const openUntil = now + Math.max(1, Math.trunc(policy.cooldownMs));
+        this.#db
+          .prepare(
+            `UPDATE factory_breakers
+             SET state = 'open',
+                 tripped_reason = ?,
+                 opened_at = ?,
+                 open_until = ?,
+                 trip_count = trip_count + 1,
+                 updated_at = ?
+             WHERE scope_key = ?`,
+          )
+          .run(reason, now, openUntil, now, scopeKey);
+        const updated = this.#getBreakerRow(scopeKey)!;
+        return {
+          breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers),
+          tripped: { scopeKey, reason, action: "TripSpendLimit", openUntil },
+        };
+      }
+      return { breaker: rowToBreaker(row, windowSpendUsd, windowTriggers) };
+    });
+  }
+
+  listBreakers(
+    windowMs = 3_600_000,
+    now = Date.now(),
+    resolveWindows?: (scopeKey: string) => { spendWindowMs: number; triggerWindowMs: number },
+  ): DaemonFactoryBreakerState[] {
+    const rows = this.#db
+      .prepare(
+        "SELECT * FROM factory_breakers ORDER BY CASE WHEN scope_key = 'global' THEN 0 ELSE 1 END, scope_key ASC",
+      )
+      .all() as unknown as BreakerRow[];
+    return rows.map((row) => {
+      const windows = resolveWindows?.(row.scope_key) ?? {
+        spendWindowMs: windowMs,
+        triggerWindowMs: windowMs,
+      };
+      return rowToBreaker(
+        row,
+        this.sumRollingSpendUsd(row.scope_key, windows.spendWindowMs, now),
+        this.countRollingTriggers(row.scope_key, windows.triggerWindowMs, now),
+      );
+    });
+  }
+
+  resetBreaker(scopeKey: string, now = Date.now()): boolean {
+    return this.#transaction(() => {
+      const resetSeq = this.#currentMaxJobSeq();
+      const res = this.#db
+        .prepare(
+          `UPDATE factory_breakers
+           SET state = 'closed',
+               consecutive_failures = 0,
+               tripped_reason = NULL,
+               opened_at = NULL,
+               open_until = NULL,
+               reset_rowid = ?,
+               reset_seq = ?,
+               updated_at = ?
+           WHERE scope_key = ?`,
+        )
+        .run(resetSeq, resetSeq, now, scopeKey);
+      return Number(res.changes ?? 0) > 0;
+    });
+  }
+
+  statusSnapshot(
+    activeJobs: number,
+    maxConcurrent: number,
+    now = Date.now(),
+    spendWindowMs = 3_600_000,
+  ): DaemonFactoryStatusSnapshot {
     const counts: Record<DaemonFactoryJobStatus, number> = {
       Queued: 0,
       Claimed: 0,
@@ -787,6 +1397,9 @@ export class DaemonFactoryStore {
     const actorRow = this.#db
       .prepare("SELECT COUNT(*) as total, COALESCE(SUM(enabled), 0) as enabled_cnt FROM factory_actors")
       .get() as { total: number; enabled_cnt: number } | undefined;
+    const breakerRow = this.#db
+      .prepare("SELECT COUNT(*) as cnt FROM factory_breakers WHERE state != 'closed'")
+      .get() as { cnt: number } | undefined;
     return {
       jobs: counts,
       totalJobs,
@@ -797,7 +1410,57 @@ export class DaemonFactoryStore {
       enabledActors: Number(actorRow?.enabled_cnt ?? 0),
       pins: this.countFactoryPins(),
       maxConcurrent,
+      openBreakers: Number(breakerRow?.cnt ?? 0),
+      rollingSpendUsd: this.sumRollingSpendUsd("global", spendWindowMs, now),
     };
+  }
+
+  #nextJobSeqInTx(): number {
+    this.#db
+      .prepare(
+        `INSERT INTO factory_meta (key, value_int)
+         VALUES ('next_job_seq', 1)
+         ON CONFLICT(key) DO UPDATE SET value_int = value_int + 1`,
+      )
+      .run();
+    const row = this.#db
+      .prepare("SELECT value_int FROM factory_meta WHERE key = 'next_job_seq'")
+      .get() as { value_int: number } | undefined;
+    return Number(row?.value_int ?? 1);
+  }
+
+  #currentMaxJobSeq(): number {
+    const metaRow = this.#db
+      .prepare("SELECT value_int FROM factory_meta WHERE key = 'next_job_seq'")
+      .get() as { value_int: number } | undefined;
+    const jobsRow = this.#db
+      .prepare("SELECT COALESCE(MAX(job_seq), 0) AS max_seq FROM factory_jobs")
+      .get() as { max_seq: number } | undefined;
+    return Math.max(Number(metaRow?.value_int ?? 0), Number(jobsRow?.max_seq ?? 0));
+  }
+
+  #getResetSeq(scopeKey: string): number {
+    const row = this.#db
+      .prepare("SELECT COALESCE(reset_seq, reset_rowid, 0) AS reset_seq FROM factory_breakers WHERE scope_key = ?")
+      .get(scopeKey) as { reset_seq: number | null } | undefined;
+    return typeof row?.reset_seq === "number" ? row.reset_seq : 0;
+  }
+
+  #getBreakerRow(scopeKey: string): BreakerRow | undefined {
+    return this.#db
+      .prepare("SELECT * FROM factory_breakers WHERE scope_key = ?")
+      .get(scopeKey) as BreakerRow | undefined;
+  }
+
+  #ensureBreakerRow(scopeKey: string, now: number): BreakerRow {
+    this.#db
+      .prepare(
+        `INSERT INTO factory_breakers (scope_key, state, consecutive_failures, trip_count, updated_at)
+         VALUES (?, 'closed', 0, 0, ?)
+         ON CONFLICT(scope_key) DO NOTHING`,
+      )
+      .run(scopeKey, now);
+    return this.#getBreakerRow(scopeKey)!;
   }
 
   pruneTerminalJobs(olderThanMs: number, dryRun = false, now = Date.now()): number {

@@ -3,10 +3,12 @@ import path from "node:path";
 import { ActorMeshMonitor } from "../actors/mesh-monitor.js";
 import { DEFAULT_FABRIC_CONFIG } from "../config.js";
 import { MeshStore, type MeshEvent } from "../mesh/store.js";
-import type { DaemonFactoryStore } from "./factory-store.js";
+import type { DaemonFactoryStore, ResolvedFactoryBreakerPolicy } from "./factory-store.js";
 import type {
   DaemonFactoryActor,
   DaemonFactoryActorUpsertParams,
+  DaemonFactoryBreakerLimits,
+  DaemonFactoryBreakerState,
   DaemonFactoryEnqueueParams,
   DaemonFactoryJob,
   DaemonFactoryJobsFilter,
@@ -20,11 +22,15 @@ export interface DaemonFactoryEngineOptions {
   stateDir: string;
   maxConcurrent?: number;
   tickMs?: number;
-  runPromptJob(job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown }>;
-  runActorTurn(actor: DaemonFactoryActor, job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown }>;
+  now?: () => number;
+  disableTimers?: boolean;
+  breakerPolicy?: DaemonFactoryBreakerLimits;
+  runPromptJob(job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown; costUsd?: number }>;
+  runActorTurn(actor: DaemonFactoryActor, job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown; costUsd?: number }>;
   deleteActorConversation?(actorId: string): Promise<void>;
   onPinsChanged?(pins: number): void;
   onJobSettled?(job: DaemonFactoryJob): void;
+  onBreakerTripped?(event: { scopeKey: string; reason: string; action: string; openUntil?: number }): void;
 }
 
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -44,6 +50,73 @@ function topicMatches(patterns: readonly string[], topic: string): boolean {
   return false;
 }
 
+function resolveGlobalBreakerPolicy(input?: DaemonFactoryBreakerLimits): ResolvedFactoryBreakerPolicy {
+  const defaults = DEFAULT_FABRIC_CONFIG.agents.factory!;
+  const nonNegInt = (value: number | undefined, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : fallback;
+  const nonNegFloat = (value: number | undefined, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+  const posInt = (value: number | undefined, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.trunc(value) : fallback;
+  return {
+    maxConsecutiveFailures: nonNegInt(input?.maxConsecutiveFailures, defaults.maxConsecutiveFailures ?? 5),
+    maxWindowSpendUsd: nonNegFloat(input?.maxWindowSpendUsd, defaults.maxWindowSpendUsd ?? 25),
+    spendWindowMs: posInt(input?.spendWindowMs, defaults.spendWindowMs ?? 3_600_000),
+    maxTriggersPerWindow: nonNegInt(input?.maxTriggersPerWindow, defaults.maxTriggersPerWindow ?? 60),
+    triggerWindowMs: posInt(input?.triggerWindowMs, defaults.triggerWindowMs ?? 3_600_000),
+    cooldownMs: posInt(input?.cooldownMs, defaults.cooldownMs ?? 900_000),
+  };
+}
+
+function tightenIntCap(base: number, override: number | undefined): number {
+  if (typeof override !== "number" || !Number.isFinite(override) || override <= 0) return base;
+  const normalized = Math.trunc(override);
+  if (normalized <= 0) return base;
+  return base > 0 ? Math.min(base, normalized) : normalized;
+}
+
+function tightenFloatCap(base: number, override: number | undefined): number {
+  if (typeof override !== "number" || !Number.isFinite(override) || override <= 0) return base;
+  return base > 0 ? Math.min(base, override) : override;
+}
+
+function tightenWindowMs(base: number, override: number | undefined): number {
+  if (typeof override !== "number" || !Number.isFinite(override) || override <= 0) return base;
+  const normalized = Math.trunc(override);
+  return normalized > 0 ? Math.max(base, normalized) : base;
+}
+
+function mergeBreakerPolicy(
+  base: ResolvedFactoryBreakerPolicy,
+  override?: DaemonFactoryBreakerLimits,
+): ResolvedFactoryBreakerPolicy {
+  if (!override) return base;
+  return {
+    maxConsecutiveFailures: tightenIntCap(base.maxConsecutiveFailures, override.maxConsecutiveFailures),
+    maxWindowSpendUsd: tightenFloatCap(base.maxWindowSpendUsd, override.maxWindowSpendUsd),
+    spendWindowMs: tightenWindowMs(base.spendWindowMs, override.spendWindowMs),
+    maxTriggersPerWindow: tightenIntCap(base.maxTriggersPerWindow, override.maxTriggersPerWindow),
+    triggerWindowMs: tightenWindowMs(base.triggerWindowMs, override.triggerWindowMs),
+    cooldownMs: tightenWindowMs(base.cooldownMs, override.cooldownMs),
+  };
+}
+
+function extractPositiveCostUsd(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function extractOutcomeCostUsd(outcome: { result: unknown; costUsd?: number }): number | undefined {
+  const direct = extractPositiveCostUsd(outcome.costUsd);
+  if (direct !== undefined) return direct;
+  if (outcome.result && typeof outcome.result === "object") {
+    const usage = (outcome.result as { usage?: unknown }).usage;
+    if (usage && typeof usage === "object") {
+      return extractPositiveCostUsd((usage as { cost?: unknown }).cost);
+    }
+  }
+  return undefined;
+}
+
 /**
  * Background daemon work engine managing persistent jobs, cron/interval/once
  * schedules, durable actor mesh triggers, and verified idle pins.
@@ -53,6 +126,9 @@ export class DaemonFactoryEngine {
   readonly #stateDir: string;
   readonly #maxConcurrent: number;
   readonly #tickMs: number;
+  readonly #now: () => number;
+  readonly #disableTimers: boolean;
+  readonly #globalPolicy: ResolvedFactoryBreakerPolicy;
   readonly #options: DaemonFactoryEngineOptions;
   readonly #activeJobs = new Map<string, Promise<void>>();
   readonly #activePools = new Set<string>();
@@ -68,21 +144,26 @@ export class DaemonFactoryEngine {
     this.#stateDir = options.stateDir;
     this.#maxConcurrent = Math.max(1, options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
     this.#tickMs = Math.max(25, options.tickMs ?? DEFAULT_TICK_MS);
+    this.#now = options.now ?? (() => Date.now());
+    this.#disableTimers = Boolean(options.disableTimers);
+    this.#globalPolicy = resolveGlobalBreakerPolicy(options.breakerPolicy);
     this.#options = options;
   }
 
   start(): void {
     if (this.#closed) return;
-    this.#store.recoverInflightJobs(Date.now());
+    this.#store.recoverInflightJobs(this.#now());
     this.#syncMeshMonitors();
     this.#emitPins();
-    this.#timer = setInterval(() => void this.#tick(), this.#tickMs);
-    this.#timer.unref();
-    this.wake();
+    if (!this.#disableTimers) {
+      this.#timer = setInterval(() => void this.#tick(), this.#tickMs);
+      this.#timer.unref();
+      this.wake();
+    }
   }
 
   wake(): void {
-    if (this.#closed || this.#wakeQueued) return;
+    if (this.#closed || this.#wakeQueued || this.#disableTimers) return;
     this.#wakeQueued = true;
     queueMicrotask(() => {
       this.#wakeQueued = false;
@@ -90,12 +171,51 @@ export class DaemonFactoryEngine {
     });
   }
 
+  async stepOnce(): Promise<void> {
+    if (this.#closed) return;
+    const before = new Set(this.#activeJobs.keys());
+    await this.#tick();
+    const newlyStarted: Array<Promise<void>> = [];
+    for (const [id, task] of this.#activeJobs) {
+      if (!before.has(id)) newlyStarted.push(task);
+    }
+    if (newlyStarted.length > 0) {
+      await Promise.allSettled(newlyStarted);
+    }
+  }
+
+  processMeshEvent(event: MeshEvent): void {
+    if (this.#closed) return;
+    const actors = this.#store.listActors().filter((a) => a.enabled && a.definition.topics?.length);
+    this.#handleMeshEvent(actors, event);
+  }
+
+  listBreakers(): DaemonFactoryBreakerState[] {
+    return this.#store.listBreakers(
+      this.#globalPolicy.spendWindowMs,
+      this.#now(),
+      (scopeKey) => this.#policyForScope(scopeKey),
+    );
+  }
+
+  resetBreaker(scopeKey: string): boolean {
+    return this.#store.resetBreaker(scopeKey, this.#now());
+  }
+
   status(): DaemonFactoryStatusSnapshot {
-    return this.#store.statusSnapshot(this.#activeJobs.size, this.#maxConcurrent);
+    return this.#store.statusSnapshot(
+      this.#activeJobs.size,
+      this.#maxConcurrent,
+      this.#now(),
+      this.#globalPolicy.spendWindowMs,
+    );
   }
 
   enqueueJob(params: DaemonFactoryEnqueueParams): DaemonFactoryJob {
-    const job = this.#store.enqueueJob(params);
+    const { triggerSource: _ignored, ...cleanParams } = params as DaemonFactoryEnqueueParams & {
+      triggerSource?: unknown;
+    };
+    const job = this.#store.enqueueJob(cleanParams, this.#now());
     this.#emitPins();
     this.wake();
     return job;
@@ -110,21 +230,21 @@ export class DaemonFactoryEngine {
   }
 
   retryJob(id: string): DaemonFactoryJob {
-    const job = this.#store.retryJob(id);
+    const job = this.#store.retryJob(id, this.#now());
     this.#emitPins();
     this.wake();
     return job;
   }
 
   cancelJob(id: string): DaemonFactoryJob {
-    const job = this.#store.cancelJob(id);
+    const job = this.#store.cancelJob(id, this.#now());
     this.#settleWaiters(job);
     this.#emitPins();
     return job;
   }
 
   upsertSchedule(params: DaemonFactoryScheduleUpsertParams): DaemonFactorySchedule {
-    const schedule = this.#store.upsertSchedule(params);
+    const schedule = this.#store.upsertSchedule(params, this.#now());
     this.#emitPins();
     this.wake();
     return schedule;
@@ -141,7 +261,7 @@ export class DaemonFactoryEngine {
   }
 
   upsertActor(params: DaemonFactoryActorUpsertParams): DaemonFactoryActor {
-    const actor = this.#store.upsertActor(params);
+    const actor = this.#store.upsertActor(params, this.#now());
     this.#syncMeshMonitors();
     this.#emitPins();
     return actor;
@@ -280,14 +400,54 @@ export class DaemonFactoryEngine {
     for (const waiter of waiters) waiter.resolve(job);
   }
 
+  #policyForScope(scopeKey: string): ResolvedFactoryBreakerPolicy {
+    if (scopeKey.startsWith("schedule:")) {
+      const schedule = this.#store.getSchedule(scopeKey.slice("schedule:".length));
+      return mergeBreakerPolicy(this.#globalPolicy, schedule?.limits);
+    }
+    if (scopeKey.startsWith("mesh:")) {
+      const actor = this.#store.getActor(scopeKey.slice("mesh:".length));
+      return mergeBreakerPolicy(this.#globalPolicy, actor?.definition.limits);
+    }
+    return this.#globalPolicy;
+  }
+
+  #emitBreakerTripped(event: { scopeKey: string; reason: string; action: string; openUntil?: number }): void {
+    try {
+      this.#options.onBreakerTripped?.(event);
+    } catch {
+    }
+  }
+
+  #recordScopeOutcome(
+    scopeKey: string,
+    outcome: "completed" | "failed",
+    policy: ResolvedFactoryBreakerPolicy,
+    now: number,
+  ): void {
+    const res = this.#store.recordTriggerOutcome(scopeKey, outcome, policy, now);
+    if (res.tripped) this.#emitBreakerTripped(res.tripped);
+  }
+
+  #checkScopeSpend(
+    scopeKey: string,
+    policy: ResolvedFactoryBreakerPolicy,
+    now: number,
+  ): void {
+    const res = this.#store.checkSpendBreaker(scopeKey, policy, now);
+    if (res.tripped) this.#emitBreakerTripped(res.tripped);
+  }
+
   async #tick(): Promise<void> {
     if (this.#closed || this.#ticking) return;
     this.#ticking = true;
     try {
-      const now = Date.now();
+      const now = this.#now();
       const dueSchedules = this.#store.claimDueSchedules(now);
       for (const { schedule, dueAt } of dueSchedules) {
-        this.#store.enqueueJob(
+        const scopeKey = `schedule:${schedule.id}`;
+        const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, schedule.limits);
+        const triggered = this.#store.enqueueTriggeredJob(
           {
             kind: schedule.jobKind,
             payload: schedule.payload,
@@ -296,9 +456,18 @@ export class DaemonFactoryEngine {
             maxAttempts: schedule.maxAttempts,
             cwd: schedule.cwd,
             idempotencyKey: `sched:${schedule.id}:${dueAt}`,
+            triggerSource: scopeKey,
+          },
+          {
+            scopeKey,
+            globalPolicy: this.#globalPolicy,
+            scopePolicy,
           },
           now,
         );
+        for (const event of triggered.tripped) {
+          this.#emitBreakerTripped(event);
+        }
       }
       this.#store.requeueDueRetries(now);
 
@@ -320,41 +489,85 @@ export class DaemonFactoryEngine {
   #dispatchJob(job: DaemonFactoryJob): void {
     if (job.pool !== "default") this.#activePools.add(job.pool);
     const task = (async () => {
-      const running = this.#store.markJobRunning(job.id, job.conversationId);
+      const running = this.#store.markJobRunning(job.id, job.conversationId, this.#now());
       if (!running) return;
       try {
-        let outcome: { conversationId?: string; result: unknown };
+        let outcome: { conversationId?: string; result: unknown; costUsd?: number };
         if (running.kind === "actor_turn") {
           const actorId = typeof running.payload.actorId === "string" ? running.payload.actorId : "";
           const actor = this.#store.getActor(actorId);
           if (!actor) throw new Error(`Missing daemon factory actor ${actorId}`);
-          this.#store.updateActorStatus(actor.id, "running", null, Date.now());
+          this.#store.updateActorStatus(actor.id, "running", null, this.#now(), this.#now());
           try {
             outcome = await this.#options.runActorTurn(actor, running);
-            this.#store.updateActorStatus(actor.id, "idle", null, Date.now());
+            this.#store.updateActorStatus(actor.id, "idle", null, this.#now(), this.#now());
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
-            this.#store.updateActorStatus(actor.id, "error", msg, Date.now());
+            this.#store.updateActorStatus(actor.id, "error", msg, this.#now(), this.#now());
             throw error;
           }
         } else {
           outcome = await this.#options.runPromptJob(running);
         }
-        const completed = this.#store.completeJob(running.id, outcome.result, outcome.conversationId);
+        const settledAt = this.#now();
+        const costUsd = extractOutcomeCostUsd(outcome);
+        const completed = this.#store.completeJob(
+          running.id,
+          outcome.result,
+          outcome.conversationId,
+          settledAt,
+          costUsd,
+        );
         if (completed) {
+          this.#recordScopeOutcome("global", "completed", this.#globalPolicy, settledAt);
+          if (completed.triggerSource) {
+            this.#recordScopeOutcome(
+              completed.triggerSource,
+              "completed",
+              this.#policyForScope(completed.triggerSource),
+              settledAt,
+            );
+          }
           this.#settleWaiters(completed);
           if (completed.status === "Completed") this.#notifyJobSettled(completed);
         }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
+        const costUsd =
+          error && typeof error === "object"
+            ? extractPositiveCostUsd((error as { costUsd?: unknown }).costUsd)
+            : undefined;
+        const settledAt = this.#now();
         const failed = this.#store.failJob(
           running.id,
           msg,
           (attempts) => Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.max(0, attempts - 1)),
+          settledAt,
+          costUsd,
         );
         if (failed) {
-          this.#settleWaiters(failed);
-          if (failed.status === "DeadLetter") this.#notifyJobSettled(failed);
+          if (failed.status === "DeadLetter") {
+            this.#recordScopeOutcome("global", "failed", this.#globalPolicy, settledAt);
+            if (failed.triggerSource) {
+              this.#recordScopeOutcome(
+                failed.triggerSource,
+                "failed",
+                this.#policyForScope(failed.triggerSource),
+                settledAt,
+              );
+            }
+            this.#settleWaiters(failed);
+            this.#notifyJobSettled(failed);
+          } else if (failed.status === "RetryWait") {
+            this.#checkScopeSpend("global", this.#globalPolicy, settledAt);
+            if (failed.triggerSource) {
+              this.#checkScopeSpend(
+                failed.triggerSource,
+                this.#policyForScope(failed.triggerSource),
+                settledAt,
+              );
+            }
+          }
         }
       } finally {
         this.#activeJobs.delete(job.id);
@@ -420,26 +633,56 @@ export class DaemonFactoryEngine {
       );
       entry.monitor = monitor;
       this.#meshMonitors.set(meshRoot, entry);
-      monitor.start();
+      if (!this.#disableTimers) {
+        monitor.start();
+      }
     }
   }
 
   #handleMeshEvent(actors: readonly DaemonFactoryActor[], event: MeshEvent): void {
+    const now = this.#now();
     for (const actor of actors) {
       if (!actor.enabled || !actor.definition.topics?.length) continue;
       if (event.from.id === actor.id || event.from.id === `actor:${actor.id}`) continue;
       if (!topicMatches(actor.definition.topics, event.topic)) continue;
+      const scopeKey = `mesh:${actor.id}`;
+      const currentActor = this.#store.getActor(actor.id) ?? actor;
+      if (currentActor.cursorSeq !== undefined && event.sequence <= currentActor.cursorSeq) {
+        continue;
+      }
+      const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, actor.definition.limits);
       const message = event.text ?? `Mesh event on ${event.topic} from ${event.from.name}`;
-      this.enqueueJob({
-        kind: "actor_turn",
-        actorId: actor.id,
-        pool: `actor:${actor.id}`,
-        cwd: actor.cwd,
-        message,
-        data: event.data !== undefined ? { topic: event.topic, data: event.data, from: event.from } : { topic: event.topic, from: event.from },
-        idempotencyKey: `mesh:${actor.id}:${event.sequence}`,
-      });
-      this.#store.updateActorCursor(actor.id, this.#store.getActor(actor.id)?.cursorOffset ?? 0, event.sequence);
+      const triggered = this.#store.enqueueTriggeredJob(
+        {
+          kind: "actor_turn",
+          actorId: actor.id,
+          pool: `actor:${actor.id}`,
+          cwd: actor.cwd,
+          message,
+          data: event.data !== undefined ? { topic: event.topic, data: event.data, from: event.from } : { topic: event.topic, from: event.from },
+          idempotencyKey: `mesh:${actor.id}:${event.sequence}`,
+          triggerSource: scopeKey,
+        },
+        {
+          scopeKey,
+          globalPolicy: this.#globalPolicy,
+          scopePolicy,
+        },
+        now,
+      );
+      for (const tripped of triggered.tripped) {
+        this.#emitBreakerTripped(tripped);
+      }
+      if (triggered.enqueued) {
+        this.#emitPins();
+        this.wake();
+      }
+      this.#store.updateActorCursor(
+        actor.id,
+        currentActor.cursorOffset ?? 0,
+        event.sequence,
+        now,
+      );
     }
   }
 }

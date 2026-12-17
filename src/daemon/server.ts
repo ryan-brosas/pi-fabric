@@ -87,6 +87,7 @@ import {
   type DaemonEntriesParams,
   type DaemonFactoryActor,
   type DaemonFactoryActorUpsertParams,
+  type DaemonFactoryBreakerLimits,
   type DaemonFactoryEnqueueParams,
   type DaemonFactoryJob,
   type DaemonFactoryJobDiffParams,
@@ -771,6 +772,7 @@ export class FabricDaemonServer {
     factoryStore: DaemonFactoryStore,
     server: net.Server,
     options: DaemonServerOptions,
+    breakerPolicy?: DaemonFactoryBreakerLimits,
   ) {
     this.paths = paths;
     this.token = token;
@@ -794,6 +796,7 @@ export class FabricDaemonServer {
       store: factoryStore,
       stateDir: paths.stateDir,
       maxConcurrent: options.factoryMaxConcurrent ?? 4,
+      ...(breakerPolicy ? { breakerPolicy } : {}),
       runPromptJob: (job) => this.#runFactoryPromptJob(job),
       runActorTurn: (actor, job) => this.#runFactoryActorTurn(actor, job),
       deleteActorConversation: async (actorId) => {
@@ -806,6 +809,11 @@ export class FabricDaemonServer {
       },
       onJobSettled: (job) => {
         void this.#notifyFactoryJobSettled(job);
+      },
+      onBreakerTripped: (event) => {
+        process.stderr.write(
+          `[pi-fabric] factory circuit breaker tripped (${event.scopeKey}, ${event.action}): ${event.reason}\n`,
+        );
       },
     });
   }
@@ -840,43 +848,61 @@ export class FabricDaemonServer {
       indexDb.close();
       throw error;
     }
+    let startupConfig: ReturnType<typeof loadFabricConfigForScope> | undefined;
+    try {
+      startupConfig = loadFabricConfigForScope(
+        { cwd: process.cwd(), agentDir: paths.agentDir, projectTrusted: false },
+        "global",
+      );
+    } catch (error) {
+      process.stderr.write(
+        `[pi-fabric] daemon failed to load global config: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+
     const token = randomBytes(24).toString("hex");
     const server = net.createServer();
-    const daemon = new FabricDaemonServer(paths, token, indexDb, factoryStore, server, options);
+    const daemon = new FabricDaemonServer(
+      paths,
+      token,
+      indexDb,
+      factoryStore,
+      server,
+      options,
+      startupConfig?.agents.factory,
+    );
 
     try {
       // Preload global agents.runnerModules so custom runners are available
       // inside the shared daemon without manual in-process registration.
-      try {
-        const startupConfig = loadFabricConfigForScope(
-          { cwd: process.cwd(), agentDir: paths.agentDir, projectTrusted: false },
-          "global",
-        );
-        if (startupConfig.agents.runnerModules?.length) {
-          await loadRunnerModules(startupConfig.agents.runnerModules);
+      if (startupConfig) {
+        try {
+          if (startupConfig.agents.runnerModules?.length) {
+            await loadRunnerModules(startupConfig.agents.runnerModules);
+          }
+          if (
+            options.desktopNotifications === undefined &&
+            process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === undefined &&
+            startupConfig.agents.sharedDaemon?.desktopNotifications === true
+          ) {
+            daemon.#desktopNotificationsEnabled = true;
+          }
+          if (startupConfig.agents.codingPipeline) {
+            daemon.#codingPipelineDefaults = { ...startupConfig.agents.codingPipeline };
+          }
+          if (startupConfig.agents.worktree) {
+            daemon.#worktreeDefaults = {
+              ...(startupConfig.agents.worktree.root ? { root: startupConfig.agents.worktree.root } : {}),
+              ...(startupConfig.agents.worktree.branch ? { branch: startupConfig.agents.worktree.branch } : {}),
+              ...(startupConfig.agents.worktree.setup ? { setup: startupConfig.agents.worktree.setup } : {}),
+              ...(startupConfig.agents.worktree.backend ? { backend: startupConfig.agents.worktree.backend } : {}),
+            };
+          }
+        } catch (error) {
+          process.stderr.write(
+            `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
         }
-        if (
-          options.desktopNotifications === undefined &&
-          process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === undefined &&
-          startupConfig.agents.sharedDaemon?.desktopNotifications === true
-        ) {
-          daemon.#desktopNotificationsEnabled = true;
-        }
-        if (startupConfig.agents.codingPipeline) {
-          daemon.#codingPipelineDefaults = { ...startupConfig.agents.codingPipeline };
-        }
-        if (startupConfig.agents.worktree) {
-          daemon.#worktreeDefaults = {
-            ...(startupConfig.agents.worktree.root ? { root: startupConfig.agents.worktree.root } : {}),
-            ...(startupConfig.agents.worktree.branch ? { branch: startupConfig.agents.worktree.branch } : {}),
-            ...(startupConfig.agents.worktree.setup ? { setup: startupConfig.agents.worktree.setup } : {}),
-            ...(startupConfig.agents.worktree.backend ? { backend: startupConfig.agents.worktree.backend } : {}),
-          };
-        }
-      } catch (error) {
-        process.stderr.write(
-          `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
       }
 
       // Open Shard 0 eagerly in-process so model resolution and first submit are instant.
@@ -1712,9 +1738,10 @@ export class FabricDaemonServer {
   }): Promise<void> {
     const { conversationId, cwd, initialSubmissionId, abortCtrl } = opts;
     const pipeline: CodingPipelineSettlement = {};
+    let totalUsage: AgentUsage | undefined;
     try {
       const firstTurn = await opts.firstTurnPromise;
-      let totalUsage = firstTurn.usage;
+      totalUsage = firstTurn.usage;
       let lastTurn = firstTurn;
 
       if (firstTurn.status !== "done" || abortCtrl.signal.aborted) {
@@ -1862,6 +1889,7 @@ export class FabricDaemonServer {
         status: "unanswered",
         reason: abortCtrl.signal.aborted ? "aborted" : "error",
         error: error instanceof Error ? error.message : String(error),
+        ...(totalUsage ? { usage: totalUsage } : {}),
         ...(hasPartialPipeline ? { pipeline } : {}),
         ...(opts.worktreeMeta ? { worktree: opts.worktreeMeta } : {}),
       });
@@ -1996,7 +2024,9 @@ export class FabricDaemonServer {
     return depth;
   }
 
-  async #runFactoryPromptJob(job: DaemonFactoryJob): Promise<{ conversationId?: string; result: unknown }> {
+  async #runFactoryPromptJob(
+    job: DaemonFactoryJob,
+  ): Promise<{ conversationId?: string; result: unknown; costUsd?: number }> {
     const payload = job.payload;
     const text =
       typeof payload.task === "string"
@@ -2110,11 +2140,20 @@ export class FabricDaemonServer {
       await this.#submitRaw({ conversationId: conversation.id, content: effectiveText, requestId: job.id });
     }
     const settled = await this.waitForSettlement(conversation.id);
+    const costUsd =
+      typeof settled.usage?.cost === "number" && Number.isFinite(settled.usage.cost) && settled.usage.cost > 0
+        ? settled.usage.cost
+        : undefined;
     if (settled.status !== "done") {
-      throw new Error(settled.error ?? `Factory job ${job.id} ended ${settled.status}`);
+      const err = new Error(settled.error ?? `Factory job ${job.id} ended ${settled.status}`) as Error & {
+        costUsd?: number;
+      };
+      if (costUsd !== undefined) err.costUsd = costUsd;
+      throw err;
     }
     return {
       conversationId: conversation.id,
+      ...(costUsd !== undefined ? { costUsd } : {}),
       result: {
         conversationId: conversation.id,
         text: settled.text ?? "",
@@ -2129,7 +2168,7 @@ export class FabricDaemonServer {
   async #runFactoryActorTurn(
     actor: DaemonFactoryActor,
     job: DaemonFactoryJob,
-  ): Promise<{ conversationId?: string; result: unknown }> {
+  ): Promise<{ conversationId?: string; result: unknown; costUsd?: number }> {
     const conversationId = `actor:${actor.id}`;
     const def = actor.definition;
     const conversation = await this.createConversation({
@@ -2156,11 +2195,20 @@ export class FabricDaemonServer {
         : message;
     await this.submit({ conversationId: conversation.id, content, requestId: job.id, whenBusy: "followUp" });
     const settled = await this.waitForSettlement(conversation.id, def.timeoutMs);
+    const costUsd =
+      typeof settled.usage?.cost === "number" && Number.isFinite(settled.usage.cost) && settled.usage.cost > 0
+        ? settled.usage.cost
+        : undefined;
     if (settled.status !== "done") {
-      throw new Error(settled.error ?? `Actor ${actor.name} turn ended ${settled.status}`);
+      const err = new Error(settled.error ?? `Actor ${actor.name} turn ended ${settled.status}`) as Error & {
+        costUsd?: number;
+      };
+      if (costUsd !== undefined) err.costUsd = costUsd;
+      throw err;
     }
     return {
       conversationId: conversation.id,
+      ...(costUsd !== undefined ? { costUsd } : {}),
       result: {
         actorId: actor.id,
         actorName: actor.name,
@@ -3001,6 +3049,13 @@ export class FabricDaemonServer {
           handled: true,
           result: this.#factoryEngine.tellActor(actorKey, String(params.message ?? ""), params.data, cwd),
         };
+      case "factory.breakers.list":
+        return { handled: true, result: this.#factoryEngine.listBreakers() };
+      case "factory.breakers.reset": {
+        const scopeKey = typeof params.scopeKey === "string" ? params.scopeKey.trim() : "";
+        if (!scopeKey) throw new Error("factory.breakers.reset requires scopeKey");
+        return { handled: true, result: { reset: this.#factoryEngine.resetBreaker(scopeKey) } };
+      }
       case "daemon.gc":
         return { handled: true, result: this.runGc(params as DaemonGcParams) };
       default:

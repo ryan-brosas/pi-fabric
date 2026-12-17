@@ -17,6 +17,7 @@ import {
 } from "../src/daemon.js";
 import {
   decideDaemonAuth,
+  decideDaemonCircuitBreaker,
   decideDaemonMergeQueue,
   decideDaemonShardRoute,
   decideSharedDaemonEligibility,
@@ -486,6 +487,111 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
         postMergeVerifyPassed: true,
       }),
     ).toEqual({ action: "DryRunOk" });
+  });
+
+  it("enforces factory circuit breaker precedence, disabled limits, and invalid nat rejection", () => {
+    const healthy = {
+      isOpen: false,
+      cooldownElapsed: false,
+      consecutiveFailures: 0,
+      maxConsecutiveFailures: 5,
+      windowSpendExceeded: false,
+      windowTriggers: 0,
+      maxTriggersPerWindow: 60,
+    };
+
+    expect(decideDaemonCircuitBreaker(healthy)).toEqual({ action: "Allow" });
+    expect(decideDaemonCircuitBreaker({ ...healthy, consecutiveFailures: 4, windowTriggers: 59 })).toEqual({
+      action: "Allow",
+    });
+
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        isOpen: true,
+        cooldownElapsed: false,
+        windowSpendExceeded: true,
+        consecutiveFailures: 10,
+        windowTriggers: 100,
+      }),
+    ).toEqual({ action: "DenyOpen" });
+
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        windowSpendExceeded: true,
+        consecutiveFailures: 10,
+        windowTriggers: 100,
+      }),
+    ).toEqual({ action: "TripSpendLimit" });
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        isOpen: true,
+        cooldownElapsed: true,
+        windowSpendExceeded: true,
+      }),
+    ).toEqual({ action: "TripSpendLimit" });
+
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        consecutiveFailures: 5,
+        windowTriggers: 100,
+      }),
+    ).toEqual({ action: "TripFailureLimit" });
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        isOpen: true,
+        cooldownElapsed: true,
+        consecutiveFailures: 10,
+      }),
+    ).toEqual({ action: "AllowHalfOpenProbe" });
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        consecutiveFailures: 100,
+        maxConsecutiveFailures: 0,
+      }),
+    ).toEqual({ action: "Allow" });
+
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        windowTriggers: 60,
+      }),
+    ).toEqual({ action: "TripRateLimit" });
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        isOpen: true,
+        cooldownElapsed: true,
+        windowTriggers: 60,
+      }),
+    ).toEqual({ action: "TripRateLimit" });
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        windowTriggers: 500,
+        maxTriggersPerWindow: 0,
+      }),
+    ).toEqual({ action: "Allow" });
+
+    expect(
+      decideDaemonCircuitBreaker({
+        ...healthy,
+        isOpen: true,
+        cooldownElapsed: true,
+      }),
+    ).toEqual({ action: "AllowHalfOpenProbe" });
+
+    expect(() => decideDaemonCircuitBreaker({ ...healthy, consecutiveFailures: -1 })).toThrow(RangeError);
+    expect(() => decideDaemonCircuitBreaker({ ...healthy, maxConsecutiveFailures: Number.NaN })).toThrow(RangeError);
+    expect(() => decideDaemonCircuitBreaker({ ...healthy, windowTriggers: 1.5 })).toThrow(RangeError);
+    expect(() => decideDaemonCircuitBreaker({ ...healthy, maxTriggersPerWindow: Number.POSITIVE_INFINITY })).toThrow(
+      RangeError,
+    );
   });
 
   it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {

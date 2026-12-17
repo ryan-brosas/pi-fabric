@@ -60,7 +60,7 @@ function readPostMergeVerify(result: object): PostMergeVerifySummary | undefined
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|schedules|actors|service|omarchy|widget> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|schedules|actors|breakers|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -75,6 +75,7 @@ function daemonUsage(): string {
     "  job-merge <id>   Merge a completed factory job worktree",
     "  schedules        List daemon factory schedules",
     "  actors           List daemon factory durable actors",
+    "  breakers         List or reset daemon factory circuit breakers (breakers [reset <scopeKey>])",
     "  service          Manage systemd --user unit (<install|uninstall|status>)",
     "  omarchy          Manage Omarchy integration & widget (<status|install-plugin|uninstall-plugin>)",
     "  widget           Emit a compact snapshot for bar widgets (daemon + factory + open decisions)",
@@ -121,6 +122,7 @@ interface DaemonSubOptions {
   olderThanDays?: number;
   pruneLegacyDirs: boolean;
   targetId?: string;
+  positionalArgs: string[];
   maxShards?: number;
   idleExitMs?: number;
   contextRetentionMs?: number;
@@ -155,6 +157,7 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     all: false,
     dryRun: false,
     pruneLegacyDirs: false,
+    positionalArgs: [],
     noEnable: false,
     noReload: false,
     putBar: false,
@@ -291,14 +294,88 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
         opts.runtimeDir = path.resolve(take());
         break;
       default:
-        if (!arg.startsWith("-") && opts.targetId === undefined) {
-          opts.targetId = arg;
+        if (!arg.startsWith("-")) {
+          if (opts.targetId === undefined) {
+            opts.targetId = arg;
+          }
+          opts.positionalArgs.push(arg);
           break;
         }
         throw new Error(`Unknown daemon option: ${arg}`);
     }
   }
   return opts;
+}
+
+async function runDaemonBreakersCli(
+  opts: { json: boolean; positionalArgs: string[] },
+  pathOpts: { agentDir?: string; stateDir?: string; runtimeDir?: string },
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "reset") {
+    const scopeKey = opts.positionalArgs[1]?.trim();
+    if (!scopeKey || opts.positionalArgs.length > 2) {
+      process.stderr.write("Usage: pi-fabric daemon breakers reset <scopeKey>\n");
+      return 2;
+    }
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify({ reset: false, running: false })}\n`);
+      } else {
+        process.stderr.write("pi-fabric daemon is not running.\n");
+      }
+      return 1;
+    }
+    try {
+      const result = await client.factoryResetBreaker(scopeKey);
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else if (result.reset) {
+        process.stdout.write(`Circuit breaker ${scopeKey} reset.\n`);
+      } else {
+        process.stdout.write(`No circuit breaker found for ${scopeKey}.\n`);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (action !== undefined) {
+    process.stderr.write(`pi-fabric daemon breakers: unknown action ${JSON.stringify(action)} (expected reset <scopeKey>)\n`);
+    return 2;
+  }
+
+  const client = await FabricDaemonClient.connectExisting(pathOpts);
+  if (!client) {
+    if (opts.json) process.stdout.write("[]\n");
+    else process.stdout.write("pi-fabric daemon is not running.\n");
+    return 0;
+  }
+  try {
+    const breakers = await client.factoryListBreakers();
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(breakers, null, 2)}\n`);
+      return 0;
+    }
+    if (breakers.length === 0) {
+      process.stdout.write("No factory circuit breakers found.\n");
+      return 0;
+    }
+    const header = `${"SCOPE".padEnd(28)} ${"STATE".padEnd(10)} ${"FAILS".padEnd(6)} ${"SPEND_USD".padEnd(10)} ${"TRIGGERS".padEnd(9)} ${"OPEN_UNTIL".padEnd(24)} REASON`;
+    process.stdout.write(`${header}\n${"-".repeat(header.length + 12)}\n`);
+    for (const breaker of breakers) {
+      const openUntil = breaker.openUntil !== undefined ? new Date(breaker.openUntil).toISOString() : "-";
+      const spend = `$${breaker.windowSpendUsd.toFixed(4)}`;
+      const reason = breaker.trippedReason ?? "-";
+      process.stdout.write(
+        `${breaker.scopeKey.padEnd(28)} ${breaker.state.padEnd(10)} ${String(breaker.consecutiveFailures).padEnd(6)} ${spend.padEnd(10)} ${String(breaker.windowTriggers).padEnd(9)} ${openUntil.padEnd(24)} ${reason}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
 }
 
 export async function runDaemonCli(argv: string[]): Promise<number> {
@@ -459,8 +536,10 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       }
       if (status.factory) {
         const f = status.factory;
+        const breakerPart = f.openBreakers !== undefined ? `, openBreakers=${f.openBreakers}` : "";
+        const spendPart = f.rollingSpendUsd !== undefined ? `, rollingSpendUsd=$${f.rollingSpendUsd.toFixed(4)}` : "";
         lines.push(
-          `  Factory:        jobs=${f.activeJobs}/${f.maxConcurrent} active (${f.totalJobs} total), schedules=${f.enabledSchedules}/${f.schedules}, actors=${f.enabledActors}/${f.actors}, pins=${f.pins}`,
+          `  Factory:        jobs=${f.activeJobs}/${f.maxConcurrent} active (${f.totalJobs} total), schedules=${f.enabledSchedules}/${f.schedules}, actors=${f.enabledActors}/${f.actors}, pins=${f.pins}${breakerPart}${spendPart}`,
         );
       }
       const uiLines = formatUiHostLines();
@@ -759,6 +838,10 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     } finally {
       client.close();
     }
+  }
+
+  if (sub === "breakers") {
+    return runDaemonBreakersCli(opts, pathOpts);
   }
 
   if (sub === "service") {
