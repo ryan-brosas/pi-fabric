@@ -104,17 +104,16 @@ export class SandboxedNodeExecutionEnv extends NodeExecutionEnv {
     if (!detected || (applied !== "bwrap" && applied !== "sandbox-exec")) return undefined;
 
     const readOnly = this.#writePolicy.readOnly === true;
+    // Default to the exec cwd only when the policy names no roots; an explicit list is exact.
     const writableRoots = readOnly
       ? []
-      : [
-          ...new Set([
-            ...(this.#writePolicy.writableRoots ?? []).filter((root) => fs.existsSync(root)),
-            execCwd,
-          ]),
-        ];
+      : this.#writePolicy.writableRoots === undefined
+        ? [execCwd]
+        : [...new Set(this.#writePolicy.writableRoots.map((root) => path.resolve(root)).filter((root) => fs.existsSync(root)))];
     const readOnlyBinds = [...resolveWorktreeGitRoBinds(execCwd)];
-    // `--tmpfs /tmp` hides a /tmp-resident cwd; keep it visible read-only.
-    if (readOnly && isUnderTmp(execCwd)) readOnlyBinds.push(execCwd);
+    // `--tmpfs /tmp` hides a /tmp-resident cwd; keep it visible read-only unless a writable root covers it.
+    const cwdCovered = writableRoots.some((root) => execCwd === root || execCwd.startsWith(`${root}${path.sep}`));
+    if (isUnderTmp(execCwd) && !cwdCovered) readOnlyBinds.push(execCwd);
 
     const prefix = buildOsSandboxPrefix({
       backend: detected.backend,

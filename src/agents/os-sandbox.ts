@@ -94,20 +94,25 @@ export const buildOsSandboxPrefix = (input: {
     if (input.runDirectory) {
       argv.push("--bind", input.runDirectory, input.runDirectory);
     }
+    // Emit mounts parents-first: a later mount on an ancestor path would otherwise hide an earlier
+    // child mount (e.g. a read-only cwd bind covering a writable sub-root). Ties keep writable
+    // before read-only so a read-only bind of the same path still wins.
+    const mounts: Array<{ flag: "--bind" | "--ro-bind"; target: string }> = [];
     if (!input.writePolicy.readOnly) {
-      for (const root of input.writePolicy.writableRoots) {
-        argv.push("--bind", root, root);
-      }
+      for (const root of input.writePolicy.writableRoots) mounts.push({ flag: "--bind", target: root });
     }
     for (const roBind of new Set(input.readOnlyBinds ?? [])) {
       if (!roBind) continue;
       try {
         fs.statSync(roBind);
-        argv.push("--ro-bind", roBind, roBind);
+        mounts.push({ flag: "--ro-bind", target: roBind });
       } catch {
         // Non-existent path cannot be bound; skip.
       }
     }
+    const depth = (target: string): number => target.split("/").filter(Boolean).length;
+    mounts.sort((a, b) => depth(a.target) - depth(b.target));
+    for (const mount of mounts) argv.push(mount.flag, mount.target, mount.target);
     for (const denied of deniedReads) {
       try {
         const stat = fs.statSync(denied);

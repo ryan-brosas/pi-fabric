@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
-import { applyHashlineEditsToFile, formatHashlines, type HashlineEdit } from "../core/hashline.js";
+import { applyHashlineEdits, applyHashlineEditsToFile, formatHashlines, type HashlineEdit } from "../core/hashline.js";
 import { FabricMetaDoc, readFabricMeta } from "./policy-extension.js";
 import type { DaemonWorkspaceCache } from "./repo-index.js";
 
@@ -27,7 +29,31 @@ const truncateBytes = (text: string, maxBytes = MAX_OUTPUT_BYTES): { text: strin
 const resolveInCwd = (cwd: string, inputPath: string | undefined): string => {
   if (!inputPath || !inputPath.trim()) return cwd;
   const cleaned = inputPath.startsWith("@") ? inputPath.slice(1) : inputPath;
+  if (cleaned.startsWith("file://")) {
+    try {
+      return path.resolve(fileURLToPath(cleaned));
+    } catch {
+      // Malformed file URL: fall through to a literal path.
+    }
+  }
+  if (cleaned === "~") return os.homedir();
+  if (cleaned.startsWith("~/")) return path.join(os.homedir(), cleaned.slice(2));
   return path.resolve(cwd, cleaned);
+};
+
+/** Process-local promise chains serializing hashline edits per resolved file path. */
+const hashlineLocks = new Map<string, Promise<unknown>>();
+
+const withHashlineLock = async <T>(resolvedPath: string, run: () => Promise<T>): Promise<T> => {
+  const previous = hashlineLocks.get(resolvedPath) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(run);
+  const tail = next.catch(() => undefined);
+  hashlineLocks.set(resolvedPath, tail);
+  try {
+    return await next;
+  } finally {
+    if (hashlineLocks.get(resolvedPath) === tail) hashlineLocks.delete(resolvedPath);
+  }
 };
 
 const globToRegExp = (pattern: string): RegExp => {
@@ -461,7 +487,18 @@ export const createDaemonEditTool = (
       }
       const cwd = api.env?.cwd ?? process.cwd();
       const resolved = resolveInCwd(cwd, args.path);
-      const { applied } = await applyHashlineEditsToFile(resolved, edits as HashlineEdit[]);
+      const { applied } = await withHashlineLock(resolved, async () => {
+        const env = api.env;
+        if (typeof env?.readTextFile === "function" && typeof env?.writeFile === "function") {
+          const read = await env.readTextFile(resolved, context);
+          if (!read.ok) throw read.error;
+          const next = applyHashlineEdits(read.value, edits as HashlineEdit[]);
+          const written = await env.writeFile(resolved, next.content, context);
+          if (!written.ok) throw written.error;
+          return { applied: next.applied };
+        }
+        return applyHashlineEditsToFile(resolved, edits as HashlineEdit[]);
+      });
       options.workspaceCache?.invalidateFile(resolved);
       return {
         output: [{ type: "text" as const, text: `Applied ${applied} hashline edit(s) to ${args.path}` }],

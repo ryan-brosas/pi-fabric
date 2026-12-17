@@ -7,6 +7,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "
 import { WorktreeManager } from "../src/agents/worktree-manager.js";
 import { FabricDaemonClient, FabricDaemonServer } from "../src/daemon.js";
 import { DAEMON_STATE_SCHEMA_VERSION } from "../src/daemon/protocol.js";
+import { createDaemonExecutionEnv, SandboxedNodeExecutionEnv } from "../src/daemon/sandbox-env.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -150,6 +151,15 @@ const settled = async (h: Harness, id: string, status = "Completed") =>
     if (job?.status === "DeadLetter" && status !== "DeadLetter") throw new Error(`job ${id} dead-lettered: ${job.error}`);
     return job?.status === status ? job : undefined;
   }, 25_000, `job ${id} ${status}`);
+
+const bwrapAvailable = (() => {
+  try {
+    const env = createDaemonExecutionEnv({ cwd: os.tmpdir(), mode: "bwrap" });
+    return env instanceof SandboxedNodeExecutionEnv && env.sandbox.applied === "bwrap";
+  } catch {
+    return false;
+  }
+})();
 
 describe("Wave 5 daemon integration", () => {
   it("chains a downstream worktree job from an unmerged upstream branch and honors chainWorktree:false", async () => {
@@ -617,6 +627,20 @@ describe("Wave 5 daemon integration", () => {
     const childWt = worktreeOf(await settled(h, child.id));
     expect(childWt.baseRef).toBe(git(h.repoDir, "rev-parse", "HEAD"));
     expect(fs.existsSync(path.join(childWt.path, "gone.txt"))).toBe(false);
+  }, 60_000);
+
+  it.skipIf(!bwrapAvailable)("applies the shard-default bashSandbox to execBash without a conversationId", async () => {
+    const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }), {
+      config: { agents: { sharedDaemon: { bashSandbox: "bwrap" } } },
+    });
+    const outsideRoot = fs.existsSync("/var/tmp") ? "/var/tmp" : os.homedir();
+    const outside = fs.mkdtempSync(path.join(outsideRoot, "pf-w5-outside-"));
+    tempDirs.push(outside);
+    const inside = await h.client.execBash({ cwd: h.repoDir, command: "echo in > sandbox-in.txt && cat sandbox-in.txt" });
+    expect(inside).toMatchObject({ exitCode: 0, output: "in\n" });
+    const blocked = await h.client.execBash({ cwd: h.repoDir, command: `echo no > ${outside}/out.txt` });
+    expect(blocked.exitCode).not.toBe(0);
+    expect(fs.existsSync(path.join(outside, "out.txt"))).toBe(false);
   }, 60_000);
 
   it("strips bashSandbox from external RPC params while internal creates validate it", async () => {

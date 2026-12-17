@@ -24,7 +24,6 @@ import {
   type ToolRegistration,
   type UsageState,
 } from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AgentUsage, CodingPipelineSettlement, CodingPipelineVerifyInput } from "../agents/types.js";
 import type {
@@ -2144,13 +2143,12 @@ export class DaemonShard {
         // Conversation lookup failed or on another shard; use the shard default.
       }
     }
-    const env = params.conversationId
-      ? createDaemonExecutionEnv({
-          cwd: path.resolve(params.cwd),
-          mode: bashMode,
-          ...(bashPolicy ? { writePolicy: bashPolicy } : {}),
-        })
-      : new NodeExecutionEnv({ cwd: path.resolve(params.cwd) });
+    // Mode "off" yields a plain NodeExecutionEnv, so the shard default also applies without a conversation.
+    const env = createDaemonExecutionEnv({
+      cwd: path.resolve(params.cwd),
+      mode: bashMode,
+      ...(bashPolicy ? { writePolicy: bashPolicy } : {}),
+    });
     const controller = new AbortController();
     const timer = params.timeoutMs
       ? setTimeout(() => controller.abort(new Error(`Command timed out after ${params.timeoutMs}ms`)), params.timeoutMs)

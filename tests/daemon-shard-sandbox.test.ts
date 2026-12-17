@@ -201,9 +201,17 @@ describe("SandboxedNodeExecutionEnv argv and env", () => {
     const { command, options } = lastCall(spy);
     const argv = command as string[];
     expect(options?.cwd).toBe(sub);
-    for (const root of [sub, extra]) {
-      expect(argv.some((arg, i) => arg === "--bind" && argv[i + 1] === root)).toBe(true);
+    // Explicit writableRoots are exact: neither the cwd nor the per-exec cwd is added.
+    expect(argv.some((arg, i) => arg === "--bind" && argv[i + 1] === extra)).toBe(true);
+    for (const notWritable of [cwd, sub]) {
+      expect(argv.some((arg, i) => arg === "--bind" && argv[i + 1] === notWritable)).toBe(false);
     }
+    // Without an explicit list the exec cwd is the sole writable root.
+    const defaulted = createDaemonExecutionEnv({ cwd, mode: "bwrap", probe: okProbe });
+    await defaulted.exec("pwd", { cwd: "sub" }, BACKGROUND_CONTEXT);
+    const defaultedArgv = lastCall(spy).command as string[];
+    expect(defaultedArgv.some((arg, i) => arg === "--bind" && defaultedArgv[i + 1] === sub)).toBe(true);
+    expect(defaultedArgv.some((arg, i) => arg === "--bind" && defaultedArgv[i + 1] === cwd)).toBe(false);
     expect(argv.some((arg, i) => arg === "--tmpfs" && argv[i + 1] === denied)).toBe(true);
   });
 
@@ -291,6 +299,26 @@ describe.skipIf(!liveBwrap.ok)(
 
       const secret = await run(env, 'printf "[%s]" "${SECRET_TOKEN-}"', { inheritEnv: true });
       expect(secret).toEqual({ exitCode: 0, output: "[]" });
+    });
+
+    it("limits writes to explicit writableRoots instead of also opening the cwd", async () => {
+      const cwd = mkTmp(os.tmpdir(), "daemon-sbx-live-roots-");
+      const sub = path.join(cwd, "sub");
+      fs.mkdirSync(sub);
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "seed");
+      const env = createDaemonExecutionEnv({ cwd, mode: "bwrap", writePolicy: { writableRoots: [sub] } });
+
+      // The cwd is under /tmp but not writable: it must stay visible (read-only) and the root must stay writable.
+      expect(await run(env, "cat seed.txt")).toEqual({ exitCode: 0, output: "seed" });
+      expect((await run(env, "echo ok > sub/in.txt && cat sub/in.txt")).output).toBe("ok\n");
+      expect(fs.readFileSync(path.join(sub, "in.txt"), "utf8")).toBe("ok\n");
+      expect((await run(env, "echo no > parent.txt")).exitCode).not.toBe(0);
+      expect(fs.existsSync(path.join(cwd, "parent.txt"))).toBe(false);
+
+      // An empty explicit list means nothing is writable (not "the cwd").
+      const none = createDaemonExecutionEnv({ cwd, mode: "bwrap", writePolicy: { writableRoots: [] } });
+      expect((await run(none, "echo no > none.txt")).exitCode).not.toBe(0);
+      expect(fs.existsSync(path.join(cwd, "none.txt"))).toBe(false);
     });
 
     it("blocks writes inside cwd when the policy is readOnly while reads still work", async () => {

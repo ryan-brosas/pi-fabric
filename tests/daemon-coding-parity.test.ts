@@ -128,6 +128,46 @@ describe("daemon edit tool", () => {
     }
   });
 
+  it("serializes concurrent hashline edits so both persist", async () => {
+    const dir = makeTempDir("fabric-hl-lock-");
+    const file = path.join(dir, "a.txt");
+    fs.writeFileSync(file, "one\ntwo\nthree\nfour\n");
+    const edit = createDaemonEditTool({ defaultHashline: true });
+    const run = (line: number, text: string, content: string) =>
+      edit.execute(
+        { path: "a.txt", edits: [{ op: "replace", anchor: `${line}:${lineHash(text)}`, content }] },
+        apiFor(dir),
+        ctx,
+      );
+    await Promise.all([run(2, "two", "TWO"), run(4, "four", "FOUR"), run(1, "one", "ONE"), run(3, "three", "THREE")]);
+    expect(fs.readFileSync(file, "utf8")).toBe("ONE\nTWO\nTHREE\nFOUR\n");
+  });
+
+  it("resolves file:// URLs and ~/ paths for hashline edits", async () => {
+    const dir = makeTempDir("fabric-hl-path-");
+    const file = path.join(dir, "a.txt");
+    fs.writeFileSync(file, "one\ntwo\n");
+    const edit = createDaemonEditTool({ defaultHashline: true });
+    await edit.execute(
+      { path: `file://${file}`, edits: [{ op: "replace", anchor: `1:${lineHash("one")}`, content: "ONE" }] },
+      apiFor(dir),
+      ctx,
+    );
+    expect(fs.readFileSync(file, "utf8")).toBe("ONE\ntwo\n");
+    const homeFile = fs.mkdtempSync(path.join(os.homedir(), ".fabric-hl-home-"));
+    tempDirs.push(homeFile);
+    fs.writeFileSync(path.join(homeFile, "h.txt"), "x\ny\n");
+    await edit.execute(
+      {
+        path: `~/${path.relative(os.homedir(), path.join(homeFile, "h.txt"))}`,
+        edits: [{ op: "replace", anchor: `2:${lineHash("y")}`, content: "Y" }],
+      },
+      apiFor(dir),
+      ctx,
+    );
+    expect(fs.readFileSync(path.join(homeFile, "h.txt"), "utf8")).toBe("x\nY\n");
+  });
+
   it("rejects stale anchors without touching the file", async () => {
     const dir = makeTempDir("fabric-hl-edit-");
     const file = path.join(dir, "a.txt");
