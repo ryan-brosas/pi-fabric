@@ -512,11 +512,20 @@ export interface AgentSteerResult {
   messageId: string;
 }
 
-interface CodingPipelineVerifyConfig {
+export type VerifySandboxMode = "off" | "auto" | "bwrap" | "sandbox-exec";
+export type VerifyAppliedSandbox = "bwrap" | "sandbox-exec" | "env-only" | "off";
+export type VerifyOraclePolicy = boolean | "existing" | "strict";
+
+export interface CodingPipelineVerifyConfig {
   command?: string;
   maxFixRounds?: number;
   timeoutMs?: number;
   maxOutputChars?: number;
+  sandbox?: VerifySandboxMode;
+  allowNetwork?: boolean;
+  envAllowlist?: string[];
+  protectTests?: VerifyOraclePolicy;
+  protectedTestPatterns?: string[];
 }
 
 export type CodingPipelineVerifyInput = boolean | string | CodingPipelineVerifyConfig;
@@ -529,6 +538,9 @@ export interface CodingPipelineVerifyAttempt {
   durationMs: number;
   outputTail: string;
   timedOut?: boolean;
+  sandbox?: VerifyAppliedSandbox;
+  oracleTampered?: boolean;
+  tamperedFiles?: string[];
 }
 
 export interface CodingPipelineVerifyResult {
@@ -538,6 +550,8 @@ export interface CodingPipelineVerifyResult {
   fixRoundsUsed: number;
   maxFixRounds: number;
   finalPhase: VerifiedVerifyGatePhase;
+  oracleTampered?: boolean;
+  tamperedFiles?: string[];
 }
 
 export interface CodingPipelineAutoMergeConfig {
@@ -547,6 +561,7 @@ export interface CodingPipelineAutoMergeConfig {
   deleteBranch?: boolean;
   parkOnDirtyParent?: boolean;
   commitMessage?: string;
+  verifyAfterMerge?: boolean;
 }
 
 export type CodingPipelineAutoMergeInput = boolean | Omit<CodingPipelineAutoMergeConfig, "enabled">;

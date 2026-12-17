@@ -73,8 +73,10 @@ export const buildOsSandboxPrefix = (input: {
   backend: OsSandboxBackend;
   binary: string;
   cwd: string;
-  runDirectory: string;
+  runDirectory?: string | undefined;
   writePolicy: FabricWritePolicy;
+  unshareNet?: boolean | undefined;
+  readOnlyBinds?: readonly string[] | undefined;
 }): string[] => {
   const deniedReads = input.writePolicy.deniedReadRoots ?? [];
   if (input.backend === "bwrap") {
@@ -85,11 +87,25 @@ export const buildOsSandboxPrefix = (input: {
       "--proc", "/proc",
       "--tmpfs", "/tmp",
       "--die-with-parent",
-      "--bind", input.runDirectory, input.runDirectory,
     ];
+    if (input.unshareNet === true) {
+      argv.push("--unshare-net");
+    }
+    if (input.runDirectory) {
+      argv.push("--bind", input.runDirectory, input.runDirectory);
+    }
     if (!input.writePolicy.readOnly) {
       for (const root of input.writePolicy.writableRoots) {
         argv.push("--bind", root, root);
+      }
+    }
+    for (const roBind of new Set(input.readOnlyBinds ?? [])) {
+      if (!roBind) continue;
+      try {
+        fs.statSync(roBind);
+        argv.push("--ro-bind", roBind, roBind);
+      } catch {
+        // Non-existent path cannot be bound; skip.
       }
     }
     for (const denied of deniedReads) {
@@ -109,7 +125,7 @@ export const buildOsSandboxPrefix = (input: {
   }
 
   const writable = [
-    input.runDirectory,
+    ...(input.runDirectory ? [input.runDirectory] : []),
     os.tmpdir(),
     ...(input.writePolicy.readOnly ? [] : input.writePolicy.writableRoots),
   ];
@@ -121,6 +137,7 @@ export const buildOsSandboxPrefix = (input: {
     '(allow file-write* (literal "/dev/null") (literal "/dev/zero"))',
     ...uniqueWritable.map((root) => `(allow file-write* (subpath ${sbplString(root)}))`),
     ...deniedReads.map((root) => `(deny file-read* (subpath ${sbplString(root)}))`),
+    ...(input.unshareNet === true ? ["(deny network*)"] : []),
   ];
   return [input.binary, "-p", lines.join(" ")];
 };
