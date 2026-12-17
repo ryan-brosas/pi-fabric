@@ -516,7 +516,7 @@ export type VerifySandboxMode = "off" | "auto" | "bwrap" | "sandbox-exec";
 export type VerifyAppliedSandbox = "bwrap" | "sandbox-exec" | "env-only" | "off";
 export type VerifyOraclePolicy = boolean | "existing" | "strict";
 
-export interface CodingPipelineVerifyConfig {
+interface CodingPipelineVerifyConfig {
   command?: string;
   maxFixRounds?: number;
   timeoutMs?: number;

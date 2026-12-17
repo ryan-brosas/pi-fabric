@@ -26,12 +26,14 @@ import type {
 } from "../agents/types.js";
 import { contextPackFromDaemonEntries } from "../agents/fork-seed.js";
 import {
+  captureOracleBaseline,
   isGitRepository,
   normalizeAutoMergeConfig,
   normalizeVerifyConfig,
   recordPipelineObservations,
   runVerifyFixLoop,
   type CodingPipelineDefaults,
+  type OracleBaselineSnapshot,
   type ResolvedVerifyConfig,
 } from "../agents/coding-pipeline.js";
 import {
@@ -1651,6 +1653,15 @@ export class FabricDaemonServer {
     const earlyBySub = new Map<number, SettlementResult>();
     this.#earlyTurnSettlements.set(opts.conversationId, earlyBySub);
 
+    let oracleBaseline: OracleBaselineSnapshot | undefined;
+    if (opts.verifyCfg && (opts.verifyCfg.protectTests ?? "existing") !== false) {
+      oracleBaseline = await captureOracleBaseline(opts.cwd, {
+        ...(opts.verifyCfg.protectedTestPatterns
+          ? { extraPatterns: opts.verifyCfg.protectedTestPatterns }
+          : {}),
+      });
+    }
+
     let submitted: { submissionId: number; conversationId: string };
     try {
       submitted = await this.#submitRaw({
@@ -1676,6 +1687,7 @@ export class FabricDaemonServer {
 
     void this.#continueConversationPipeline({
       ...opts,
+      ...(oracleBaseline ? { oracleBaseline } : {}),
       initialSubmissionId: submitted.submissionId,
       abortCtrl,
       firstTurnPromise,
@@ -1694,6 +1706,7 @@ export class FabricDaemonServer {
     hasWorktree: boolean;
     worktreeMeta?: DaemonConversationWorktreeMeta;
     verifyCfg?: ResolvedVerifyConfig;
+    oracleBaseline?: OracleBaselineSnapshot;
     autoCommit: boolean;
     autoMergeCfg?: CodingPipelineAutoMergeConfig;
     commitMessage?: string;
@@ -1720,6 +1733,7 @@ export class FabricDaemonServer {
           cwd,
           config: opts.verifyCfg,
           ...(opts.worktreeMeta?.baseRef ? { baseRef: opts.worktreeMeta.baseRef } : {}),
+          ...(opts.oracleBaseline ? { baseline: opts.oracleBaseline } : {}),
           signal: abortCtrl.signal,
           requestFix: async (repairPrompt, _attempt, round) => {
             if (abortCtrl.signal.aborted || this.#closing) return false;

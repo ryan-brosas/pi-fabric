@@ -58,8 +58,8 @@ export type VerifiedUiPromptAction = (typeof VERIFIED_UI_PROMPT_ACTIONS)[number]
 type VerifiedFactoryJobPhase = (typeof VERIFIED_FACTORY_JOB_PHASES)[number];
 type VerifiedFactoryJobAction = (typeof VERIFIED_FACTORY_JOB_ACTIONS)[number];
 export type VerifiedVerifyGatePhase = (typeof VERIFIED_VERIFY_GATE_PHASES)[number];
-export type VerifiedVerifyGateAction = (typeof VERIFIED_VERIFY_GATE_ACTIONS)[number];
-export type VerifiedMergeQueueAction = (typeof VERIFIED_MERGE_QUEUE_ACTIONS)[number];
+type VerifiedVerifyGateAction = (typeof VERIFIED_VERIFY_GATE_ACTIONS)[number];
+type VerifiedMergeQueueAction = (typeof VERIFIED_MERGE_QUEUE_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);

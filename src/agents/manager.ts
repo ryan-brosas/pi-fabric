@@ -1611,6 +1611,24 @@ export class AgentManager {
           activeHostedAdapter = await this.#ensureSharedDaemonRunner();
         }
       }
+      if (pipelineOptions?.verify !== undefined && pipelineOptions.verify !== false) {
+        const cp = await import("./coding-pipeline.js");
+        const verifyCfg = cp.normalizeVerifyConfig(
+          pipelineOptions.verify,
+          agentCwd,
+          this.#codingPipelineDefaults(),
+        );
+        if (verifyCfg) {
+          pipelineOptions.verifyConfig = verifyCfg;
+          if (!activeHostedAdapter && (verifyCfg.protectTests ?? "existing") !== false) {
+            pipelineOptions.oracleBaseline = await cp.captureOracleBaseline(agentCwd, {
+              ...(verifyCfg.protectedTestPatterns
+                ? { extraPatterns: verifyCfg.protectedTestPatterns }
+                : {}),
+            });
+          }
+        }
+      }
       if (activeHostedAdapter) {
         return await this.#startHosted(activeHostedAdapter, launchContext, {
           request,
@@ -3686,137 +3704,138 @@ export class AgentManager {
     const cp = await import("./coding-pipeline.js");
     const defaults = this.#codingPipelineDefaults();
 
-    if (!managed.hosted && opts.verify !== undefined && opts.verify !== false) {
-      const verifyCfg =
-        opts.verifyConfig ?? cp.normalizeVerifyConfig(opts.verify, managed.cwd, defaults);
-      if (verifyCfg) {
-        opts.verifyConfig = verifyCfg;
-        opts.verifyState ??= { phase: "Idle", fixRounds: 0 };
-        opts.verifyAttempts ??= [];
-        const { stepDaemonVerifyGate } = cp;
-        const oraclePolicy = verifyCfg.protectTests ?? "existing";
-        if (opts.oracleBaseline === undefined && oraclePolicy !== false) {
-          opts.oracleBaseline = await cp.captureOracleBaseline(managed.cwd, {
-            ...(verifyCfg.protectedTestPatterns
-              ? { extraPatterns: verifyCfg.protectedTestPatterns }
-              : {}),
-          });
-        }
-        if (opts.verifyState.phase === "Idle") {
-          opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
-            type: "Evaluate",
-            hasVerify: true,
-            passed: false,
-          }).next;
-        }
-        const attempt = await cp.runVerifyCommand(managed.cwd, verifyCfg.command, {
-          timeoutMs: verifyCfg.timeoutMs,
-          maxOutputChars: verifyCfg.maxOutputChars,
-          round: opts.verifyAttempts.length + 1,
-          sandbox: verifyCfg.sandbox,
-          allowNetwork: verifyCfg.allowNetwork,
-          ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
-          ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+    if (opts.verify !== undefined && opts.verify !== false && !opts.verifyConfig) {
+      const normalized = cp.normalizeVerifyConfig(opts.verify, managed.cwd, defaults);
+      if (normalized) opts.verifyConfig = normalized;
+    }
+
+    if (!managed.hosted && opts.verifyConfig) {
+      const verifyCfg = opts.verifyConfig;
+      opts.verifyState ??= { phase: "Idle", fixRounds: 0 };
+      opts.verifyAttempts ??= [];
+      const { stepDaemonVerifyGate } = cp;
+      const oraclePolicy = verifyCfg.protectTests ?? "existing";
+      if (opts.oracleBaseline === undefined && oraclePolicy !== false) {
+        opts.oracleBaseline = await cp.captureOracleBaseline(managed.cwd, {
+          ...(verifyCfg.protectedTestPatterns
+            ? { extraPatterns: verifyCfg.protectedTestPatterns }
+            : {}),
         });
-        let oracleTampered = false;
-        if (oraclePolicy !== false && !managed.abortSignal?.aborted) {
-          const baseRef = this.#worktrees.get(managed.id)?.baseRef;
-          const tamperReport = await cp.detectOracleTampering({
-            cwd: managed.cwd,
-            policy: oraclePolicy,
-            ...(baseRef ? { baseRef } : {}),
-            ...(verifyCfg.protectedTestPatterns
-              ? { extraPatterns: verifyCfg.protectedTestPatterns }
-              : {}),
-            ...(opts.oracleBaseline ? { baseline: opts.oracleBaseline } : {}),
-          });
-          if (tamperReport.tampered) {
-            oracleTampered = true;
-            attempt.oracleTampered = true;
-            attempt.tamperedFiles = [...tamperReport.tamperedFiles];
-            if (tamperReport.reason) {
-              attempt.outputTail = attempt.outputTail
-                ? `${attempt.outputTail}\n${tamperReport.reason}`
-                : tamperReport.reason;
-            }
-          }
-        }
-        opts.verifyAttempts.push(attempt);
-        const outcome = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+      }
+      if (opts.verifyState.phase === "Idle") {
+        opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
           type: "Evaluate",
           hasVerify: true,
-          passed: attempt.passed,
-          oracleTampered,
-        });
-        opts.verifyState = outcome.next;
-        if (outcome.action === "DispatchFix") {
-          const canDispatch =
-            Date.now() < deadline &&
-            BUILT_IN_RUNNER_IDS.has(managed.runner);
-          if (canDispatch) {
-            const repairPrompt = cp.formatVerifyRepairPrompt(
-              attempt,
-              opts.verifyState.fixRounds,
-              verifyCfg.maxFixRounds,
-            );
-            const relaunched = await this.#relaunch(managed, record, {
-              task: repairPrompt,
-              carryOver: {
-                turns: managed.observedProgress.turns,
-                toolCalls: managed.observedProgress.toolCalls,
-                usage: { ...managed.observedProgress.usage },
-              },
-            });
-            if (relaunched) {
-              opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
-                type: "RepairDone",
-              }).next;
-              return true;
-            }
-          }
-          opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
-            type: "Abort",
-          }).next;
-        }
-        const tamperedFiles = [
-          ...new Set(opts.verifyAttempts.flatMap((entry) => entry.tamperedFiles ?? [])),
-        ].sort();
-        const anyOracleTampered = opts.verifyAttempts.some((entry) => entry.oracleTampered);
-        const verifyResult: CodingPipelineVerifyResult = {
-          command: verifyCfg.command,
-          passed: opts.verifyState.phase === "Passed",
-          attempts: [...opts.verifyAttempts],
-          fixRoundsUsed: opts.verifyState.fixRounds,
-          maxFixRounds: verifyCfg.maxFixRounds,
-          finalPhase: opts.verifyState.phase,
-          ...(anyOracleTampered
-            ? { oracleTampered: true, tamperedFiles }
+          passed: false,
+        }).next;
+      }
+      const attempt = await cp.runVerifyCommand(managed.cwd, verifyCfg.command, {
+        timeoutMs: verifyCfg.timeoutMs,
+        maxOutputChars: verifyCfg.maxOutputChars,
+        round: opts.verifyAttempts.length + 1,
+        sandbox: verifyCfg.sandbox,
+        allowNetwork: verifyCfg.allowNetwork,
+        ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
+        ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+      });
+      let oracleTampered = false;
+      if (oraclePolicy !== false && !managed.abortSignal?.aborted) {
+        const baseRef = this.#worktrees.get(managed.id)?.baseRef;
+        const tamperReport = await cp.detectOracleTampering({
+          cwd: managed.cwd,
+          policy: oraclePolicy,
+          ...(baseRef ? { baseRef } : {}),
+          ...(verifyCfg.protectedTestPatterns
+            ? { extraPatterns: verifyCfg.protectedTestPatterns }
             : {}),
-        };
-        record.pipeline = { ...(record.pipeline ?? {}), verify: verifyResult };
-        if (!verifyResult.passed) {
-          record.status = "failed";
-          const tail = attempt.outputTail ? `\n${attempt.outputTail.slice(-1000)}` : "";
-          const oracleNote = attempt.oracleTampered
-            ? ` [oracle tampered: ${attempt.tamperedFiles?.join(", ") || "protected tests"}]`
-            : "";
-          record.error = `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${attempt.exitCode})${oracleNote}${tail}`;
-          try {
-            writeRecord(managed.statusFile, record);
-          } catch {
-            managed.unpersistedResult = record as AgentRunResult;
+          ...(opts.oracleBaseline ? { baseline: opts.oracleBaseline } : {}),
+        });
+        if (tamperReport.tampered) {
+          oracleTampered = true;
+          attempt.oracleTampered = true;
+          attempt.tamperedFiles = [...tamperReport.tamperedFiles];
+          if (tamperReport.reason) {
+            attempt.outputTail = attempt.outputTail
+              ? `${attempt.outputTail}\n${tamperReport.reason}`
+              : tamperReport.reason;
           }
-          if (verifyResult.oracleTampered) {
-            const projectCwd = this.#worktrees.get(managed.id)?.gitRoot ?? managed.cwd;
-            await cp.recordPipelineObservations({
-              cwd: projectCwd,
-              ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
-              pipeline: record.pipeline,
-              sessionId: managed.id,
-            });
-          }
-          return false;
         }
+      }
+      opts.verifyAttempts.push(attempt);
+      const outcome = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+        type: "Evaluate",
+        hasVerify: true,
+        passed: attempt.passed,
+        oracleTampered,
+      });
+      opts.verifyState = outcome.next;
+      if (outcome.action === "DispatchFix") {
+        const canDispatch =
+          Date.now() < deadline &&
+          BUILT_IN_RUNNER_IDS.has(managed.runner);
+        if (canDispatch) {
+          const repairPrompt = cp.formatVerifyRepairPrompt(
+            attempt,
+            opts.verifyState.fixRounds,
+            verifyCfg.maxFixRounds,
+          );
+          const relaunched = await this.#relaunch(managed, record, {
+            task: repairPrompt,
+            carryOver: {
+              turns: managed.observedProgress.turns,
+              toolCalls: managed.observedProgress.toolCalls,
+              usage: { ...managed.observedProgress.usage },
+            },
+          });
+          if (relaunched) {
+            opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+              type: "RepairDone",
+            }).next;
+            return true;
+          }
+        }
+        opts.verifyState = stepDaemonVerifyGate(verifyCfg.maxFixRounds, opts.verifyState, {
+          type: "Abort",
+        }).next;
+      }
+      const tamperedFiles = [
+        ...new Set(opts.verifyAttempts.flatMap((entry) => entry.tamperedFiles ?? [])),
+      ].sort();
+      const anyOracleTampered = opts.verifyAttempts.some((entry) => entry.oracleTampered);
+      const verifyResult: CodingPipelineVerifyResult = {
+        command: verifyCfg.command,
+        passed: opts.verifyState.phase === "Passed",
+        attempts: [...opts.verifyAttempts],
+        fixRoundsUsed: opts.verifyState.fixRounds,
+        maxFixRounds: verifyCfg.maxFixRounds,
+        finalPhase: opts.verifyState.phase,
+        ...(anyOracleTampered
+          ? { oracleTampered: true, tamperedFiles }
+          : {}),
+      };
+      record.pipeline = { ...(record.pipeline ?? {}), verify: verifyResult };
+      if (!verifyResult.passed) {
+        record.status = "failed";
+        const tail = attempt.outputTail ? `\n${attempt.outputTail.slice(-1000)}` : "";
+        const oracleNote = attempt.oracleTampered
+          ? ` [oracle tampered: ${attempt.tamperedFiles?.join(", ") || "protected tests"}]`
+          : "";
+        record.error = `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${attempt.exitCode})${oracleNote}${tail}`;
+        try {
+          writeRecord(managed.statusFile, record);
+        } catch {
+          managed.unpersistedResult = record as AgentRunResult;
+        }
+        if (verifyResult.oracleTampered) {
+          const projectCwd = this.#worktrees.get(managed.id)?.gitRoot ?? managed.cwd;
+          await cp.recordPipelineObservations({
+            cwd: projectCwd,
+            ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
+            pipeline: record.pipeline,
+            sessionId: managed.id,
+          });
+        }
+        return false;
       }
     }
 

@@ -473,4 +473,40 @@ describe("oracle tamper detection", () => {
     expect(modified.tampered).toBe(true);
     expect(modified.tamperedFiles).toEqual(["tests/unit.test.ts"]);
   });
+
+  it("captures baseline headSha in git repos and catches untracked test dirs from subdirectories", async () => {
+    const repo = makeTempDir("pi-fabric-oracle-subdir-");
+    const baseSha = initGitRepo(repo);
+
+    const baseline = await captureOracleBaseline(repo);
+    expect(baseline.isGitRepo).toBe(true);
+    expect(baseline.headSha).toBe(baseSha);
+
+    // Worker commits a test change without baseRef supplied; baseline.headSha still catches it.
+    fs.writeFileSync(path.join(repo, "tests", "app.test.ts"), "export const committedHack = true;\n");
+    runGit(repo, ["add", "tests/app.test.ts"]);
+    runGit(repo, ["commit", "-m", "advance HEAD on test file"]);
+
+    const committedReport = await detectOracleTampering({
+      cwd: repo,
+      policy: "existing",
+      baseline,
+    });
+    expect(committedReport.tampered).toBe(true);
+    expect(committedReport.tamperedFiles).toEqual(["tests/app.test.ts"]);
+
+    // Strict mode from a subdirectory detects a new untracked directory containing tests.
+    runGit(repo, ["reset", "--hard", baseSha]);
+    const subDir = path.join(repo, "packages", "sub");
+    fs.mkdirSync(path.join(subDir, "tests"), { recursive: true });
+    fs.writeFileSync(path.join(subDir, "tests", "new.test.ts"), "export const nested = true;\n");
+
+    const strictSubdirReport = await detectOracleTampering({
+      cwd: subDir,
+      policy: "strict",
+      baseline,
+    });
+    expect(strictSubdirReport.tampered).toBe(true);
+    expect(strictSubdirReport.tamperedFiles).toEqual(["packages/sub/tests/new.test.ts"]);
+  });
 });

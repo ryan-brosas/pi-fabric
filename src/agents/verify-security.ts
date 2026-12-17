@@ -611,6 +611,7 @@ export function isProtectedOraclePath(
 export interface OracleBaselineSnapshot {
   cwd: string;
   isGitRepo: boolean;
+  headSha?: string;
   capturedAt: number;
   files: Record<string, string>;
 }
@@ -687,6 +688,36 @@ const checkGitRepository = async (cwd: string): Promise<GitCheckResult> => {
   }
 };
 
+const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+const readGitHeadSha = async (cwd: string): Promise<string | undefined> => {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      timeout: GIT_TIMEOUT_MS,
+    });
+    const sha = stdout.trim();
+    return sha || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const resolveGitTopLevel = async (cwd: string): Promise<string | undefined> => {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+      cwd,
+      encoding: "utf8",
+      timeout: GIT_TIMEOUT_MS,
+    });
+    const topLevel = stdout.trim();
+    return topLevel || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export async function captureOracleBaseline(
   cwd: string,
   options: { extraPatterns?: readonly string[]; maxFiles?: number } = {},
@@ -696,9 +727,11 @@ export async function captureOracleBaseline(
   const maxFiles = options.maxFiles ?? MAX_BASELINE_FILES;
 
   if (gitCheck.isGitRepo === true) {
+    const headSha = (await readGitHeadSha(cwd)) ?? EMPTY_TREE_SHA;
     return {
       cwd,
       isGitRepo: true,
+      headSha,
       capturedAt: Date.now(),
       files: {},
     };
@@ -748,21 +781,6 @@ const collectUntrackedDirFiles = (rootDir: string, relDir: string): string[] => 
   };
   walk(path.join(rootDir, relDir), relDir.replace(/\/+$/, ""));
   return results;
-};
-
-const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-const hasGitHeadCommit = async (cwd: string): Promise<boolean> => {
-  try {
-    await execFileAsync("git", ["rev-parse", "--verify", "HEAD"], {
-      cwd,
-      encoding: "utf8",
-      timeout: GIT_TIMEOUT_MS,
-    });
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 /**
@@ -832,7 +850,10 @@ export async function detectOracleTampering(options: {
 
   try {
     const compareRef =
-      options.baseRef ?? ((await hasGitHeadCommit(options.cwd)) ? "HEAD" : EMPTY_TREE_SHA);
+      options.baseRef ??
+      options.baseline?.headSha ??
+      (await readGitHeadSha(options.cwd)) ??
+      EMPTY_TREE_SHA;
     const { stdout: diffOut } = await execFileAsync(
       "git",
       ["diff", "--name-status", "-z", compareRef],
@@ -882,16 +903,18 @@ export async function detectOracleTampering(options: {
     if (strict) {
       const { stdout: statusOut } = await execFileAsync(
         "git",
-        ["status", "--porcelain", "-z", "--untracked-files=normal"],
+        ["status", "--porcelain", "-z", "--untracked-files=all"],
         { cwd: options.cwd, encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
       );
+      let repoTopLevel: string | undefined;
       const statusTokens = statusOut.split("\0");
       for (const entry of statusTokens) {
         if (!entry.startsWith("?? ")) continue;
         const rawRel = entry.slice(3);
         if (!rawRel || isInternalPiPath(rawRel)) continue;
         if (rawRel.endsWith("/")) {
-          for (const nested of collectUntrackedDirFiles(options.cwd, rawRel)) {
+          repoTopLevel ??= (await resolveGitTopLevel(options.cwd)) ?? options.cwd;
+          for (const nested of collectUntrackedDirFiles(repoTopLevel, rawRel)) {
             if (isProtectedOraclePath(nested, extraPatterns)) {
               tampered.add(normalizeRelPosix(nested));
             }
