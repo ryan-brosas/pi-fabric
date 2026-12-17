@@ -1,11 +1,16 @@
 #!/usr/bin/env bun
-// Offline deterministic certification of Wave 1 - Wave 4 factory gate, DAG, sandbox, GC, and RSS invariants.
+// Offline deterministic certification of Wave 1 - Wave 5 factory gate, DAG, sandbox, GC, RSS, chaining, auto-rebase, learning, and shard sandbox invariants.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  extractVerifyDiagnostics,
+  recordPipelineObservations,
+} from "../../src/agents/coding-pipeline.js";
 import {
   buildVerifyEnv,
   detectOracleTampering,
@@ -15,9 +20,17 @@ import {
   resolveWorktreeGitRoBinds,
 } from "../../src/agents/verify-security.js";
 import { WorktreeManager } from "../../src/agents/worktree-manager.js";
-import { buildUpstreamDagHandoff } from "../../src/daemon/dag-handoff.js";
+import {
+  buildUpstreamDagHandoff,
+  resolveUpstreamWorktreeStartPoint,
+} from "../../src/daemon/dag-handoff.js";
 import { DaemonFactoryEngine } from "../../src/daemon/factory-engine.js";
 import { DaemonFactoryStore } from "../../src/daemon/factory-store.js";
+import { createDaemonExecutionEnv } from "../../src/daemon/sandbox-env.js";
+import {
+  formatObservationsForPrompt,
+  listObservations,
+} from "../../src/memory/observations.js";
 
 const runGit = (cwd, args) =>
   execFileSync("git", args, {
@@ -1051,6 +1064,310 @@ const runRssBackpressureChecks = async (tempRoot, record) => {
   }
 };
 
+const runWave5Checks = async (tempRoot, record) => {
+  const isolatedTmp = path.join(tempRoot, "w5-tmp");
+  fs.mkdirSync(isolatedTmp, { recursive: true });
+  const prevTmp = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
+  process.env.TMPDIR = isolatedTmp;
+  process.env.TMP = isolatedTmp;
+  process.env.TEMP = isolatedTmp;
+
+  const summary = {};
+  const manager = new WorktreeManager();
+  const createdIds = [];
+  const lease = async (id, repoDir, name, options) => {
+    const created = await manager.create(id, repoDir, name, false, options);
+    createdIds.push(id);
+    runGit(created.path, ["config", "user.name", "Wave5 Cert"]);
+    runGit(created.path, ["config", "user.email", "wave5-cert@example.invalid"]);
+    return created;
+  };
+
+  try {
+    // 1. DAG worktree chaining: child worktree starts from the upstream branch commit.
+    {
+      const repoDir = path.join(tempRoot, "w5-chain-repo");
+      fs.mkdirSync(repoDir, { recursive: true });
+      const baseSha = initGitRepo(repoDir, { "base.txt": "base\n" });
+      const upstream = await lease("cert-w5-chain-up", repoDir, "chain-up");
+      fs.writeFileSync(path.join(upstream.path, "upstream.txt"), "from upstream\n", "utf8");
+      const committed = await manager.commitAll("cert-w5-chain-up", { message: "upstream work" });
+      const upstreamSha = runGit(upstream.path, ["rev-parse", "HEAD"]);
+
+      const store = await DaemonFactoryStore.open(path.join(tempRoot, "w5-chain.sqlite"));
+      try {
+        const t0 = 1_700_700_000_000;
+        const root = store.enqueueJob({ prompt: "upstream", maxAttempts: 1, cwd: repoDir }, t0);
+        const child = store.enqueueJob({ prompt: "downstream", dependsOn: [root.id], cwd: repoDir }, t0 + 1);
+        store.claimNextDueJobs(1, t0 + 10);
+        store.markJobRunning(root.id, "conv-w5-root", t0 + 20);
+        store.completeJobWithDag(
+          root.id,
+          {
+            text: "upstream done",
+            worktree: {
+              gitRoot: upstream.gitRoot,
+              path: upstream.path,
+              cwd: upstream.cwd,
+              branch: upstream.branch,
+              baseRef: baseSha,
+            },
+          },
+          "conv-w5-root",
+          t0 + 30,
+        );
+        const completedRoot = store.getJob(root.id);
+        const promotedChild = store.getJob(child.id);
+        const upstreams = [{ jobId: root.id, job: completedRoot }];
+        const startPoint = promotedChild
+          ? resolveUpstreamWorktreeStartPoint({
+              job: promotedChild,
+              upstreams,
+              targetGitRoot: upstream.gitRoot,
+            })
+          : undefined;
+        const optedOut = promotedChild
+          ? resolveUpstreamWorktreeStartPoint({
+              job: { ...promotedChild, payload: { ...promotedChild.payload, chainWorktree: false } },
+              upstreams,
+              targetGitRoot: upstream.gitRoot,
+            })
+          : "missing-child";
+
+        const downstream = await lease(
+          "cert-w5-chain-down",
+          repoDir,
+          "chain-down",
+          startPoint ? { startPoint } : {},
+        );
+        const downstreamHead = runGit(downstream.path, ["rev-parse", "HEAD"]);
+        const hasUpstreamFile =
+          fs.existsSync(path.join(downstream.path, "upstream.txt")) &&
+          fs.readFileSync(path.join(downstream.path, "upstream.txt"), "utf8") === "from upstream\n";
+
+        record(
+          "dag.worktree-chaining-inherits-upstream-commit",
+          committed.committed === true &&
+            upstreamSha !== baseSha &&
+            startPoint === `refs/heads/${upstream.branch}` &&
+            optedOut === undefined &&
+            downstreamHead === upstreamSha &&
+            hasUpstreamFile,
+          `startPoint=${startPoint} head=${downstreamHead.slice(0, 8)} upstream=${upstreamSha.slice(0, 8)} base=${baseSha.slice(0, 8)} hasUpstreamFile=${hasUpstreamFile} optOutUndefined=${optedOut === undefined}`,
+        );
+        summary.chaining = {
+          startPoint,
+          downstreamHeadMatchesUpstream: downstreamHead === upstreamSha,
+          hasUpstreamFile,
+        };
+      } finally {
+        store.close();
+      }
+    }
+
+    // 2. Auto-rebase lands disjoint work, aborts conflicting work without leaving rebase state.
+    {
+      const repoDir = path.join(tempRoot, "w5-rebase-repo");
+      fs.mkdirSync(repoDir, { recursive: true });
+      initGitRepo(repoDir, { "a.txt": "a-base\n", "b.txt": "b-base\n" });
+      const commitFile = async (id, name, file, content) => {
+        const created = await lease(id, repoDir, name);
+        fs.writeFileSync(path.join(created.path, file), content, "utf8");
+        await manager.commitAll(id, { message: `${name} edits ${file}` });
+        return created;
+      };
+      await commitFile("cert-w5-rb-first", "rb-first", "a.txt", "a-first\n");
+      await commitFile("cert-w5-rb-second", "rb-second", "b.txt", "b-second\n");
+      const third = await commitFile("cert-w5-rb-third", "rb-third", "a.txt", "a-third\n");
+      const thirdHeadBefore = runGit(third.path, ["rev-parse", "HEAD"]);
+
+      const firstMerge = await manager.merge("cert-w5-rb-first", { strategy: "ff-only" });
+      const headAfterFirst = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+      const secondNoRebase = await manager.merge("cert-w5-rb-second", { strategy: "ff-only" });
+      const headAfterNoRebase = runGit(repoDir, ["rev-parse", "HEAD"]);
+      const secondRebased = await manager.merge("cert-w5-rb-second", {
+        strategy: "ff-only",
+        autoRebase: true,
+      });
+      const headAfterSecond = runGit(repoDir, ["rev-parse", "HEAD"]);
+      const filesAfterSecond = ["a.txt", "b.txt"].map((file) =>
+        fs.readFileSync(path.join(repoDir, file), "utf8"),
+      );
+
+      const thirdMerge = await manager.merge("cert-w5-rb-third", {
+        strategy: "ff-only",
+        autoRebase: true,
+      });
+      const headAfterThird = runGit(repoDir, ["rev-parse", "HEAD"]);
+      const gitPathExists = (cwd, name) =>
+        fs.existsSync(path.resolve(cwd, runGit(cwd, ["rev-parse", "--git-path", name])));
+      const rebaseStateLeft =
+        gitPathExists(third.path, "rebase-merge") || gitPathExists(third.path, "rebase-apply");
+      const thirdHeadAfter = runGit(third.path, ["rev-parse", "HEAD"]);
+      const aAfterThird = fs.readFileSync(path.join(repoDir, "a.txt"), "utf8");
+      const statusAfterThird = runGit(repoDir, ["status", "--porcelain", "--untracked-files=no"]);
+      const thirdWtStatus = runGit(third.path, ["status", "--porcelain", "--untracked-files=no"]);
+
+      record(
+        "merge.auto-rebase-lands-disjoint-and-aborts-conflict",
+        firstMerge.merged === true &&
+          secondNoRebase.merged === false &&
+          secondNoRebase.parked === true &&
+          secondNoRebase.parkReason === "diverged" &&
+          headAfterNoRebase === headAfterFirst &&
+          secondRebased.merged === true &&
+          secondRebased.rebased === true &&
+          headAfterSecond !== headAfterFirst &&
+          filesAfterSecond[0] === "a-first\n" &&
+          filesAfterSecond[1] === "b-second\n" &&
+          thirdMerge.merged === false &&
+          thirdMerge.parked === true &&
+          thirdMerge.rebased !== true &&
+          headAfterThird === headAfterSecond &&
+          aAfterThird === "a-first\n" &&
+          statusAfterThird === "" &&
+          thirdWtStatus === "" &&
+          thirdHeadAfter === thirdHeadBefore &&
+          !rebaseStateLeft,
+        `noRebase=${secondNoRebase.parkReason} rebased=${secondRebased.rebased} conflictMerged=${thirdMerge.merged} conflictPark=${thirdMerge.parkReason} rebaseStateLeft=${rebaseStateLeft} targetIntact=${headAfterThird === headAfterSecond} branchIntact=${thirdHeadAfter === thirdHeadBefore}`,
+      );
+      summary.autoRebase = {
+        withoutAutoRebase: secondNoRebase.parkReason,
+        rebased: secondRebased.rebased === true,
+        conflictParkReason: thirdMerge.parkReason,
+        rebaseStateLeft,
+      };
+    }
+
+    // 3. Terminal verify failure is persisted as a structured observation and re-injected into prompts.
+    {
+      const projectDir = path.join(tempRoot, "w5-learning-project");
+      const agentDir = path.join(tempRoot, "w5-learning-agent");
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.mkdirSync(agentDir, { recursive: true });
+      const outputTail = [
+        "> tsc --noEmit",
+        "src/widget.ts(42,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+        "Found 1 error in src/widget.ts:42",
+      ].join("\n");
+      const command = "bun run typecheck";
+      const diagnostics = extractVerifyDiagnostics(outputTail);
+      await recordPipelineObservations({
+        cwd: projectDir,
+        agentDir,
+        sessionId: "cert-w5-session",
+        pipeline: {
+          verify: {
+            command,
+            passed: false,
+            attempts: [
+              { round: 1, command, exitCode: 2, passed: false, durationMs: 5, outputTail },
+            ],
+            fixRoundsUsed: 0,
+            maxFixRounds: 0,
+            finalPhase: "Failed",
+          },
+        },
+      });
+      const listed = listObservations({ agentDir, cwd: projectDir, scope: "project" });
+      const failed = listed.observations.filter((entry) => entry.tags?.includes("verify-failed"));
+      const located = diagnostics.find((entry) => /\bsrc\/widget\.ts:\d+/.test(entry));
+      const prompt = formatObservationsForPrompt({ agentDir, cwd: projectDir }) ?? "";
+
+      record(
+        "learning.verify-failure-records-structured-observation",
+        Boolean(located) &&
+          failed.length === 1 &&
+          failed[0].scope === "project" &&
+          failed[0].content.includes(located) &&
+          prompt.includes("<fabric_observations>") &&
+          prompt.includes(located),
+        `diagnostics=${JSON.stringify(diagnostics)} observations=${failed.length} tags=${JSON.stringify(failed[0]?.tags)} promptHasDiagnostic=${Boolean(located) && prompt.includes(located)}`,
+      );
+      summary.learning = {
+        diagnostics,
+        verifyFailedObservations: failed.length,
+        promptChars: prompt.length,
+      };
+    }
+
+    // 4. Daemon shard bwrap sandbox: write confinement and secret stripping on the real ExecutionEnv.
+    {
+      resetVerifySandboxProbeCache();
+      const autoResolved = resolveVerifySandbox("auto");
+      const shardCwd = fs.realpathSync(fs.mkdtempSync(path.join(isolatedTmp, "shard-cwd-")));
+      const outsideRoot = fs.existsSync("/var/tmp") ? "/var/tmp" : os.homedir();
+      const outsideDir = fs.realpathSync(fs.mkdtempSync(path.join(outsideRoot, "pi-fabric-cert-shard-")));
+      const prevSecret = process.env.SECRET_TOKEN;
+      process.env.SECRET_TOKEN = "w5-secret-must-not-leak";
+      try {
+        if (autoResolved.applied === "bwrap") {
+          const env = createDaemonExecutionEnv({ cwd: shardCwd, mode: "bwrap" });
+          const run = async (command, options = {}) => {
+            let output = "";
+            const result = await env.exec(
+              command,
+              { ...options, onOutput: (text) => { output += text; } },
+              BACKGROUND_CONTEXT,
+            );
+            if (!result.ok) throw result.error;
+            return { exitCode: result.value.exitCode, output };
+          };
+          const inside = await run("echo inside > inside.txt && cat inside.txt");
+          const outside = await run(`echo nope > ${JSON.stringify(path.join(outsideDir, "out.txt"))}`);
+          const secret = await run('printf "[%s]" "${SECRET_TOKEN-}"', { inheritEnv: true });
+          const insideWritten =
+            fs.existsSync(path.join(shardCwd, "inside.txt")) &&
+            fs.readFileSync(path.join(shardCwd, "inside.txt"), "utf8") === "inside\n";
+          const outsideBlocked =
+            outside.exitCode !== 0 && !fs.existsSync(path.join(outsideDir, "out.txt"));
+          const secretHidden = secret.exitCode === 0 && secret.output === "[]";
+          record(
+            "sandbox.daemon-shard-bwrap-enforces-ro-and-strips-secrets",
+            inside.exitCode === 0 &&
+              inside.output === "inside\n" &&
+              insideWritten &&
+              outsideBlocked &&
+              secretHidden,
+            `backend=bwrap insideExit=${inside.exitCode} insideWritten=${insideWritten} outsideExit=${outside.exitCode} outsideBlocked=${outsideBlocked} secretHidden=${secretHidden}`,
+          );
+          summary.shardSandbox = { backend: "bwrap", insideWritten, outsideBlocked, secretHidden };
+        } else {
+          let failedClosed = false;
+          let reason = "";
+          try {
+            createDaemonExecutionEnv({ cwd: shardCwd, mode: "bwrap" });
+          } catch (error) {
+            failedClosed = true;
+            reason = error instanceof Error ? error.message : String(error);
+          }
+          record(
+            "sandbox.daemon-shard-bwrap-fail-closed",
+            failedClosed,
+            `measuredBackend=${autoResolved.applied} failedClosed=${failedClosed} reason=${JSON.stringify(reason.slice(0, 160) || autoResolved.reason || "unavailable")}`,
+          );
+          summary.shardSandbox = { backend: autoResolved.applied, failedClosed };
+        }
+      } finally {
+        if (prevSecret === undefined) delete process.env.SECRET_TOKEN;
+        else process.env.SECRET_TOKEN = prevSecret;
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    }
+
+    return summary;
+  } finally {
+    for (const id of createdIds) {
+      await manager.cleanup(id, true).catch(() => undefined);
+    }
+    for (const [key, value] of Object.entries(prevTmp)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+};
+
 export const runFactoryGateCert = async () => {
   const tempRoot = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-factory-cert-")),
@@ -1068,6 +1385,7 @@ export const runFactoryGateCert = async () => {
     const dag = await runDagLifecycleChecks(tempRoot, record);
     const worktreeBwrapAndGc = await runWorktreeBwrapAndGcChecks(tempRoot, record);
     const rssBackpressure = await runRssBackpressureChecks(tempRoot, record);
+    const wave5 = await runWave5Checks(tempRoot, record);
 
     const evaluation = {
       passed: checks.every((entry) => entry.passed),
@@ -1089,6 +1407,7 @@ export const runFactoryGateCert = async () => {
         dag,
         worktreeBwrapAndGc,
         rssBackpressure,
+        wave5,
       },
       evaluation,
     };

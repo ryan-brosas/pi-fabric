@@ -111,6 +111,7 @@ describe("coding-pipeline helpers", () => {
       strategy: "squash",
       parkOnDirtyParent: true,
       verifyAfterMerge: true,
+      autoRebase: true,
     });
     expect(
       normalizeAutoMergeConfig(

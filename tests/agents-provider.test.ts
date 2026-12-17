@@ -3033,6 +3033,61 @@ describe("AgentsProvider switchModel", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it("agents.merge forwards autoRebase to the worktree manager and ignores non-boolean values", async () => {
+    const { provider, agents } = setup();
+    vi.spyOn(agents, "worktreeLease").mockReturnValue({} as never);
+    const merge = vi.spyOn(agents, "mergeWorktree").mockResolvedValue({ merged: true } as never);
+    await provider.invoke("merge", { id: "agent-1", strategy: "ff-only", autoRebase: true }, context);
+    expect(merge).toHaveBeenLastCalledWith("agent-1", expect.objectContaining({ strategy: "ff-only", autoRebase: true }));
+    await provider.invoke("merge", { id: "agent-1", autoRebase: false }, context);
+    expect(merge).toHaveBeenLastCalledWith("agent-1", expect.objectContaining({ autoRebase: false }));
+    await provider.invoke("merge", { id: "agent-1", autoRebase: "yes" }, context);
+    expect(merge.mock.calls.at(-1)?.[1]).not.toHaveProperty("autoRebase");
+  });
+
+  it("enqueue validates modelMatch exact before reaching the daemon and forwards the exact model", async () => {
+    const factoryEnqueueJob = vi.fn(async (params: Record<string, unknown>) => ({ id: "job-1", ...params }));
+    const connect = vi
+      .spyOn(FabricDaemonClient, "ensureConnected")
+      .mockResolvedValue({ factoryEnqueueJob, close: vi.fn() } as never);
+    try {
+      const { provider } = setup();
+      // No model: exact must be refused instead of silently enqueuing with the default model.
+      await expect(provider.invoke("enqueue", { prompt: "p", modelMatch: "exact" }, context)).rejects.toThrow(
+        EXACT_MODEL_FORM_ERROR,
+      );
+      await expect(
+        provider.invoke("enqueue", { prompt: "p", model: "provider/model-a", modelMatch: "fuzzy" }, context),
+      ).rejects.toThrow("Invalid Fabric agent modelMatch");
+      expect(factoryEnqueueJob).not.toHaveBeenCalled();
+
+      await provider.invoke("enqueue", { prompt: "p", model: "provider/model-a", modelMatch: "exact" }, context);
+      expect(factoryEnqueueJob).toHaveBeenCalledWith(
+        expect.objectContaining({ model: "provider/model-a", modelMatch: "exact" }),
+      );
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
+  it("enqueue accepts modelMatch fallback with or without a model and forwards it", async () => {
+    const factoryEnqueueJob = vi.fn(async (params: Record<string, unknown>) => ({ id: "job-1", ...params }));
+    const connect = vi
+      .spyOn(FabricDaemonClient, "ensureConnected")
+      .mockResolvedValue({ factoryEnqueueJob, close: vi.fn() } as never);
+    try {
+      const { provider } = setup();
+      await provider.invoke("enqueue", { prompt: "p", modelMatch: "fallback" }, context);
+      expect(factoryEnqueueJob).toHaveBeenLastCalledWith(expect.objectContaining({ modelMatch: "fallback" }));
+      await provider.invoke("enqueue", { prompt: "p", model: "provider/model-a", modelMatch: "fallback" }, context);
+      expect(factoryEnqueueJob).toHaveBeenLastCalledWith(
+        expect.objectContaining({ model: "provider/model-a", modelMatch: "fallback" }),
+      );
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("offers modelMatch only on run and spawn, restricted to exact", async () => {
     const { provider } = setup();
     for (const action of ["run", "spawn"]) {

@@ -1179,6 +1179,7 @@ export class AgentsProvider implements FabricProvider {
           ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
           ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
           ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
+          ...(typeof args.autoRebase === "boolean" ? { autoRebase: args.autoRebase } : {}),
         };
         let daemonVerify: CodingPipelineVerifyInput | undefined;
         if (args.verify !== undefined) {
@@ -1694,16 +1695,40 @@ export class AgentsProvider implements FabricProvider {
     const resolvedCwd = typeof args.cwd === "string" ? this.manager.resolveCwd(args.cwd) : this.manager.cwd;
     switch (actionName) {
       case "enqueue": {
-        const model =
-          typeof args.model === "string" && args.model.trim()
-            ? (this.#resolvePiModelArgs({ model: args.model }, context).model as string)
+        // Daemon jobs run on the pi-durable runner, so resolve against the Pi registry:
+        // aliases, alias thinking and failover targets reach the queue already resolved.
+        // Factory jobs accept modelMatch "exact" | "fallback"; only "exact" needs strict
+        // Pi-registry admission. Anything else is refused rather than silently dropped.
+        if (args.modelMatch !== undefined && args.modelMatch !== "exact" && args.modelMatch !== "fallback") {
+          throw new Error(`Invalid Fabric agent modelMatch: ${JSON.stringify(args.modelMatch)}`);
+        }
+        const exactMatch = args.modelMatch === "exact";
+        const resolved =
+          exactMatch || (typeof args.model === "string" && args.model.trim())
+            ? this.#resolvePiModelArgs(
+                {
+                  model: args.model,
+                  ...(args.thinking !== undefined ? { thinking: args.thinking } : {}),
+                  ...(Array.isArray(args.fallbackModels) ? { fallbackModels: args.fallbackModels } : {}),
+                  ...(exactMatch ? { modelMatch: "exact" } : {}),
+                },
+                context,
+                "pi-durable",
+              )
             : undefined;
+        const fallbackModels = Array.isArray(resolved?.fallbackModels)
+          ? (resolved.fallbackModels as string[])
+          : undefined;
         return {
           handled: true,
           value: await this.#withDaemonClient(true, (client) =>
             client.factoryEnqueueJob({
               ...(args as import("../daemon/protocol.js").DaemonFactoryEnqueueParams),
-              ...(model ? { model } : {}),
+              ...(typeof resolved?.model === "string" ? { model: resolved.model } : {}),
+              ...(resolved?.thinking !== undefined
+                ? { thinking: resolved.thinking as import("../thinking.js").FabricThinking }
+                : {}),
+              ...(fallbackModels && fallbackModels.length > 0 ? { fallbackModels } : {}),
               cwd: resolvedCwd,
             }),
           ),

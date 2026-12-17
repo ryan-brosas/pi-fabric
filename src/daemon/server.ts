@@ -1,4 +1,4 @@
-import { fork, type ChildProcess } from "node:child_process";
+import { execFile as execFileCb, fork, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -55,7 +55,15 @@ import {
 import { budgetAdmits } from "../verified/budget.js";
 import { DEFAULT_FABRIC_CONFIG, loadFabricConfigForScope, type FabricAgentConfig } from "../config.js";
 import { loadRunnerModules } from "../agents/runner-modules.js";
-import { buildUpstreamDagHandoff } from "./dag-handoff.js";
+import { preserveOvnfsBranch } from "../agents/ovnfs-worktree.js";
+import type { FabricModelAliases } from "../core/model-aliases.js";
+import { buildUpstreamDagHandoff, resolveUpstreamWorktreeStartPoint, type DaemonDagUpstreamEntry } from "./dag-handoff.js";
+import { pickAttemptModel, resolveDaemonChildSkills, resolveDaemonModelSelection } from "./model-failover.js";
+import {
+  SHARD_BASH_SANDBOX_FLAG,
+  SHARD_DEFAULT_HASHLINE_FLAG,
+  SHARD_MODEL_ALIASES_FLAG,
+} from "./shard-worker.js";
 import { DaemonFactoryEngine } from "./factory-engine.js";
 import { DaemonFactoryStore } from "./factory-store.js";
 import { DaemonIndexDb } from "./index-db.js";
@@ -95,6 +103,7 @@ import {
   type DaemonFactoryJobsFilter,
   type DaemonFactoryScheduleUpsertParams,
   type DaemonGcParams,
+  type DaemonBashSandboxMode,
   type DaemonGcResult,
   type DaemonListConversationsParams,
   type DaemonListParkedWorktreesParams,
@@ -271,6 +280,32 @@ const sanitizeVerifyInput = (raw: unknown): CodingPipelineVerifyInput | undefine
   throw new Error("Invalid verify configuration");
 };
 
+const gitToplevel = (cwd: string): Promise<string | undefined> =>
+  new Promise((resolve) => {
+    execFileCb("git", ["rev-parse", "--show-toplevel"], { cwd }, (error, stdout) => {
+      const root = error ? "" : String(stdout).trim();
+      if (!root) return resolve(undefined);
+      // WorktreeManager canonicalizes lease.gitRoot with realpath; compare like with like.
+      try {
+        resolve(fs.realpathSync(root));
+      } catch {
+        resolve(root);
+      }
+    });
+  });
+
+const gitRefExists = (cwd: string, ref: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    execFileCb("git", ["show-ref", "--verify", "--quiet", ref], { cwd }, (error) => resolve(!error));
+  });
+
+/** Only internal server code may set per-conversation shard sandbox mode. */
+const stripUntrustedConversationFields = <T extends Record<string, unknown>>(params: T): T => {
+  if (!Object.hasOwn(params, "bashSandbox")) return params;
+  const { bashSandbox: _ignored, ...rest } = params;
+  return rest as T;
+};
+
 const extractRpcMergeOptions = (
   p: Record<string, unknown>,
 ): {
@@ -283,6 +318,7 @@ const extractRpcMergeOptions = (
   parkOnDirtyParent?: boolean;
   verify?: CodingPipelineVerifyInput;
   onlyWhenBaseMoved?: boolean;
+  autoRebase?: boolean;
 } => {
   if (
     p.strategy !== undefined &&
@@ -303,6 +339,7 @@ const extractRpcMergeOptions = (
     ...(typeof p.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: p.parkOnDirtyParent } : {}),
     ...(verify !== undefined ? { verify } : {}),
     ...(typeof p.onlyWhenBaseMoved === "boolean" ? { onlyWhenBaseMoved: p.onlyWhenBaseMoved } : {}),
+    ...(typeof p.autoRebase === "boolean" ? { autoRebase: p.autoRebase } : {}),
   };
 };
 
@@ -400,6 +437,9 @@ async function spawnRemoteShard(options: {
   loadPiExtensions?: boolean;
   piExtensionPaths?: readonly string[];
   durableExtensionPaths?: readonly string[];
+  bashSandbox?: DaemonBashSandboxMode;
+  defaultHashline?: boolean;
+  modelAliases?: FabricModelAliases;
   bridge: DaemonShardCoordinatorBridge;
   onExit?: (reason: string) => void;
 }): Promise<ShardHandle> {
@@ -422,6 +462,11 @@ async function spawnRemoteShard(options: {
   }
   for (const p of options.durableExtensionPaths ?? []) {
     args.push("--durable-extension-path", p);
+  }
+  if (options.bashSandbox !== undefined) args.push(SHARD_BASH_SANDBOX_FLAG, options.bashSandbox);
+  if (options.defaultHashline !== undefined) args.push(SHARD_DEFAULT_HASHLINE_FLAG, String(options.defaultHashline));
+  if (options.modelAliases && Object.keys(options.modelAliases).length > 0) {
+    args.push(SHARD_MODEL_ALIASES_FLAG, JSON.stringify(options.modelAliases));
   }
   const child: ChildProcess = fork(entry, args, {
     stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -765,6 +810,7 @@ export class FabricDaemonServer {
     defaultWorktree?: boolean;
     defaultAutoCommit?: boolean;
     defaultAutoMerge?: boolean;
+    autoRebase?: boolean;
     verifySandbox?: VerifySandboxMode;
     verifyAllowNetwork?: boolean;
     verifyEnvAllowlist?: string[];
@@ -778,6 +824,11 @@ export class FabricDaemonServer {
     setup?: string;
     backend?: "auto" | "git" | "ovnfs";
   } = {};
+  #shardRuntime: {
+    modelAliases: FabricModelAliases;
+    defaultHashline?: boolean;
+    bashSandbox?: DaemonBashSandboxMode;
+  } = { modelAliases: {} };
   #settlementsSincePrune = 0;
   #lastPruneAt = 0;
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
@@ -973,7 +1024,14 @@ export class FabricDaemonServer {
       if (startupConfig) {
         try {
           if (startupConfig.agents.runnerModules?.length) {
-            await loadRunnerModules(startupConfig.agents.runnerModules);
+            // Isolated: a broken runner module must not skip the config-derived defaults below.
+            try {
+              await loadRunnerModules(startupConfig.agents.runnerModules);
+            } catch (error) {
+              process.stderr.write(
+                `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+              );
+            }
           }
           if (
             options.desktopNotifications === undefined &&
@@ -983,7 +1041,22 @@ export class FabricDaemonServer {
             daemon.#desktopNotificationsEnabled = true;
           }
           if (startupConfig.agents.codingPipeline) {
-            daemon.#codingPipelineDefaults = { ...startupConfig.agents.codingPipeline };
+            const { defaultAutoRebase, ...restPipeline } = startupConfig.agents.codingPipeline;
+            daemon.#codingPipelineDefaults = {
+              ...restPipeline,
+              ...(defaultAutoRebase !== undefined ? { autoRebase: defaultAutoRebase } : {}),
+            };
+          }
+          {
+            const bashSandbox = startupConfig.agents.sharedDaemon?.bashSandbox ?? startupConfig.agents.osSandbox;
+            const aliases = startupConfig.models?.aliases;
+            daemon.#shardRuntime = {
+              modelAliases: aliases && typeof aliases === "object" ? { ...aliases } : {},
+              ...(typeof startupConfig.executor?.hashline === "boolean"
+                ? { defaultHashline: startupConfig.executor.hashline }
+                : {}),
+              ...(bashSandbox ? { bashSandbox } : {}),
+            };
           }
           if (startupConfig.agents.worktree) {
             daemon.#worktreeDefaults = {
@@ -995,7 +1068,7 @@ export class FabricDaemonServer {
           }
         } catch (error) {
           process.stderr.write(
-            `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+            `[pi-fabric] daemon failed to apply startup config: ${error instanceof Error ? error.message : String(error)}\n`,
           );
         }
       }
@@ -1048,6 +1121,7 @@ export class FabricDaemonServer {
         daemon.#idleTimer.unref();
       }
 
+      await daemon.#pruneStaleMergeTrials().catch(() => undefined);
       daemon.#factoryEngine.start();
 
       return daemon;
@@ -1055,6 +1129,23 @@ export class FabricDaemonServer {
       await daemon.close().catch(() => undefined);
       throw error;
     }
+  }
+
+  async #pruneStaleMergeTrials(): Promise<void> {
+    const roots = new Set<string>();
+    for (const item of this.#indexDb.listWithWorktrees()) {
+      if (item.worktree?.gitRoot) roots.add(item.worktree.gitRoot);
+    }
+    const cwds = new Set<string>();
+    for (const job of this.#factoryStore.listJobs({})) {
+      if (job.cwd) cwds.add(job.cwd);
+    }
+    for (const cwd of cwds) {
+      const root = await gitToplevel(cwd);
+      if (root) roots.add(root);
+    }
+    if (roots.size === 0) return;
+    await this.#worktrees.pruneStaleMergeTrialWorktrees([...roots]);
   }
 
   #createBridge(): DaemonShardCoordinatorBridge {
@@ -1172,6 +1263,13 @@ export class FabricDaemonServer {
         let created: DaemonConversationSummary;
         try {
           const childWritePolicy = resolveChildWritePolicy(policyReq, parentMeta.writePolicy, childCwd);
+          const spawnModel = await this.#resolveModelSelection(request);
+          const spawnSkills = this.#resolveSkillsLaunch(request.skills, requestedCwd);
+          const spawnPromptParts = [
+            typeof request.systemPrompt === "string" ? request.systemPrompt.trim() : "",
+            spawnSkills?.systemPrompt ?? "",
+          ].filter(Boolean);
+          const spawnSystemPrompt = spawnPromptParts.length > 0 ? spawnPromptParts.join("\n\n") : undefined;
           created = await this.createConversation({
             id: childId,
             kind: "agent",
@@ -1191,15 +1289,18 @@ export class FabricDaemonServer {
               childIndex: 0,
               worker: true,
             },
-            ...(typeof request.model === "string" ? { model: request.model } : {}),
-            ...(typeof request.thinking === "string" ? { thinking: request.thinking as any } : {}),
+            ...(spawnModel.model ? { model: spawnModel.model } : {}),
+            ...(request.modelMatch === "exact" || request.modelMatch === "fallback" ? { modelMatch: request.modelMatch } : {}),
+            ...(spawnModel.thinking ? { thinking: spawnModel.thinking } : {}),
+            ...(spawnSkills ? { childSkills: spawnSkills.childSkills } : {}),
+            bashSandbox: this.#shardRuntime.bashSandbox ?? "auto",
             ...(Array.isArray(request.tools) ? { tools: request.tools.filter((t): t is string => typeof t === "string") } : {}),
             fullCodeMode: parentMeta.fullCodeMode,
             recursive: request.recursive === true,
             ...((typeof request.extensions === "boolean" ? request.extensions : parentMeta.piExtensionsEnabled) !== undefined
               ? { piExtensionsEnabled: typeof request.extensions === "boolean" ? request.extensions : parentMeta.piExtensionsEnabled }
               : {}),
-            ...(typeof request.systemPrompt === "string" ? { systemPrompt: request.systemPrompt } : {}),
+            ...(spawnSystemPrompt ? { systemPrompt: spawnSystemPrompt } : {}),
             ...(typeof request.maxTurns === "number" ? { maxTurns: request.maxTurns } : {}),
             ...(childWritePolicy ? { writePolicy: childWritePolicy } : {}),
             ...(worktreeMeta ? { worktree: worktreeMeta } : {}),
@@ -1373,6 +1474,11 @@ export class FabricDaemonServer {
               ...(this.#options.durableExtensionPaths
                 ? { durableExtensionPaths: this.#options.durableExtensionPaths }
                 : {}),
+              ...(this.#shardRuntime.bashSandbox ? { bashSandbox: this.#shardRuntime.bashSandbox } : {}),
+              ...(this.#shardRuntime.defaultHashline !== undefined
+                ? { defaultHashline: this.#shardRuntime.defaultHashline }
+                : {}),
+              modelAliases: this.#shardRuntime.modelAliases,
               bridge,
             }),
           )
@@ -1394,6 +1500,11 @@ export class FabricDaemonServer {
             ...(this.#options.durableExtensionPaths?.length
               ? { durableExtensionPaths: this.#options.durableExtensionPaths }
               : {}),
+            ...(this.#shardRuntime.bashSandbox ? { bashSandbox: this.#shardRuntime.bashSandbox } : {}),
+            ...(this.#shardRuntime.defaultHashline !== undefined
+              ? { defaultHashline: this.#shardRuntime.defaultHashline }
+              : {}),
+            modelAliases: this.#shardRuntime.modelAliases,
             bridge,
             onExit: (reason) => {
               this.#handleShardExit(shardId, handle, reason);
@@ -1612,6 +1723,7 @@ export class FabricDaemonServer {
       parkOnDirtyParent?: boolean;
       verify?: CodingPipelineVerifyInput;
       onlyWhenBaseMoved?: boolean;
+      autoRebase?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const resolved = this.#resolveWorktreeLease(idOrPrefix);
@@ -1624,6 +1736,7 @@ export class FabricDaemonServer {
       ...restOptions,
       autoCommit: options.autoCommit ?? true,
       parkOnDirtyParent: options.parkOnDirtyParent ?? this.#codingPipelineDefaults.parkOnDirtyParent ?? true,
+      autoRebase: options.autoRebase ?? this.#codingPipelineDefaults.autoRebase ?? false,
       ...(postMergeVerify ? { verify: postMergeVerify } : {}),
       ...(onlyWhenBaseMoved !== undefined ? { onlyWhenBaseMoved } : {}),
     });
@@ -1697,6 +1810,7 @@ export class FabricDaemonServer {
       parkOnDirtyParent?: boolean;
       verify?: CodingPipelineVerifyInput;
       onlyWhenBaseMoved?: boolean;
+      autoRebase?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const job = this.#factoryStore.getJob(jobId);
@@ -1909,12 +2023,14 @@ export class FabricDaemonServer {
               urgency: "critical",
               glyph: "󰀦",
             });
+          }
+          if (verifyResult.oracleTampered || !abortCtrl.signal.aborted) {
             await recordPipelineObservations({
               cwd: opts.worktreeMeta?.gitRoot ?? opts.observationCwd ?? cwd,
               agentDir: this.paths.agentDir,
               pipeline,
               sessionId: conversationId,
-            });
+            }).catch(() => undefined);
           }
           const lastAttempt = verifyResult.attempts[verifyResult.attempts.length - 1];
           const detail = lastAttempt?.outputTail
@@ -1961,6 +2077,7 @@ export class FabricDaemonServer {
           parkOnDirtyParent:
             opts.autoMergeCfg.parkOnDirtyParent ?? cpCfg.parkOnDirtyParent ?? true,
           autoCommit: true,
+          autoRebase: opts.autoMergeCfg.autoRebase ?? cpCfg.autoRebase ?? false,
           ...(opts.autoMergeCfg.commitMessage ?? opts.commitMessage
             ? { commitMessage: opts.autoMergeCfg.commitMessage ?? opts.commitMessage }
             : {}),
@@ -2179,7 +2296,16 @@ export class FabricDaemonServer {
     let effectiveCwd = job.cwd;
     let worktreeMeta: DaemonConversationWorktreeMeta | undefined;
     if (shouldWorktree) {
-      const existingLease = this.#resolveWorktreeLease(conversationId);
+      let existingLease = this.#resolveWorktreeLease(conversationId);
+      if (existingLease && job.attempts > 0) {
+        // A retry starts from a clean base; the prior attempt's worktree and branch are stale.
+        const cleaned = await this.#worktrees.cleanup(conversationId, true).catch(() => false);
+        if (cleaned || !fs.existsSync(existingLease.lease.path)) {
+          this.#indexDb.setWorktree(conversationId, null);
+          existingLease = undefined;
+        }
+      }
+      const startPoint = existingLease ? undefined : await this.#resolveJobStartPoint(job);
       const lease =
         existingLease?.lease ??
         (await this.#worktrees.create(
@@ -2187,7 +2313,7 @@ export class FabricDaemonServer {
           job.cwd,
           typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : `job-${job.id.slice(4, 12)}`,
           false,
-          this.#worktreeDefaults,
+          { ...this.#worktreeDefaults, ...(startPoint ? { startPoint } : {}) },
         ));
       worktreeMeta = leaseToWorktreeMeta(lease);
       effectiveCwd = lease.cwd;
@@ -2238,18 +2364,35 @@ export class FabricDaemonServer {
         ? payload.commitMessage.trim()
         : undefined;
 
+    const selection = await this.#resolveModelSelection(payload);
+    const attemptModel = selection.model
+      ? pickAttemptModel(selection.model, selection.fallbackModels, job.attempts)
+      : job.attempts > 0 && selection.fallbackModels.length > 0
+        ? selection.fallbackModels[Math.min(job.attempts, selection.fallbackModels.length) - 1]
+        : undefined;
+    const skillsLaunch = this.#resolveSkillsLaunch(payload.skills, job.cwd);
+    const systemPromptParts = [
+      typeof payload.systemPrompt === "string" ? payload.systemPrompt.trim() : "",
+      skillsLaunch?.systemPrompt ?? "",
+    ].filter(Boolean);
+    const effectiveSystemPrompt = systemPromptParts.length > 0 ? systemPromptParts.join("\n\n") : undefined;
+
     const conversation = await this.createConversation({
       id: conversationId,
       kind: job.kind === "agent" ? "agent" : "session",
       name: typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : `job-${job.id.slice(4, 12)}`,
       cwd: effectiveCwd,
+      ...(worktreeMeta ? { projectRoot: worktreeMeta.gitRoot } : {}),
       ...(job.rootId ? { rootId: job.rootId } : {}),
-      ...(typeof payload.model === "string" ? { model: payload.model } : {}),
-      ...(typeof payload.thinking === "string" ? { thinking: payload.thinking as any } : {}),
+      ...(attemptModel ? { model: attemptModel } : {}),
+      ...(payload.modelMatch === "exact" || payload.modelMatch === "fallback" ? { modelMatch: payload.modelMatch } : {}),
+      ...(selection.thinking ? { thinking: selection.thinking } : {}),
+      ...(skillsLaunch ? { childSkills: skillsLaunch.childSkills } : {}),
+      bashSandbox: this.#shardRuntime.bashSandbox ?? "auto",
       ...(Array.isArray(payload.tools)
         ? { tools: payload.tools.filter((t): t is string => typeof t === "string") }
         : {}),
-      ...(typeof payload.systemPrompt === "string" ? { systemPrompt: payload.systemPrompt } : {}),
+      ...(effectiveSystemPrompt ? { systemPrompt: effectiveSystemPrompt } : {}),
       ...(typeof payload.maxTurns === "number" ? { maxTurns: payload.maxTurns } : {}),
       fullCodeMode: true,
       updateIfExists: true,
@@ -2261,6 +2404,7 @@ export class FabricDaemonServer {
       await this.#startConversationWithPipeline({
         conversationId: conversation.id,
         cwd: effectiveCwd,
+        observationCwd: worktreeMeta?.gitRoot ?? job.cwd,
         content: effectiveText,
         requestId,
         hasWorktree: Boolean(worktreeMeta),
@@ -2356,11 +2500,71 @@ export class FabricDaemonServer {
     };
   }
 
+  /** Resolve alias/near-miss model selectors against shard 0's catalog; unresolvable selectors pass through. */
+  async #resolveModelSelection(input: {
+    model?: unknown;
+    modelMatch?: unknown;
+    thinking?: unknown;
+    fallbackModels?: unknown;
+  }): Promise<{ model?: string; thinking?: DaemonCreateConversationParams["thinking"]; fallbackModels: string[] }> {
+    const explicitFallbacks = Array.isArray(input.fallbackModels)
+      ? input.fallbackModels.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+      : undefined;
+    const selector = typeof input.model === "string" ? input.model.trim() : "";
+    const thinking = typeof input.thinking === "string" ? (input.thinking as DaemonCreateConversationParams["thinking"]) : undefined;
+    if (input.modelMatch === "exact" && !selector) {
+      throw new Error("modelMatch 'exact' requires an explicit provider/modelId model");
+    }
+    if (!selector) return { ...(thinking ? { thinking } : {}), fallbackModels: explicitFallbacks ?? [] };
+    try {
+      const available = (await (await this.#ensureShard(0)).listModels()).map((m) => ({
+        provider: m.provider,
+        id: m.id,
+        name: m.name,
+      }));
+      const modelMatch = input.modelMatch === "exact" || input.modelMatch === "fallback" ? input.modelMatch : undefined;
+      const selection = resolveDaemonModelSelection({
+        selector,
+        ...(modelMatch ? { modelMatch } : {}),
+        ...(thinking ? { explicitThinking: thinking as any } : {}),
+        ...(explicitFallbacks ? { explicitFallbacks } : {}),
+        aliases: this.#shardRuntime.modelAliases,
+        available,
+      });
+      return {
+        model: selection.model,
+        ...(selection.thinking ? { thinking: selection.thinking as DaemonCreateConversationParams["thinking"] } : {}),
+        fallbackModels: selection.fallbackModels,
+      };
+    } catch (error) {
+      // An exact request must never silently degrade to a pass-through selector.
+      if (input.modelMatch === "exact") throw error;
+      return { model: selector, ...(thinking ? { thinking } : {}), fallbackModels: explicitFallbacks ?? [] };
+    }
+  }
+
+  /** Named skills -> preload prompt block and explicit child catalog (undefined when no `skills` option). */
+  #resolveSkillsLaunch(
+    skills: unknown,
+    cwd: string,
+  ): { systemPrompt?: string; childSkills: { catalog: string[]; noSkills?: boolean } } | undefined {
+    const launch = resolveDaemonChildSkills({ skills, cwd, agentDir: this.paths.agentDir });
+    if (!launch) return undefined;
+    return {
+      ...(launch.preload ? { systemPrompt: launch.preload } : {}),
+      childSkills: { catalog: [...launch.catalog], ...(launch.catalog.length === 0 ? { noSkills: true } : {}) },
+    };
+  }
+
   #applyUpstreamDagHandoff(job: DaemonFactoryJob, text: string): string {
     if (!job.dependsOn?.length || job.payload.injectUpstream === false) {
       return text;
     }
-    const upstreams = job.dependsOn.map((depId) => {
+    return buildUpstreamDagHandoff(job, this.#upstreamEntries(job), text);
+  }
+
+  #upstreamEntries(job: DaemonFactoryJob): DaemonDagUpstreamEntry[] {
+    return (job.dependsOn ?? []).map((depId) => {
       const depJob = this.#factoryStore.getJob(depId);
       return {
         jobId: depId,
@@ -2370,7 +2574,56 @@ export class FabricDaemonServer {
           : undefined,
       };
     });
-    return buildUpstreamDagHandoff(job, upstreams, text);
+  }
+
+  /** Git ref a chained job's worktree should start from, preserving unmerged ovnfs upstream branches first. */
+  async #resolveJobStartPoint(job: DaemonFactoryJob): Promise<string | undefined> {
+    const upstreams = this.#upstreamEntries(job);
+    const explicitBaseRef = typeof job.payload.baseRef === "string" && job.payload.baseRef.trim() !== "";
+    const baseJobId =
+      typeof job.payload.baseJobId === "string" && job.payload.baseJobId.trim() ? job.payload.baseJobId.trim() : undefined;
+    // An explicit baseJobId is honored even when it is not a dependency; baseRef and chainWorktree:false still win.
+    const useBaseJob = baseJobId !== undefined && !explicitBaseRef && job.payload.chainWorktree !== false;
+    if (useBaseJob && !upstreams.some((entry) => entry.jobId === baseJobId)) {
+      const baseJob = this.#factoryStore.getJob(baseJobId);
+      if (!baseJob) throw new Error(`Unknown baseJobId: ${baseJobId}`);
+      upstreams.push({
+        jobId: baseJobId,
+        job: baseJob,
+        fallbackWorktree: baseJob.conversationId ? this.#indexDb.get(baseJob.conversationId)?.worktree : undefined,
+      });
+    }
+    if (upstreams.length === 0 && !explicitBaseRef) return undefined;
+    const targetGitRoot = await gitToplevel(job.cwd);
+    if (!targetGitRoot) {
+      if (useBaseJob) throw new Error(`baseJobId ${baseJobId} cannot be chained: ${job.cwd} is not inside a git repository`);
+      return undefined;
+    }
+    for (const entry of upstreams) {
+      const wt = entry.fallbackWorktree;
+      if (wt?.backend !== "ovnfs" || !wt.path || !fs.existsSync(wt.path)) continue;
+      try {
+        await preserveOvnfsBranch(wt.gitRoot, wt.path, wt.branch, wt.baseRef, { force: true });
+      } catch {
+        // Best-effort: fall through to whatever ref already exists.
+      }
+    }
+    const startPoint = resolveUpstreamWorktreeStartPoint({ job, upstreams, targetGitRoot });
+    if (startPoint?.startsWith("refs/heads/") && !(await gitRefExists(targetGitRoot, startPoint))) {
+      if (useBaseJob) {
+        throw new Error(`baseJobId ${baseJobId} branch ${startPoint} no longer exists in ${targetGitRoot}`);
+      }
+      // The upstream was merged and its branch deleted: start from HEAD instead.
+      return undefined;
+    }
+    if (useBaseJob && !startPoint) {
+      // An explicit baseJobId must never silently degrade to HEAD.
+      throw new Error(
+        `baseJobId ${baseJobId} has no worktree branch to start from in ${targetGitRoot} ` +
+          "(it ran with worktree:false, in another repository, or has not produced a worktree yet)",
+      );
+    }
+    return startPoint;
   }
 
   #updateWorktreeParkState(
@@ -2384,8 +2637,12 @@ export class FabricDaemonServer {
       this.#indexDb.setWorktree(conversationId, null);
       return undefined;
     }
-    const current = this.#indexDb.get(conversationId)?.worktree ?? fallbackMeta;
+    let current = this.#indexDb.get(conversationId)?.worktree ?? fallbackMeta;
     if (!current) return undefined;
+    if (mergeRes.rebased && mergeRes.rebasedOnto && current.baseRef !== mergeRes.rebasedOnto) {
+      current = { ...current, baseRef: mergeRes.rebasedOnto };
+      this.#indexDb.setWorktree(conversationId, current);
+    }
     if (mergeRes.parked && mergeRes.parkReason) {
       const next: DaemonConversationWorktreeMeta = {
         ...current,
@@ -2984,7 +3241,11 @@ export class FabricDaemonServer {
           return;
         }
         case "conversation.create":
-          replyOk(await this.createConversation(params as unknown as DaemonCreateConversationParams));
+          replyOk(
+            await this.createConversation(
+              stripUntrustedConversationFields(params) as unknown as DaemonCreateConversationParams,
+            ),
+          );
           return;
         case "conversation.get": {
           const id = String(params.conversationId ?? "");
@@ -3031,7 +3292,7 @@ export class FabricDaemonServer {
           replyOk({ ok: true });
           return;
         case "conversation.configure": {
-          const p = params as unknown as DaemonConfigureParams;
+          const p = stripUntrustedConversationFields(params) as unknown as DaemonConfigureParams;
           const { shard, summary } = await this.#shardForConversation(p.conversationId);
           const updated = await shard.configure({ ...p, conversationId: summary.id });
           this.#indexDb.upsert(updated);

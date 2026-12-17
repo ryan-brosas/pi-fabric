@@ -1,7 +1,9 @@
+import type { FabricModelAliases } from "../core/model-aliases.js";
 import { DaemonShard } from "./shard.js";
 import type {
   DaemonAnswerApprovalParams,
   DaemonBashExecParams,
+  DaemonBashSandboxMode,
   DaemonBeforeSwitchParams,
   DaemonConfigureParams,
   DaemonCreateConversationParams,
@@ -17,6 +19,12 @@ import type {
   DaemonWatchParams,
 } from "./protocol.js";
 
+/** CLI flags `shard-bootstrap` accepts so spawned remote shards match shard 0. */
+export const SHARD_BASH_SANDBOX_FLAG = "--bash-sandbox";
+export const SHARD_DEFAULT_HASHLINE_FLAG = "--default-hashline";
+/** Value is `JSON.stringify(FabricModelAliases)`. */
+export const SHARD_MODEL_ALIASES_FLAG = "--model-aliases-json";
+
 export interface ShardWorkerConfig {
   shardId: number;
   dbPath: string;
@@ -28,6 +36,12 @@ export interface ShardWorkerConfig {
   loadPiExtensions?: boolean;
   piExtensionPaths?: readonly string[];
   durableExtensionPaths?: readonly string[];
+  /** OS sandbox for model `bash` tool calls in this shard (same semantics as shard 0). */
+  bashSandbox?: DaemonBashSandboxMode;
+  /** Default hashline edit/read mode (same as shard 0). */
+  defaultHashline?: boolean;
+  /** Fabric model aliases (same as shard 0). */
+  modelAliases?: FabricModelAliases;
 }
 
 type ParentToShardMessage =
@@ -65,7 +79,14 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       send({ type: "bridge_req", id, method, params });
     });
 
+  // Spread from a typed variable so these flow into `DaemonShard.open` as soon as its options declare them.
+  const sharedOptions = {
+    ...(config.bashSandbox !== undefined ? { bashSandbox: config.bashSandbox } : {}),
+    ...(config.defaultHashline !== undefined ? { defaultHashline: config.defaultHashline } : {}),
+    ...(config.modelAliases !== undefined ? { modelAliases: config.modelAliases } : {}),
+  };
   const shard = await DaemonShard.open({
+    ...sharedOptions,
     shardId: config.shardId,
     dbPath: config.dbPath,
     agentDir: config.agentDir,

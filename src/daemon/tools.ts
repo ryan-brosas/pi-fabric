@@ -1,9 +1,13 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
-import { createBashTool, createCodingTools, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
+import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
+import { applyHashlineEdits, applyHashlineEditsToFile, formatHashlines, type HashlineEdit } from "../core/hashline.js";
+import { FabricMetaDoc, readFabricMeta } from "./policy-extension.js";
 import type { DaemonWorkspaceCache } from "./repo-index.js";
 
 const READ_FAST_MAX_LINES = 2_000;
@@ -25,7 +29,67 @@ const truncateBytes = (text: string, maxBytes = MAX_OUTPUT_BYTES): { text: strin
 const resolveInCwd = (cwd: string, inputPath: string | undefined): string => {
   if (!inputPath || !inputPath.trim()) return cwd;
   const cleaned = inputPath.startsWith("@") ? inputPath.slice(1) : inputPath;
+  if (cleaned.startsWith("file://")) {
+    try {
+      return path.resolve(fileURLToPath(cleaned));
+    } catch {
+      // Malformed file URL: fall through to a literal path.
+    }
+  }
+  if (cleaned === "~") return os.homedir();
+  if (cleaned.startsWith("~/")) return path.join(os.homedir(), cleaned.slice(2));
   return path.resolve(cwd, cleaned);
+};
+
+/** Process-local promise chains serializing hashline edits per resolved file path. */
+const hashlineLocks = new Map<string, Promise<unknown>>();
+
+const withHashlineLock = async <T>(resolvedPath: string, run: () => Promise<T>): Promise<T> => {
+  const previous = hashlineLocks.get(resolvedPath) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(run);
+  const tail = next.catch(() => undefined);
+  hashlineLocks.set(resolvedPath, tail);
+  try {
+    return await next;
+  } finally {
+    if (hashlineLocks.get(resolvedPath) === tail) hashlineLocks.delete(resolvedPath);
+  }
+};
+
+/**
+ * Canonical lock key: realpath of the file, or of its nearest existing ancestor plus the remaining
+ * segments, so symlinked and not-yet-created paths of one file share one lock.
+ */
+const canonicalLockKey = async (resolvedPath: string): Promise<string> => {
+  const pending: string[] = [];
+  let current = path.resolve(resolvedPath);
+  for (;;) {
+    try {
+      return path.join(await fsp.realpath(current), ...pending.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(resolvedPath);
+      pending.push(path.basename(current));
+      current = parent;
+    }
+  }
+};
+
+/** Serialize every mutator (write, oldText edit, hashline edit) of one file on a shared lock. */
+const withFileMutationLock = async <T>(resolvedPath: string, run: () => Promise<T>): Promise<T> =>
+  withHashlineLock(await canonicalLockKey(resolvedPath), run);
+
+/** `write` tool whose execution shares the per-file lock with edit mutators. */
+const createDaemonWriteTool = (): ToolRegistration<any, any, any> => {
+  const base = createWriteTool();
+  return {
+    ...base,
+    execute: async (args: { path?: string }, api: any, context: any) => {
+      if (typeof args?.path !== "string") return base.execute(args as never, api, context);
+      const resolved = resolveInCwd(api?.env?.cwd ?? process.cwd(), args.path);
+      return withFileMutationLock(resolved, () => base.execute(args as never, api, context));
+    },
+  } as ToolRegistration<any, any, any>;
 };
 
 const globToRegExp = (pattern: string): RegExp => {
@@ -287,60 +351,199 @@ export const createDaemonLsTool = (): ToolRegistration<any, any, any> =>
     },
   });
 
-const createCachedDaemonReadTool = (
-  workspaceCache: DaemonWorkspaceCache,
+/** Hashline mode for the calling conversation: its FabricMetaDoc flag, else the daemon default. */
+const hashlineEnabled = async (api: any, context: any, defaultHashline: boolean | undefined): Promise<boolean> => {
+  let flag: boolean | undefined;
+  try {
+    if (api?.conversationId !== undefined && typeof api.snapshot === "function") {
+      flag = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context))?.hashline;
+    }
+  } catch {
+    // Meta is advisory here; fall back to the daemon default.
+  }
+  return (flag ?? defaultHashline) === true;
+};
+
+const hashlineStartLine = (offset: unknown): number =>
+  typeof offset === "number" && Number.isInteger(offset) && offset >= 1 ? offset : 1;
+
+/** Prefix text output blocks with `<line>:<hash>|` anchors; image and other blocks pass through. */
+const hashlineReadResult = (result: any, offset: unknown): any => {
+  if (!result || result.isError || !Array.isArray(result.output)) return result;
+  const startLine = hashlineStartLine(offset);
+  const output = result.output.map((block: any) =>
+    block?.type === "text" && typeof block.text === "string"
+      ? { ...block, text: formatHashlines(block.text, startLine) }
+      : block);
+  const hasImage = result.output.some((block: any) => block?.type === "image");
+  return {
+    ...result,
+    output,
+    ...(!hasImage && typeof result.structuredOutput === "string"
+      ? { structuredOutput: formatHashlines(result.structuredOutput, startLine) }
+      : {}),
+  };
+};
+
+const createDaemonReadTool = (
+  workspaceCache: DaemonWorkspaceCache | undefined,
+  defaultHashline: boolean | undefined,
 ): ToolRegistration<any, any, any> => {
   const base = createReadTool();
   return {
     ...base,
     execute: async (args: { path: string; offset?: number; limit?: number }, api: any, context: any) => {
-      const cwd = api.env?.cwd ?? process.cwd();
-      const rawPath = typeof args.path === "string" ? args.path : "";
-      const ext = path.extname(rawPath).toLowerCase();
-      if (
-        rawPath &&
-        !IMAGE_EXTENSIONS.has(ext) &&
-        (args.offset === undefined || (Number.isInteger(args.offset) && args.offset >= 1)) &&
-        (args.limit === undefined || (Number.isInteger(args.limit) && args.limit >= 1))
-      ) {
-        const resolved = resolveInCwd(cwd, rawPath);
-        const cached = await workspaceCache.readCache.readText(resolved);
-        if (
-          cached &&
-          cached.byteLength <= 512 * 1024 &&
-          !cached.text.startsWith("\uFEFF") &&
-          (!cached.text.includes("\r") || (args.offset === undefined && args.limit === undefined))
-        ) {
-          const lines = workspaceCache.readCache.linesOf(cached);
-          const totalLines = lines.length;
-          const startLine = args.offset ? args.offset - 1 : 0;
-          if (startLine < totalLines) {
-            const endLine = args.limit !== undefined
-              ? Math.min(startLine + args.limit, totalLines)
-              : totalLines;
-            const selectedCount = endLine - startLine;
-            if (selectedCount <= READ_FAST_MAX_LINES) {
-              const outputText = startLine === 0 && endLine === totalLines
-                ? cached.text
-                : lines.slice(startLine, endLine).join("\n");
-              if (Buffer.byteLength(outputText, "utf8") <= READ_FAST_MAX_BYTES) {
-                const diagnostics = args.limit !== undefined && endLine < totalLines
-                  ? [{
-                      severity: "info" as const,
-                      message: `${totalLines - endLine} more lines in file. Use offset=${endLine + 1} to continue.`,
-                    }]
-                  : [];
-                return {
-                  output: outputText === "" ? [] : [{ type: "text" as const, text: outputText }],
-                  structuredOutput: outputText,
-                  diagnostics,
-                };
-              }
-            }
+      const result = await executeRead(base, workspaceCache, args, api, context);
+      return (await hashlineEnabled(api, context, defaultHashline)) ? hashlineReadResult(result, args.offset) : result;
+    },
+  };
+};
+
+const executeRead = async (
+  base: ToolRegistration<any, any, any>,
+  workspaceCache: DaemonWorkspaceCache | undefined,
+  args: { path: string; offset?: number; limit?: number },
+  api: any,
+  context: any,
+): Promise<any> => {
+  const cwd = api.env?.cwd ?? process.cwd();
+  const rawPath = typeof args.path === "string" ? args.path : "";
+  const ext = path.extname(rawPath).toLowerCase();
+  if (
+    workspaceCache &&
+    rawPath &&
+    !IMAGE_EXTENSIONS.has(ext) &&
+    (args.offset === undefined || (Number.isInteger(args.offset) && args.offset >= 1)) &&
+    (args.limit === undefined || (Number.isInteger(args.limit) && args.limit >= 1))
+  ) {
+    const resolved = resolveInCwd(cwd, rawPath);
+    const cached = await workspaceCache.readCache.readText(resolved);
+    if (
+      cached &&
+      cached.byteLength <= 512 * 1024 &&
+      !cached.text.startsWith("\uFEFF") &&
+      (!cached.text.includes("\r") || (args.offset === undefined && args.limit === undefined))
+    ) {
+      const lines = workspaceCache.readCache.linesOf(cached);
+      const totalLines = lines.length;
+      const startLine = args.offset ? args.offset - 1 : 0;
+      if (startLine < totalLines) {
+        const endLine = args.limit !== undefined
+          ? Math.min(startLine + args.limit, totalLines)
+          : totalLines;
+        const selectedCount = endLine - startLine;
+        if (selectedCount <= READ_FAST_MAX_LINES) {
+          const outputText = startLine === 0 && endLine === totalLines
+            ? cached.text
+            : lines.slice(startLine, endLine).join("\n");
+          if (Buffer.byteLength(outputText, "utf8") <= READ_FAST_MAX_BYTES) {
+            const diagnostics = args.limit !== undefined && endLine < totalLines
+              ? [{
+                  severity: "info" as const,
+                  message: `${totalLines - endLine} more lines in file. Use offset=${endLine + 1} to continue.`,
+                }]
+              : [];
+            return {
+              output: outputText === "" ? [] : [{ type: "text" as const, text: outputText }],
+              structuredOutput: outputText,
+              diagnostics,
+            };
           }
         }
       }
-      return base.execute(args, api, context);
+    }
+  }
+  return base.execute(args, api, context);
+};
+
+const HASHLINE_OPS = ["replace", "delete", "insert_after"] as const;
+
+const hasAnchor = (item: unknown): boolean =>
+  typeof item === "object" && item !== null && "anchor" in item;
+
+const daemonEditSchema = Type.Object({
+  path: Type.String({ description: "Path to the file to edit (relative or absolute)" }),
+  edits: Type.Array(
+    Type.Union([
+      Type.Object({
+        oldText: Type.String({
+          description: "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+        }),
+        newText: Type.String({ description: "Replacement text for this targeted edit." }),
+      }),
+      Type.Object({
+        op: Type.Union(HASHLINE_OPS.map((op) => Type.Literal(op))),
+        anchor: Type.String({ description: 'Line anchor "<line>:<hash>" copied from a hashline read.' }),
+        endAnchor: Type.Optional(Type.String({ description: "Inclusive end anchor for replace/delete ranges." })),
+        content: Type.Optional(Type.String({ description: "New lines for replace/insert_after." })),
+      }),
+    ]),
+    {
+      description: "One or more targeted edits, either {oldText,newText} replacements or, when hashline mode is on, {op,anchor,endAnchor?,content?} anchored edits. Do not mix the two forms in one call.",
+    },
+  ),
+});
+
+/** `edit` tool that also accepts hashline-anchored edits when hashline is on for the conversation. */
+export const createDaemonEditTool = (
+  options: { workspaceCache?: DaemonWorkspaceCache; defaultHashline?: boolean } = {},
+): ToolRegistration<any, any, any> => {
+  const base = createEditTool();
+  return {
+    ...base,
+    description: `${base.description} When hashline mode is on, files are read with "<line>:<hash>|" prefixes and edits may instead be anchored: {op:"replace"|"delete"|"insert_after", anchor:"<line>:<hash>", endAnchor?, content?}.`,
+    parameters: daemonEditSchema,
+    prepareArguments: (input: unknown) => {
+      if (input && typeof input === "object" && !Array.isArray(input)) {
+        const args = { ...(input as Record<string, unknown>) };
+        if (typeof args.edits === "string") {
+          try {
+            const parsed: unknown = JSON.parse(args.edits);
+            if (Array.isArray(parsed)) args.edits = parsed;
+            else if (hasAnchor(parsed)) args.edits = [parsed];
+          } catch {
+            // Leave the malformed string for the base repair and schema validation.
+          }
+        } else if (hasAnchor(args.edits)) {
+          args.edits = [args.edits];
+        }
+        return base.prepareArguments!(args) as any;
+      }
+      return base.prepareArguments!(input) as any;
+    },
+    execute: async (args: { path: string; edits: any[] }, api: any, context: any) => {
+      const edits = Array.isArray(args.edits) ? args.edits : [];
+      const anchored = edits.filter(hasAnchor).length;
+      if (anchored === 0) {
+        if (typeof args?.path !== "string") return base.execute(args, api, context);
+        const target = resolveInCwd(api.env?.cwd ?? process.cwd(), args.path);
+        return withFileMutationLock(target, () => base.execute(args, api, context));
+      }
+      if (anchored !== edits.length) {
+        throw new Error("Cannot mix hashline (anchor) edits with oldText/newText edits in one edit call.");
+      }
+      if (!(await hashlineEnabled(api, context, options.defaultHashline))) {
+        throw new Error("Hashline edits are not enabled for this conversation; use oldText/newText edits.");
+      }
+      const cwd = api.env?.cwd ?? process.cwd();
+      const resolved = resolveInCwd(cwd, args.path);
+      const { applied } = await withFileMutationLock(resolved, async () => {
+        const env = api.env;
+        if (typeof env?.readTextFile === "function" && typeof env?.writeFile === "function") {
+          const read = await env.readTextFile(resolved, context);
+          if (!read.ok) throw read.error;
+          const next = applyHashlineEdits(read.value, edits as HashlineEdit[]);
+          const written = await env.writeFile(resolved, next.content, context);
+          if (!written.ok) throw written.error;
+          return { applied: next.applied };
+        }
+        return applyHashlineEditsToFile(resolved, edits as HashlineEdit[]);
+      });
+      options.workspaceCache?.invalidateFile(resolved);
+      return {
+        output: [{ type: "text" as const, text: `Applied ${applied} hashline edit(s) to ${args.path}` }],
+        details: { path: resolved, applied, hashline: true },
+      };
     },
   };
 };
@@ -349,22 +552,25 @@ export const DAEMON_CODING_TOOL_NAMES = ["read", "write", "edit", "bash", "grep"
 
 export interface DaemonCodingToolsOptions {
   workspaceCache?: DaemonWorkspaceCache;
+  /** Hashline default for conversations whose meta does not set `hashline`. */
+  defaultHashline?: boolean;
 }
 
 /** Combined Pi coding tool extensions: built-in pi-durable CodingTools + grep/find/ls. */
 export function createDaemonCodingExtensions(options: DaemonCodingToolsOptions = {}): Extension[] {
   const cache = options.workspaceCache;
-  const codingExtension = cache
-    ? defineExtension({
-        name: "coding-tools",
-        tools: [
-          createCachedDaemonReadTool(cache),
-          createWriteTool(),
-          createEditTool(),
-          createBashTool(),
-        ],
-      })
-    : createCodingTools();
+  const codingExtension = defineExtension({
+    name: "coding-tools",
+    tools: [
+      createDaemonReadTool(cache, options.defaultHashline),
+      createDaemonWriteTool(),
+      createDaemonEditTool({
+        ...(cache ? { workspaceCache: cache } : {}),
+        ...(options.defaultHashline !== undefined ? { defaultHashline: options.defaultHashline } : {}),
+      }),
+      createBashTool(),
+    ],
+  });
   return [
     codingExtension,
     defineExtension({

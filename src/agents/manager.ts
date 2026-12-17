@@ -2861,6 +2861,7 @@ export class AgentManager {
       deleteBranch?: boolean;
       verify?: AgentWorktreeMergeVerifyOptions | CodingPipelineVerifyInput;
       onlyWhenBaseMoved?: boolean;
+      autoRebase?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const managed = this.#runs.get(id);

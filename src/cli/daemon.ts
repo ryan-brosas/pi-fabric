@@ -107,8 +107,8 @@ function daemonUsage(): string {
     "  --at <iso-or-ms>              One-shot trigger ISO timestamp or epoch ms (schedules upsert)",
     "  --prompt <text>               Prompt payload text (schedules upsert)",
     "  --task <text>                 Agent task payload text (schedules upsert)",
-    "  --model <spec>                Model spec for actor (actors upsert)",
-    "  --thinking <level>            Thinking level for actor (actors upsert)",
+    "  --model <spec>                Model spec for actor or job (actors upsert, jobs enqueue)",
+    "  --thinking <level>            Thinking level for actor or job (actors upsert, jobs enqueue)",
     "  --system-prompt <text>        Actor system instructions (actors upsert)",
     "  --topics <csv>                Comma-separated or repeatable actor topics (actors upsert)",
     "  --timeout-ms <ms>             Actor ask timeout in milliseconds (actors ask)",
@@ -133,6 +133,16 @@ function daemonUsage(): string {
     "  --status <status>             Filter conversations or jobs by status (ls, jobs)",
     "  --strategy <mode>             Merge strategy for job-merge/worktree merge (ff-only, merge, squash)",
     "  --cleanup                     Remove worktree after successful merge",
+    "  --base-ref <ref>              Git ref to base the job worktree on (jobs enqueue)",
+    "  --base-job <jobId>            Base the job worktree on another job's branch (jobs enqueue)",
+    "  --no-chain-worktree           Do not chain the worktree onto upstream dependency branches (jobs enqueue)",
+    "  --worktree                    Run the job in an isolated worktree (jobs enqueue)",
+    "  --no-worktree                 Run the job in the working directory, no worktree (jobs enqueue)",
+    "  --auto-merge                  Merge the job worktree automatically on success (jobs enqueue)",
+    "  --auto-rebase                 Rebase onto a moved base before merge (jobs enqueue --auto-merge, job-merge, worktree merge)",
+    "  --no-auto-rebase              Disable rebase onto a moved base (jobs enqueue --auto-merge, job-merge, worktree merge)",
+    "  --fallback-model <spec>       Fallback model on failover, repeatable (jobs enqueue)",
+    "  --skill <name>                Skill to preload, repeatable (jobs enqueue)",
     "  --delete-branch               Delete worktree branch on merge --cleanup or worktree cleanup",
     "  --max-chars <n>               Max diff patch chars for job-diff or worktree diff",
     "  --commit-message <msg>        Commit message override for job-merge or worktree merge",
@@ -158,6 +168,14 @@ interface DaemonSubOptions {
   parentJobId?: string;
   cascade: boolean;
   deleteBranch: boolean;
+  baseRef?: string;
+  baseJobId?: string;
+  chainWorktree?: boolean;
+  worktree?: boolean;
+  autoMerge?: boolean;
+  autoRebase?: boolean;
+  fallbackModels: string[];
+  skills: string[];
   pool?: string;
   cron?: string;
   every?: number;
@@ -269,6 +287,12 @@ const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = 
   "--no-reload": (opts) => { opts.noReload = true; },
   "--put-bar": (opts) => { opts.putBar = true; },
   "--cleanup": (opts) => { opts.cleanup = true; },
+  "--no-chain-worktree": (opts) => { opts.chainWorktree = false; },
+  "--worktree": (opts) => { opts.worktree = true; },
+  "--no-worktree": (opts) => { opts.worktree = false; },
+  "--auto-merge": (opts) => { opts.autoMerge = true; },
+  "--auto-rebase": (opts) => { opts.autoRebase = true; },
+  "--no-auto-rebase": (opts) => { opts.autoRebase = false; },
 };
 
 const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) => void> = {
@@ -279,6 +303,26 @@ const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) 
       throw new Error(`Invalid --on-dep-failure value: ${val} (expected fail, block, or skip)`);
     }
     opts.onDepFailure = val;
+  },
+  "--base-ref": (opts, val) => {
+    const ref = val.trim();
+    if (!ref) throw new Error("--base-ref must be non-empty");
+    opts.baseRef = ref;
+  },
+  "--base-job": (opts, val) => {
+    const id = val.trim();
+    if (!id) throw new Error("--base-job must be non-empty");
+    opts.baseJobId = id;
+  },
+  "--fallback-model": (opts, val) => {
+    const model = val.trim();
+    if (!model) throw new Error("--fallback-model must be non-empty");
+    opts.fallbackModels.push(model);
+  },
+  "--skill": (opts, val) => {
+    const skill = val.trim();
+    if (!skill) throw new Error("--skill must be non-empty");
+    opts.skills.push(skill);
   },
   "--parent-job-id": (opts, val) => {
     const id = val.trim();
@@ -371,6 +415,8 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     pruneParkedWorktrees: false,
     pruneClosedBreakers: false,
     dependsOn: [],
+    fallbackModels: [],
+    skills: [],
     cascade: false,
     deleteBranch: false,
     topics: [],
@@ -582,7 +628,7 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
   const prompt = opts.positionalArgs.slice(1).join(" ").trim();
   if (!prompt) {
     process.stderr.write(
-      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--json]\n",
+      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--base-ref <ref>] [--base-job <jobId>] [--no-chain-worktree] [--worktree|--no-worktree] [--auto-merge [--auto-rebase|--no-auto-rebase]] [--model <m>] [--thinking <t>] [--fallback-model <m>]... [--skill <name>]... [--json]\n",
     );
     return 2;
   }
@@ -597,6 +643,17 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
       ...(opts.dependsOn.length > 0 ? { dependsOn: opts.dependsOn } : {}),
       ...(opts.onDepFailure ? { onDependencyFailure: opts.onDepFailure } : {}),
       ...(opts.parentJobId ? { parentJobId: opts.parentJobId } : {}),
+      ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
+      ...(opts.baseJobId ? { baseJobId: opts.baseJobId } : {}),
+      ...(opts.chainWorktree === false ? { chainWorktree: false } : {}),
+      ...(opts.worktree !== undefined ? { worktree: opts.worktree } : {}),
+      ...(opts.autoMerge
+        ? { autoMerge: opts.autoRebase !== undefined ? { autoRebase: opts.autoRebase } : true }
+        : {}),
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.thinking ? { thinking: opts.thinking } : {}),
+      ...(opts.fallbackModels.length > 0 ? { fallbackModels: opts.fallbackModels } : {}),
+      ...(opts.skills.length > 0 ? { skills: opts.skills } : {}),
     });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
@@ -1071,7 +1128,7 @@ async function runWorktreeMerge(opts: DaemonSubOptions, pathOpts: DaemonPathOpts
   const id = opts.positionalArgs[1]?.trim();
   if (!id || opts.positionalArgs.length > 2) {
     process.stderr.write(
-      "Usage: pi-fabric daemon worktree merge <conversationId> [--strategy <ff-only|merge|squash>] [--cleanup] [--delete-branch] [--dry-run] [--commit-message <msg>] [--verify <cmd>] [--json]\n",
+      "Usage: pi-fabric daemon worktree merge <conversationId> [--strategy <ff-only|merge|squash>] [--cleanup] [--delete-branch] [--dry-run] [--commit-message <msg>] [--verify <cmd>] [--auto-rebase|--no-auto-rebase] [--json]\n",
     );
     return 2;
   }
@@ -1087,6 +1144,7 @@ async function runWorktreeMerge(opts: DaemonSubOptions, pathOpts: DaemonPathOpts
       ...(opts.dryRun ? { dryRun: true } : {}),
       ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
       ...(opts.verify ? { verify: opts.verify } : {}),
+      ...(opts.autoRebase !== undefined ? { autoRebase: opts.autoRebase } : {}),
     });
     return writeWorktreeMerge(result, opts);
   } finally {
@@ -1579,6 +1637,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         ...(opts.dryRun ? { dryRun: true } : {}),
         ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
         ...(opts.verify ? { verify: opts.verify } : {}),
+        ...(opts.autoRebase !== undefined ? { autoRebase: opts.autoRebase } : {}),
       });
       return writeWorktreeMerge(result, opts);
     } finally {

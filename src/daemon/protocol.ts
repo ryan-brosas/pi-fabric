@@ -42,6 +42,8 @@ export type DaemonConversationStatus =
   | "failed"
   | "stopped";
 
+export type DaemonBashSandboxMode = "off" | "auto" | "bwrap" | "sandbox-exec";
+
 export interface DaemonPaths {
   /** Short private dir (mode 0700) holding d.sock, owner.json, start.lock. */
   runtimeDir: string;
@@ -225,6 +227,12 @@ export interface DaemonFactoryEnqueueParams {
   commitMessage?: string;
   seed?: "context-pack";
   injectUpstream?: boolean;
+  baseRef?: string;
+  baseJobId?: string;
+  chainWorktree?: boolean;
+  fallbackModels?: readonly string[];
+  modelMatch?: "exact" | "fallback";
+  skills?: unknown;
 }
 
 export interface DaemonFactoryRetryParams {
@@ -433,6 +441,10 @@ export interface DaemonCreateConversationParams {
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
   childSkills?: { catalog: readonly string[]; noSkills?: boolean };
+  hashline?: boolean;
+  fallbackModels?: readonly string[];
+  skills?: unknown;
+  bashSandbox?: DaemonBashSandboxMode;
   approvalMode?: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions (tools/hooks/sections) are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;
@@ -465,6 +477,7 @@ export interface DaemonConversationMergeParams {
   parkOnDirtyParent?: boolean;
   verify?: CodingPipelineVerifyInput;
   onlyWhenBaseMoved?: boolean;
+  autoRebase?: boolean;
 }
 
 export interface DaemonConversationCleanupWorktreeParams {
@@ -489,6 +502,7 @@ export interface DaemonFactoryJobMergeParams {
   parkOnDirtyParent?: boolean;
   verify?: CodingPipelineVerifyInput;
   onlyWhenBaseMoved?: boolean;
+  autoRebase?: boolean;
 }
 
 export interface DaemonDeleteConversationResult {
@@ -524,6 +538,10 @@ export interface DaemonConfigureParams {
   scope?: Readonly<FabricScope> | null;
   lineage?: FabricAgentLineage | null;
   childSkills?: { catalog: readonly string[]; noSkills?: boolean } | null;
+  hashline?: boolean | null;
+  fallbackModels?: readonly string[] | null;
+  skills?: unknown;
+  bashSandbox?: DaemonBashSandboxMode | null;
   schema?: Record<string, unknown> | null;
   modelMatch?: "exact" | "fallback" | null;
   maxTurns?: number | null;

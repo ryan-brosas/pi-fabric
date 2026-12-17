@@ -105,10 +105,11 @@ export const addOvnfsWorktree = async (
     throw new Error(`Branch already exists: ${options.branch}`);
   }
 
+  const startPoint = options.startPoint && options.startPoint !== "HEAD" ? options.startPoint : undefined;
   const parentCheckout = await detectParentOvnfsCheckout(options.gitRoot);
   const args = parentCheckout
     ? ["fork", parentCheckout, "--name", options.checkoutName]
-    : ["new", options.gitRoot, "--name", options.checkoutName, "--rev", options.startPoint ?? "HEAD"];
+    : ["new", options.gitRoot, "--name", options.checkoutName, "--rev", startPoint ?? "HEAD"];
 
   const created = await executeFile("ovnfs", args, {
     cwd: options.gitRoot,
@@ -124,10 +125,35 @@ export const addOvnfsWorktree = async (
   }
 
   try {
-    await executeFile("git", ["checkout", "-qb", options.branch], {
-      cwd: checkoutPath,
-      timeoutMs: OVNFS_TIMEOUT_MS,
-    });
+    if (parentCheckout && startPoint) {
+      // The forked checkout may not contain the start point (e.g. an unmerged upstream branch of the parent repo).
+      const known = await executeFile("git", ["rev-parse", "--verify", "--quiet", `${startPoint}^{commit}`], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      }).then(
+        () => true,
+        () => false,
+      );
+      if (known) {
+        await executeFile("git", ["checkout", "-qb", options.branch, startPoint], {
+          cwd: checkoutPath,
+          timeoutMs: OVNFS_TIMEOUT_MS,
+        });
+      } else {
+        // A bare sha may be refused by an upload-pack that does not allow unadvertised wants;
+        // HEAD of the parent repo is the fallback ref that usually contains the start point.
+        await fetchCommitFromGitRoot(checkoutPath, options.gitRoot, startPoint, [startPoint, "HEAD"]);
+        await executeFile("git", ["checkout", "-qb", options.branch, startPoint], {
+          cwd: checkoutPath,
+          timeoutMs: OVNFS_TIMEOUT_MS,
+        });
+      }
+    } else {
+      await executeFile("git", ["checkout", "-qb", options.branch], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      });
+    }
     return { path: checkoutPath, checkoutName: options.checkoutName };
   } catch (error) {
     try {
@@ -140,6 +166,36 @@ export const addOvnfsWorktree = async (
 };
 
 /**
+ * Make `commit` available in an ovnfs checkout, which owns an object store separate from `gitRoot`.
+ * Tries each fetch spec in order (ref names are always advertised; a bare sha may be refused by
+ * upload-pack) and verifies the commit actually arrived before returning. Throws when none did.
+ */
+export const fetchCommitFromGitRoot = async (
+  checkoutPath: string,
+  gitRoot: string,
+  commit: string,
+  candidates: readonly string[],
+): Promise<void> => {
+  let lastError: unknown;
+  for (const spec of new Set(candidates)) {
+    try {
+      await executeFile("git", ["fetch", "--no-tags", gitRoot, spec], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      });
+      await executeFile("git", ["cat-file", "-e", `${commit}^{commit}`], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      });
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw new Error(`Could not fetch commit ${commit} from ${gitRoot} into ${checkoutPath}`, { cause: lastError });
+};
+
+/**
  * Preserve commits made inside an ovnfs checkout on `branch` back into `gitRoot`
  * when tearing down the checkout with `deleteBranch = false`.
  */
@@ -148,6 +204,7 @@ export const preserveOvnfsBranch = async (
   checkoutPath: string,
   branch: string,
   baseRef?: string,
+  opts: { force?: boolean } = {},
 ): Promise<void> => {
   if (!fs.existsSync(path.join(checkoutPath, ".git"))) return;
   const head = await executeFile("git", ["rev-parse", "HEAD"], {
@@ -157,7 +214,12 @@ export const preserveOvnfsBranch = async (
   if (!head || (baseRef && head === baseRef)) return;
   await executeFile(
     "git",
-    ["fetch", "--no-tags", checkoutPath, `refs/heads/${branch}:refs/heads/${branch}`],
+    [
+      "fetch",
+      "--no-tags",
+      checkoutPath,
+      `${opts.force ? "+" : ""}refs/heads/${branch}:refs/heads/${branch}`,
+    ],
     { cwd: gitRoot, timeoutMs: OVNFS_TIMEOUT_MS },
   );
 };

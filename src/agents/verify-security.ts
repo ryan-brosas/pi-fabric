@@ -469,7 +469,7 @@ export async function executeVerifyProcess(
               cwd,
               writePolicy: {
                 readOnly: false,
-                writableRoots: [cwd],
+                writableRoots: [path.resolve(cwd)],
                 shell: "unconfined",
                 deniedReadRoots: [...(options.deniedReadRoots ?? defaultDeniedVerifyReadRoots())],
               },
