@@ -345,6 +345,15 @@ interface FabricCodingPipelineConfig {
   verifyAfterMerge?: boolean;
 }
 
+interface FabricFactoryConfig {
+  maxConsecutiveFailures?: number;
+  maxWindowSpendUsd?: number;
+  spendWindowMs?: number;
+  maxTriggersPerWindow?: number;
+  triggerWindowMs?: number;
+  cooldownMs?: number;
+}
+
 export interface FabricAgentConfig {
   enabled: boolean;
   runner: FabricAgentRunner;
@@ -414,6 +423,8 @@ export interface FabricAgentConfig {
   osSandbox?: "off" | "auto" | "bwrap" | "sandbox-exec";
   /** Absolute paths or file: URLs of ES modules preloaded to register custom runners. */
   runnerModules?: string[];
+  /** Global-only circuit breaker and rate-limit settings for autonomous factory triggers. */
+  factory?: FabricFactoryConfig;
 }
 
 export interface FabricToolCaptureConfig {
@@ -761,6 +772,14 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     sessionExport: true,
     sessionExportDir: "",
     modelAdmission: "strict",
+    factory: {
+      maxConsecutiveFailures: 5,
+      maxWindowSpendUsd: 25,
+      spendWindowMs: 3_600_000,
+      maxTriggersPerWindow: 60,
+      triggerWindowMs: 3_600_000,
+      cooldownMs: 900_000,
+    },
   },
   jev: { ...DEFAULT_JEV_CONFIG, credentialCommand: [] },
   components: [],
@@ -1679,6 +1698,18 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         ? { osSandbox: agents.osSandbox }
         : {}),
       ...(runnerModules ? { runnerModules } : {}),
+      factory: (() => {
+        const raw = objectValue(agents.factory);
+        const defaults = DEFAULT_FABRIC_CONFIG.agents.factory!;
+        return {
+          maxConsecutiveFailures: boundedInteger(raw.maxConsecutiveFailures, defaults.maxConsecutiveFailures!, 0, 1_000),
+          maxWindowSpendUsd: boundedFloat(raw.maxWindowSpendUsd, defaults.maxWindowSpendUsd!, 0, 100_000),
+          spendWindowMs: boundedInteger(raw.spendWindowMs, defaults.spendWindowMs!, 60_000, 604_800_000),
+          maxTriggersPerWindow: boundedInteger(raw.maxTriggersPerWindow, defaults.maxTriggersPerWindow!, 0, 10_000),
+          triggerWindowMs: boundedInteger(raw.triggerWindowMs, defaults.triggerWindowMs!, 10_000, 86_400_000),
+          cooldownMs: boundedInteger(raw.cooldownMs, defaults.cooldownMs!, 1_000, 86_400_000),
+        };
+      })(),
     },
     jev: normalizeJevConfig(input.jev),
     components: configuredComponents.map((entry) => structuredClone(entry)),
@@ -2165,12 +2196,14 @@ const resolveFabricConfig = (
       if (
         Object.hasOwn(agents, "launchWrapper") ||
         Object.hasOwn(agents, "runnerModules") ||
-        Object.hasOwn(agents, "osSandbox")
+        Object.hasOwn(agents, "osSandbox") ||
+        Object.hasOwn(agents, "factory")
       ) {
         const {
           launchWrapper: _ignoredWrapper,
           runnerModules: _ignoredModules,
           osSandbox: _ignoredSandbox,
+          factory: _ignoredFactory,
           ...restAgents
         } = agents;
         nextAgents = restAgents;
@@ -2305,6 +2338,9 @@ export const saveFabricConfig = (
   }
   if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "osSandbox")) {
     throw new Error("agents.osSandbox can only be set in global Fabric configuration");
+  }
+  if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "factory")) {
+    throw new Error("agents.factory can only be set in global Fabric configuration");
   }
   if (scope === "project") {
     const partialCodingPipeline = objectValue(objectValue(partial.agents).codingPipeline);

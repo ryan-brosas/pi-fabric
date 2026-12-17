@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "e4aeb0a0947797978c55442ef4857487b4f958ff1d6340d502f0ce5e59d8c592",
+    "proofs/daemon.ts": "fd549911841d471fca2a3c6d4a4d60113162eed518bce1e35fc5cb5d51d1d3e1",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "d8dee27db20168b67d1d5d20ad28ce56d5ea2ae348c587a99697bbb904b4939a",
     "src/verified/generated/prompt-guidance.js": "f5765ca10ccd313937478ddaa53bf9a3e02d67c1d3324f1e7d8ad638500f8965",
     "src/verified/generated/prompt-guidance.d.ts": "892f1ab25e27538c688759b3c3f8fce2f11c9aa7c707824a678a48f7b57083c3",
-    "src/verified/generated/daemon.js": "8e9edcda611e85d3b6151f626601a9c2fb0736fab81664899f929c0990e3b8b1",
-    "src/verified/generated/daemon.d.ts": "d84b7c371d6c6e38f2d00315d439e16b98d649e26030ad46120eaac8d5cb8013"
+    "src/verified/generated/daemon.js": "72f148d4e652e8c78feec5f41e6e84a82fb5fd923cac582574f3764d0e659749",
+    "src/verified/generated/daemon.d.ts": "279ce45a78bfb1213cf32a0917a0e5ebc71132ea244a0e5146cc00d8fab2e525"
   },
   "claims": {
     "policy": [
@@ -222,7 +222,16 @@
       "daemonMergeQueueDecision: merge_ready_requires_post_verify: MergeReady, AutoCommitThenMerge, and DryRunOk require post-merge verify to be unrequired or passed",
       "daemonMergeQueueDecision: merge_dry_run_safe: clean or autoCommit dryRun without divergence/conflicts/post-verify failure returns DryRunOk even on dirty parent",
       "daemonMergeQueueDecision: merge_dirty_parent_parks: uncommitted tracked edits in parent always yield ParkParentDirty before merging",
-      "daemonMergeQueueDecision: merge_clean_ready: clean non-conflicting state yields AutoCommitThenMerge iff worktreeDirty else MergeReady"
+      "daemonMergeQueueDecision: merge_clean_ready: clean non-conflicting state yields AutoCommitThenMerge iff worktreeDirty else MergeReady",
+      "daemonCircuitBreakerDecision: cb_open_before_cooldown_denies: open breaker before cooldown elapses always yields DenyOpen",
+      "daemonCircuitBreakerDecision: cb_spend_never_allows_or_probes: exceeded rolling spend never yields Allow or AllowHalfOpenProbe",
+      "daemonCircuitBreakerDecision: cb_spend_trips_limit: exceeded rolling spend when not open-before-cooldown always yields TripSpendLimit",
+      "daemonCircuitBreakerDecision: cb_closed_failure_limit_trips: closed breaker within spend limit at or above positive failure threshold yields TripFailureLimit",
+      "daemonCircuitBreakerDecision: cb_rate_limit_trips: healthy failure/spend state at or above positive trigger rate limit yields TripRateLimit",
+      "daemonCircuitBreakerDecision: cb_half_open_probes_when_healthy: open breaker after cooldown within spend and rate limits yields AllowHalfOpenProbe",
+      "daemonCircuitBreakerDecision: cb_closed_healthy_allows: closed breaker within spend, failure, and rate limits yields Allow",
+      "daemonCircuitBreakerDecision: cb_allow_requires_closed_and_healthy: Allow requires closed breaker and all limits healthy or disabled",
+      "daemonCircuitBreakerDecision: cb_probe_requires_open_cooldown_and_healthy: AllowHalfOpenProbe requires open breaker after cooldown with spend and rate limits healthy"
     ]
   }
 }

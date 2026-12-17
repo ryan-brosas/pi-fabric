@@ -2,6 +2,7 @@ import { bit } from "./machine.js";
 import {
   daemonApprovalStep as approvalMachine,
   daemonAuthGate as authMachine,
+  daemonCircuitBreakerDecision as circuitBreakerMachine,
   daemonEligibility as eligibilityMachine,
   daemonExtensionBridge as extensionBridgeMachine,
   daemonFactoryJobStep as factoryJobMachine,
@@ -46,6 +47,14 @@ const VERIFIED_MERGE_QUEUE_ACTIONS = [
   "DryRunOk",
   "ParkPostMergeVerifyFailed",
 ] as const;
+const VERIFIED_CIRCUIT_BREAKER_ACTIONS = [
+  "Allow",
+  "DenyOpen",
+  "TripFailureLimit",
+  "TripSpendLimit",
+  "TripRateLimit",
+  "AllowHalfOpenProbe",
+] as const;
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
@@ -60,6 +69,7 @@ type VerifiedFactoryJobAction = (typeof VERIFIED_FACTORY_JOB_ACTIONS)[number];
 export type VerifiedVerifyGatePhase = (typeof VERIFIED_VERIFY_GATE_PHASES)[number];
 type VerifiedVerifyGateAction = (typeof VERIFIED_VERIFY_GATE_ACTIONS)[number];
 type VerifiedMergeQueueAction = (typeof VERIFIED_MERGE_QUEUE_ACTIONS)[number];
+type VerifiedCircuitBreakerAction = (typeof VERIFIED_CIRCUIT_BREAKER_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -480,5 +490,41 @@ export function decideDaemonMergeQueue(input: VerifiedMergeQueueInput): Verified
   }).scalars;
   return {
     action: nameOf(VERIFIED_MERGE_QUEUE_ACTIONS, out["out.action"], "merge queue action"),
+  };
+}
+
+interface VerifiedCircuitBreakerInput {
+  isOpen: boolean;
+  cooldownElapsed: boolean;
+  consecutiveFailures: number;
+  maxConsecutiveFailures: number;
+  windowSpendExceeded: boolean;
+  windowTriggers: number;
+  maxTriggersPerWindow: number;
+}
+
+interface VerifiedCircuitBreakerDecision {
+  action: VerifiedCircuitBreakerAction;
+}
+
+/** Authoritative compiled factory circuit breaker admission decision. */
+export function decideDaemonCircuitBreaker(
+  input: VerifiedCircuitBreakerInput,
+): VerifiedCircuitBreakerDecision {
+  const out = circuitBreakerMachine.step({}, circuitBreakerMachine.init({}), {
+    isOpen: bit(input.isOpen),
+    cooldownElapsed: bit(input.cooldownElapsed),
+    consecutiveFailures: safeNat(input.consecutiveFailures, "consecutiveFailures"),
+    maxConsecutiveFailures: safeNat(input.maxConsecutiveFailures, "maxConsecutiveFailures"),
+    windowSpendExceeded: bit(input.windowSpendExceeded),
+    windowTriggers: safeNat(input.windowTriggers, "windowTriggers"),
+    maxTriggersPerWindow: safeNat(input.maxTriggersPerWindow, "maxTriggersPerWindow"),
+  }).scalars;
+  return {
+    action: nameOf(
+      VERIFIED_CIRCUIT_BREAKER_ACTIONS,
+      out["out.action"],
+      "circuit breaker action",
+    ),
   };
 }

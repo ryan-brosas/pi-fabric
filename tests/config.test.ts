@@ -1229,3 +1229,167 @@ describe("codingPipeline verify security config and trust boundaries", () => {
     expect(explicitOptOut?.verifyAfterMerge).toBe(false);
   });
 });
+
+describe("agents.factory circuit breaker config and trust boundaries", () => {
+  it("provides default factory breaker limits and clamps bounds", () => {
+    expect(DEFAULT_FABRIC_CONFIG.agents.factory).toEqual({
+      maxConsecutiveFailures: 5,
+      maxWindowSpendUsd: 25,
+      spendWindowMs: 3_600_000,
+      maxTriggersPerWindow: 60,
+      triggerWindowMs: 3_600_000,
+      cooldownMs: 900_000,
+    });
+    expect(normalizeFabricConfig({}).agents.factory).toEqual(DEFAULT_FABRIC_CONFIG.agents.factory);
+
+    const normalized = normalizeFabricConfig({
+      agents: {
+        factory: {
+          maxConsecutiveFailures: 12.9,
+          maxWindowSpendUsd: 42.5,
+          spendWindowMs: 120_000.8,
+          maxTriggersPerWindow: 0,
+          triggerWindowMs: 30_000,
+          cooldownMs: 5_000,
+        },
+      },
+    });
+    expect(normalized.agents.factory).toEqual({
+      maxConsecutiveFailures: 12,
+      maxWindowSpendUsd: 42.5,
+      spendWindowMs: 120_000,
+      maxTriggersPerWindow: 0,
+      triggerWindowMs: 30_000,
+      cooldownMs: 5_000,
+    });
+
+    const lowClamped = normalizeFabricConfig({
+      agents: {
+        factory: {
+          maxConsecutiveFailures: -3,
+          maxWindowSpendUsd: -10,
+          spendWindowMs: 1_000,
+          maxTriggersPerWindow: -1,
+          triggerWindowMs: 500,
+          cooldownMs: 100,
+        },
+      },
+    });
+    expect(lowClamped.agents.factory).toEqual({
+      maxConsecutiveFailures: 0,
+      maxWindowSpendUsd: 0,
+      spendWindowMs: 60_000,
+      maxTriggersPerWindow: 0,
+      triggerWindowMs: 10_000,
+      cooldownMs: 1_000,
+    });
+
+    const highClamped = normalizeFabricConfig({
+      agents: {
+        factory: {
+          maxConsecutiveFailures: 9_999,
+          maxWindowSpendUsd: 999_999,
+          spendWindowMs: 999_999_999,
+          maxTriggersPerWindow: 99_999,
+          triggerWindowMs: 999_999_999,
+          cooldownMs: 999_999_999,
+        },
+      },
+    });
+    expect(highClamped.agents.factory).toEqual({
+      maxConsecutiveFailures: 1_000,
+      maxWindowSpendUsd: 100_000,
+      spendWindowMs: 604_800_000,
+      maxTriggersPerWindow: 10_000,
+      triggerWindowMs: 86_400_000,
+      cooldownMs: 86_400_000,
+    });
+
+    const nonFinite = normalizeFabricConfig({
+      agents: {
+        factory: {
+          maxConsecutiveFailures: Number.NaN,
+          maxWindowSpendUsd: Number.POSITIVE_INFINITY,
+          spendWindowMs: "1h",
+          maxTriggersPerWindow: null,
+          triggerWindowMs: Number.NaN,
+          cooldownMs: "5m",
+        },
+      },
+    });
+    expect(nonFinite.agents.factory).toEqual(DEFAULT_FABRIC_CONFIG.agents.factory);
+  });
+
+  it("strips agents.factory from project config on load and rejects project saves", () => {
+    const root = temporaryDirectory();
+    const cwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          factory: {
+            maxConsecutiveFailures: 3,
+            maxWindowSpendUsd: 10,
+            cooldownMs: 60_000,
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({
+        agents: {
+          maxConcurrent: 2,
+          factory: {
+            maxConsecutiveFailures: 0,
+            maxWindowSpendUsd: 99_999,
+            cooldownMs: 1_000,
+          },
+          codingPipeline: {
+            maxFixRounds: 1,
+          },
+        },
+      }),
+    );
+
+    const loaded = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(loaded.agents.maxConcurrent).toBe(2);
+    expect(loaded.agents.codingPipeline).toEqual({ maxFixRounds: 1 });
+    expect(loaded.agents.factory).toEqual({
+      ...DEFAULT_FABRIC_CONFIG.agents.factory,
+      maxConsecutiveFailures: 3,
+      maxWindowSpendUsd: 10,
+      cooldownMs: 60_000,
+    });
+
+    expect(() =>
+      saveFabricConfig(
+        { cwd, agentDir, projectTrusted: true, scope: "project" },
+        { agents: { factory: { maxWindowSpendUsd: 500 } } },
+      ),
+    ).toThrow("agents.factory can only be set in global Fabric configuration");
+
+    expect(() =>
+      saveFabricConfig(
+        { cwd, agentDir, projectTrusted: true },
+        { agents: { factory: { maxConsecutiveFailures: 0 } } },
+      ),
+    ).toThrow("agents.factory can only be set in global Fabric configuration");
+
+    const globalSave = saveFabricConfig(
+      { cwd, agentDir, projectTrusted: true, scope: "global" },
+      { agents: { factory: { maxConsecutiveFailures: 7, maxWindowSpendUsd: 50 } } },
+    );
+    expect(globalSave.scope).toBe("global");
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.factory).toEqual({
+      ...DEFAULT_FABRIC_CONFIG.agents.factory,
+      maxConsecutiveFailures: 7,
+      maxWindowSpendUsd: 50,
+      cooldownMs: 60_000,
+    });
+  });
+});

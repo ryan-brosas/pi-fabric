@@ -229,3 +229,18 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const daemonCircuitBreakerDecision = /* @__PURE__ */ (() => {
+// Generated from the machine daemon circuit breaker. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"out.action": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"isOpen": $n(input["isOpen"], "input isOpen"), "cooldownElapsed": $n(input["cooldownElapsed"], "input cooldownElapsed"), "consecutiveFailures": $n(input["consecutiveFailures"], "input consecutiveFailures"), "maxConsecutiveFailures": $n(input["maxConsecutiveFailures"], "input maxConsecutiveFailures"), "windowSpendExceeded": $n(input["windowSpendExceeded"], "input windowSpendExceeded"), "windowTriggers": $n(input["windowTriggers"], "input windowTriggers"), "maxTriggersPerWindow": $n(input["maxTriggersPerWindow"], "input maxTriggersPerWindow")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!((env["isOpen"] <= 1) && (env["cooldownElapsed"] <= 1) && (env["windowSpendExceeded"] <= 1))) throw new RangeError("daemon circuit breaker: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.action": (((env["isOpen"] === 1) && (!(env["cooldownElapsed"] === 1))) ? 1 : ((env["windowSpendExceeded"] === 1) ? 3 : (((!(env["isOpen"] === 1)) && (0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= env["consecutiveFailures"])) ? 2 : (((0 < env["maxTriggersPerWindow"]) && (env["maxTriggersPerWindow"] <= env["windowTriggers"])) ? 4 : (((env["isOpen"] === 1) && (env["cooldownElapsed"] === 1)) ? 5 : 0)))))};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();

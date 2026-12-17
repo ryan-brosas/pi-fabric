@@ -46,6 +46,14 @@ export const MERGE_QUEUE_ACTIONS = [
   "DryRunOk",
   "ParkPostMergeVerifyFailed",
 ] as const;
+export const CIRCUIT_BREAKER_ACTIONS = [
+  "Allow",
+  "DenyOpen",
+  "TripFailureLimit",
+  "TripSpendLimit",
+  "TripRateLimit",
+  "AllowHalfOpenProbe",
+] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -70,6 +78,14 @@ const [
   MQ_DRY_RUN_OK,
   MQ_PARK_POST_MERGE_VERIFY_FAILED,
 ] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const [
+  CB_ALLOW,
+  CB_DENY_OPEN,
+  CB_TRIP_FAILURE_LIMIT,
+  CB_TRIP_SPEND_LIMIT,
+  CB_TRIP_RATE_LIMIT,
+  CB_ALLOW_HALF_OPEN_PROBE,
+] = [0, 1, 2, 3, 4, 5];
 
 export type DaemonBug =
   // Eligibility
@@ -138,7 +154,12 @@ export type DaemonBug =
   | "merge ignores dirty parent"
   | "merge ignores conflicts"
   | "merge commits without autoCommit"
-  | "merge ignores failed post-merge verify";
+  | "merge ignores failed post-merge verify"
+  // Circuit breaker decision
+  | "breaker allows trigger over rolling spend limit"
+  | "breaker allows trigger while open before cooldown"
+  | "breaker ignores consecutive failure threshold"
+  | "breaker ignores rate limit";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -793,6 +814,66 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
                     ),
                   ),
                 ),
+              ),
+            ),
+          ),
+        ),
+      );
+      return { action };
+    });
+
+  // 11. Daemon factory circuit breaker admission decision.
+  const circuitBreaker = fun("daemon circuit breaker")
+    .inputs({
+      isOpen: bool,
+      cooldownElapsed: bool,
+      consecutiveFailures: nat,
+      maxConsecutiveFailures: nat,
+      windowSpendExceeded: bool,
+      windowTriggers: nat,
+      maxTriggersPerWindow: nat,
+    })
+    .returns((e) => {
+      const denyOpen =
+        bug === "breaker allows trigger while open before cooldown"
+          ? e.isOpen.and(e.isOpen.not())
+          : e.isOpen.and(e.cooldownElapsed.not());
+      const tripSpend =
+        bug === "breaker allows trigger over rolling spend limit"
+          ? e.windowSpendExceeded.and(e.windowSpendExceeded.not())
+          : e.windowSpendExceeded;
+      const tripFailure =
+        bug === "breaker ignores consecutive failure threshold"
+          ? e.isOpen.and(e.isOpen.not())
+          : all(
+              e.isOpen.not(),
+              e.maxConsecutiveFailures.gt(0),
+              e.consecutiveFailures.atLeast(e.maxConsecutiveFailures),
+            );
+      const tripRate =
+        bug === "breaker ignores rate limit"
+          ? e.isOpen.and(e.isOpen.not())
+          : all(
+              e.maxTriggersPerWindow.gt(0),
+              e.windowTriggers.atLeast(e.maxTriggersPerWindow),
+            );
+
+      const action = when(
+        denyOpen,
+        CB_DENY_OPEN,
+        when(
+          tripSpend,
+          CB_TRIP_SPEND_LIMIT,
+          when(
+            tripFailure,
+            CB_TRIP_FAILURE_LIMIT,
+            when(
+              tripRate,
+              CB_TRIP_RATE_LIMIT,
+              when(
+                e.isOpen.and(e.cooldownElapsed),
+                CB_ALLOW_HALF_OPEN_PROBE,
+                CB_ALLOW,
               ),
             ),
           ),
@@ -1707,6 +1788,101 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonCircuitBreakerDecision",
+      fun: circuitBreaker,
+      decisions: [
+        circuitBreaker.law(
+          "cb_open_before_cooldown_denies: open breaker before cooldown elapses always yields DenyOpen",
+          (e) => all(e.isOpen, e.cooldownElapsed.not()),
+          (o) => o.action.eq(CB_DENY_OPEN),
+        ),
+        circuitBreaker.law(
+          "cb_spend_never_allows_or_probes: exceeded rolling spend never yields Allow or AllowHalfOpenProbe",
+          (e) => e.windowSpendExceeded,
+          (o) => o.action.ne(CB_ALLOW).and(o.action.ne(CB_ALLOW_HALF_OPEN_PROBE)),
+        ),
+        circuitBreaker.law(
+          "cb_spend_trips_limit: exceeded rolling spend when not open-before-cooldown always yields TripSpendLimit",
+          (e) => all(e.isOpen.not().or(e.cooldownElapsed), e.windowSpendExceeded),
+          (o) => o.action.eq(CB_TRIP_SPEND_LIMIT),
+        ),
+        circuitBreaker.law(
+          "cb_closed_failure_limit_trips: closed breaker within spend limit at or above positive failure threshold yields TripFailureLimit",
+          (e) =>
+            all(
+              e.isOpen.not(),
+              e.windowSpendExceeded.not(),
+              e.maxConsecutiveFailures.gt(0),
+              e.consecutiveFailures.atLeast(e.maxConsecutiveFailures),
+            ),
+          (o) => o.action.eq(CB_TRIP_FAILURE_LIMIT),
+        ),
+        circuitBreaker.law(
+          "cb_rate_limit_trips: healthy failure/spend state at or above positive trigger rate limit yields TripRateLimit",
+          (e) =>
+            all(
+              e.isOpen.not().or(e.cooldownElapsed),
+              e.windowSpendExceeded.not(),
+              e.isOpen.or(
+                e.maxConsecutiveFailures.eq(0),
+                e.consecutiveFailures.lt(e.maxConsecutiveFailures),
+              ),
+              e.maxTriggersPerWindow.gt(0),
+              e.windowTriggers.atLeast(e.maxTriggersPerWindow),
+            ),
+          (o) => o.action.eq(CB_TRIP_RATE_LIMIT),
+        ),
+        circuitBreaker.law(
+          "cb_half_open_probes_when_healthy: open breaker after cooldown within spend and rate limits yields AllowHalfOpenProbe",
+          (e) =>
+            all(
+              e.isOpen,
+              e.cooldownElapsed,
+              e.windowSpendExceeded.not(),
+              e.maxTriggersPerWindow.eq(0).or(e.windowTriggers.lt(e.maxTriggersPerWindow)),
+            ),
+          (o) => o.action.eq(CB_ALLOW_HALF_OPEN_PROBE),
+        ),
+        circuitBreaker.law(
+          "cb_closed_healthy_allows: closed breaker within spend, failure, and rate limits yields Allow",
+          (e) =>
+            all(
+              e.isOpen.not(),
+              e.windowSpendExceeded.not(),
+              e.maxConsecutiveFailures.eq(0).or(e.consecutiveFailures.lt(e.maxConsecutiveFailures)),
+              e.maxTriggersPerWindow.eq(0).or(e.windowTriggers.lt(e.maxTriggersPerWindow)),
+            ),
+          (o) => o.action.eq(CB_ALLOW),
+        ),
+        circuitBreaker.law(
+          "cb_allow_requires_closed_and_healthy: Allow requires closed breaker and all limits healthy or disabled",
+          () => [],
+          (o, e) =>
+            o.action.eq(CB_ALLOW).implies(
+              all(
+                e.isOpen.not(),
+                e.windowSpendExceeded.not(),
+                e.maxConsecutiveFailures.eq(0).or(e.consecutiveFailures.lt(e.maxConsecutiveFailures)),
+                e.maxTriggersPerWindow.eq(0).or(e.windowTriggers.lt(e.maxTriggersPerWindow)),
+              ),
+            ),
+        ),
+        circuitBreaker.law(
+          "cb_probe_requires_open_cooldown_and_healthy: AllowHalfOpenProbe requires open breaker after cooldown with spend and rate limits healthy",
+          () => [],
+          (o, e) =>
+            o.action.eq(CB_ALLOW_HALF_OPEN_PROBE).implies(
+              all(
+                e.isOpen,
+                e.cooldownElapsed,
+                e.windowSpendExceeded.not(),
+                e.maxTriggersPerWindow.eq(0).or(e.windowTriggers.lt(e.maxTriggersPerWindow)),
+              ),
+            ),
+        ),
+      ],
+    },
   ];
 };
 
@@ -1768,4 +1944,8 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "merge ignores conflicts",
   "merge commits without autoCommit",
   "merge ignores failed post-merge verify",
+  "breaker allows trigger over rolling spend limit",
+  "breaker allows trigger while open before cooldown",
+  "breaker ignores consecutive failure threshold",
+  "breaker ignores rate limit",
 ];
