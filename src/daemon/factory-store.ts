@@ -5,11 +5,15 @@ import type { DatabaseSync } from "node:sqlite";
 import { budgetAdmits } from "../verified/budget.js";
 import {
   decideDaemonCircuitBreaker,
+  decideDaemonFactoryCascadeRetry,
   decideDaemonFactoryDag,
+  stepDaemonCircuitBreaker,
   stepDaemonFactoryJob,
+  type VerifiedBreakerOutcome,
   type VerifiedFactoryJobState,
 } from "../verified/daemon.js";
 import { nextCronAt, validateCron } from "./cron.js";
+import { MAX_STORED_FACTORY_EVENTS, matchFactoryTopic } from "./factory-events.js";
 import type {
   DaemonFactoryActor,
   DaemonFactoryActorDefinition,
@@ -18,7 +22,10 @@ import type {
   DaemonFactoryBreakerState,
   DaemonFactoryDependencyFailurePolicy,
   DaemonFactoryEnqueueParams,
+  DaemonFactoryEvent,
+  DaemonFactoryEventsFilter,
   DaemonFactoryJob,
+  DaemonFactoryJobCheckpoint,
   DaemonFactoryJobKind,
   DaemonFactoryJobsFilter,
   DaemonFactoryJobStatus,
@@ -49,6 +56,39 @@ interface BreakerTrippedEvent {
   openUntil?: number;
 }
 
+/** A breaker that left Open/HalfOpen and is Closed again. */
+export interface BreakerRecoveredEvent {
+  scopeKey: string;
+  previousState: "open" | "half_open";
+}
+
+export interface FactoryEventInput {
+  topic: string;
+  source: string;
+  scopeKey?: string;
+  jobId?: string;
+  conversationId?: string;
+  cwd?: string;
+  originActorId?: string;
+  hopDepth?: number;
+  payload?: Record<string, unknown>;
+}
+
+interface EventRow {
+  seq: number;
+  id: string;
+  topic: string;
+  source: string;
+  scope_key: string | null;
+  job_id: string | null;
+  conversation_id: string | null;
+  cwd: string | null;
+  origin_actor_id: string | null;
+  hop_depth: number;
+  payload_json: string;
+  created_at: number;
+}
+
 interface JobRow {
   id: string;
   pool: string;
@@ -73,6 +113,7 @@ interface JobRow {
   cwd: string;
   cost_usd: number;
   trigger_source: string | null;
+  checkpoint_json?: string | null;
 }
 
 interface ScheduleRow {
@@ -125,6 +166,7 @@ interface ActorRow {
   updated_at: number;
   cursor_offset: number;
   cursor_seq: number | null;
+  factory_cursor_seq?: number | null;
 }
 
 const safeJsonParse = <T>(raw: string | null | undefined, fallback: T): T => {
@@ -247,6 +289,35 @@ const topologicalSortSubgraph = (
   return ordered;
 };
 
+/** Reset ignores the failure cap; any valid value satisfies the kernel's parameter. */
+const DEFAULT_RESET_MAX_FAILURES = 0;
+
+const checkpointFromJson = (raw: string): { checkpoint: DaemonFactoryJobCheckpoint } | undefined => {
+  const parsed = safeJsonParse<DaemonFactoryJobCheckpoint | null>(raw, null);
+  return parsed && typeof parsed === "object" ? { checkpoint: parsed } : undefined;
+};
+
+const rowToEvent = (row: EventRow): DaemonFactoryEvent => ({
+  seq: row.seq,
+  id: row.id,
+  topic: row.topic,
+  source: row.source,
+  ...(row.scope_key ? { scopeKey: row.scope_key } : {}),
+  ...(row.job_id ? { jobId: row.job_id } : {}),
+  ...(row.conversation_id ? { conversationId: row.conversation_id } : {}),
+  ...(row.cwd ? { cwd: row.cwd } : {}),
+  ...(row.origin_actor_id ? { originActorId: row.origin_actor_id } : {}),
+  ...(row.hop_depth > 0 ? { hopDepth: row.hop_depth } : {}),
+  payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
+  createdAt: row.created_at,
+});
+
+type BreakerDbState = "closed" | "half_open" | "open";
+const breakerPhaseOf = (state: string): "Closed" | "HalfOpen" | "Open" =>
+  state === "open" ? "Open" : state === "half_open" ? "HalfOpen" : "Closed";
+const breakerStateOf = (phase: "Closed" | "HalfOpen" | "Open"): BreakerDbState =>
+  phase === "Open" ? "open" : phase === "HalfOpen" ? "half_open" : "closed";
+
 const rowToJob = (row: JobRow, dependsOn?: string[]): DaemonFactoryJob => {
   const onDependencyFailure = normalizeDepPolicy(row.on_dep_failure);
   return {
@@ -274,6 +345,7 @@ const rowToJob = (row: JobRow, dependsOn?: string[]): DaemonFactoryJob => {
     cwd: row.cwd,
     ...(typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd > 0 ? { costUsd: row.cost_usd } : {}),
     ...(row.trigger_source ? { triggerSource: row.trigger_source } : {}),
+    ...(row.checkpoint_json ? checkpointFromJson(row.checkpoint_json) : {}),
   };
 };
 
@@ -332,6 +404,7 @@ const rowToActor = (row: ActorRow): DaemonFactoryActor => ({
   updatedAt: row.updated_at,
   cursorOffset: row.cursor_offset,
   ...(row.cursor_seq !== null ? { cursorSeq: row.cursor_seq } : {}),
+  factoryCursorSeq: Number(row.factory_cursor_seq ?? 0),
 });
 
 const normalizePayload = (params: DaemonFactoryEnqueueParams): Record<string, unknown> => {
@@ -413,7 +486,8 @@ export class DaemonFactoryStore {
         cwd TEXT NOT NULL,
         cost_usd REAL NOT NULL DEFAULT 0,
         trigger_source TEXT,
-        job_seq INTEGER NOT NULL DEFAULT 0
+        job_seq INTEGER NOT NULL DEFAULT 0,
+        checkpoint_json TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_jobs_idem
         ON factory_jobs(idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -464,7 +538,8 @@ export class DaemonFactoryStore {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         cursor_offset INTEGER NOT NULL DEFAULT 0,
-        cursor_seq INTEGER
+        cursor_seq INTEGER,
+        factory_cursor_seq INTEGER NOT NULL DEFAULT 0
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_actors_cwd_name
         ON factory_actors(cwd, name);
@@ -483,6 +558,21 @@ export class DaemonFactoryStore {
         reset_seq INTEGER,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS factory_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        source TEXT NOT NULL,
+        scope_key TEXT,
+        job_id TEXT,
+        conversation_id TEXT,
+        cwd TEXT,
+        origin_actor_id TEXT,
+        hop_depth INTEGER NOT NULL DEFAULT 0,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_factory_events_topic ON factory_events(topic, seq);
       CREATE TABLE IF NOT EXISTS factory_meta (
         key TEXT PRIMARY KEY,
         value_int INTEGER NOT NULL DEFAULT 0
@@ -505,6 +595,15 @@ export class DaemonFactoryStore {
     }
     if (!jobColumns.has("on_dep_failure")) {
       db.exec("ALTER TABLE factory_jobs ADD COLUMN on_dep_failure TEXT");
+    }
+    if (!jobColumns.has("checkpoint_json")) {
+      db.exec("ALTER TABLE factory_jobs ADD COLUMN checkpoint_json TEXT");
+    }
+    const actorColumns = new Set(
+      (db.prepare("PRAGMA table_info(factory_actors)").all() as Array<{ name: string }>).map((r) => r.name),
+    );
+    if (!actorColumns.has("factory_cursor_seq")) {
+      db.exec("ALTER TABLE factory_actors ADD COLUMN factory_cursor_seq INTEGER NOT NULL DEFAULT 0");
     }
     db.exec("UPDATE factory_jobs SET job_seq = rowid WHERE job_seq = 0");
     db.exec("CREATE INDEX IF NOT EXISTS idx_factory_jobs_trigger_time ON factory_jobs(trigger_source, created_at)");
@@ -838,7 +937,7 @@ export class DaemonFactoryStore {
       const addCost = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
       this.#db
         .prepare(
-          "UPDATE factory_jobs SET status = ?, result_json = ?, error = NULL, conversation_id = COALESCE(?, conversation_id), cost_usd = cost_usd + ?, finished_at = ?, updated_at = ? WHERE id = ?",
+          "UPDATE factory_jobs SET status = ?, result_json = ?, error = NULL, conversation_id = COALESCE(?, conversation_id), cost_usd = cost_usd + ?, finished_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?",
         )
         .run(step.next.phase, JSON.stringify(result ?? null), conversationId ?? null, addCost, now, now, id);
       const dag = this.#resolveDagDependentsInTx(id, true, now);
@@ -880,7 +979,7 @@ export class DaemonFactoryStore {
       const addCost = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
       this.#db
         .prepare(
-          "UPDATE factory_jobs SET status = ?, attempts = ?, error = ?, next_run_at = ?, cost_usd = cost_usd + ?, finished_at = ?, updated_at = ? WHERE id = ?",
+          "UPDATE factory_jobs SET status = ?, attempts = ?, error = ?, next_run_at = ?, cost_usd = cost_usd + ?, finished_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?",
         )
         .run(step.next.phase, step.next.attempts, error, nextRunAt, addCost, isTerminal ? now : null, now, id);
       const dag = isTerminal ? this.#resolveDagDependentsInTx(id, false, now) : { promoted: [], cascaded: [] };
@@ -888,12 +987,12 @@ export class DaemonFactoryStore {
     });
   }
 
-  requeueDueRetries(now = Date.now()): number {
+  requeueDueRetries(now = Date.now()): DaemonFactoryJob[] {
     return this.#transaction(() => {
       const due = this.#db
         .prepare("SELECT id, status, attempts, max_attempts FROM factory_jobs WHERE status = 'RetryWait' AND next_run_at <= ?")
         .all(now) as unknown as Array<{ id: string; status: string; attempts: number; max_attempts: number }>;
-      let count = 0;
+      const requeued: DaemonFactoryJob[] = [];
       const updateStmt = this.#db.prepare(
         "UPDATE factory_jobs SET status = ?, updated_at = ? WHERE id = ? AND status = 'RetryWait'",
       );
@@ -906,9 +1005,12 @@ export class DaemonFactoryStore {
           { type: "RequeueDue" },
         );
         if (step.next.phase !== "Queued") continue;
-        count += Number(updateStmt.run(step.next.phase, now, row.id).changes ?? 0);
+        if (Number(updateStmt.run(step.next.phase, now, row.id).changes ?? 0) > 0) {
+          const job = this.getJob(row.id);
+          if (job) requeued.push(job);
+        }
       }
-      return count;
+      return requeued;
     });
   }
 
@@ -946,7 +1048,7 @@ export class DaemonFactoryStore {
         nextStatus = decision.action === "PromoteQueued" ? "Queued" : "WaitingDeps";
       }
       const resetStmt = this.#db.prepare(
-        "UPDATE factory_jobs SET status = ?, attempts = 0, error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL, next_run_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE factory_jobs SET status = ?, attempts = 0, error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL, next_run_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?",
       );
       resetStmt.run(nextStatus, now, now, id);
       const retriedRoot = this.getJob(id)!;
@@ -956,23 +1058,21 @@ export class DaemonFactoryStore {
         const orderedIds = this.#collectTopologicalDescendantsInTx(id);
         for (const childId of orderedIds) {
           const child = this.getJob(childId);
-          if (!child || (child.status !== "DeadLetter" && child.status !== "Cancelled")) {
-            continue;
-          }
+          if (!child) continue;
           const { pendingDeps, failedDepId } = this.#inspectJobDepsInTx(childId);
-          const policy = child.onDependencyFailure ?? "fail";
-          const decision = decideDaemonFactoryDag({
-            phase: "WaitingDeps",
+          const decision = decideDaemonFactoryCascadeRetry({
+            cascade: true,
+            childStatus:
+              child.status === "Completed" || child.status === "DeadLetter" || child.status === "Cancelled"
+                ? child.status
+                : "Active",
             pendingDeps,
-            event: "Evaluate",
-            onFailure: policy,
             hasFailedDep: failedDepId !== undefined,
+            onFailure: child.onDependencyFailure ?? "fail",
           });
-          if (decision.action === "CascadeFail") {
-            continue;
-          }
+          if (!decision.requeue) continue;
           const childNextStatus: DaemonFactoryJobStatus =
-            decision.action === "PromoteQueued" ? "Queued" : "WaitingDeps";
+            decision.action === "RequeueQueued" ? "Queued" : "WaitingDeps";
           resetStmt.run(childNextStatus, now, now, childId);
           const updatedChild = this.getJob(childId);
           if (updatedChild) retriedDescendants.push(updatedChild);
@@ -1044,7 +1144,7 @@ export class DaemonFactoryStore {
         }
       }
       this.#db
-        .prepare("UPDATE factory_jobs SET status = 'Cancelled', finished_at = ?, updated_at = ? WHERE id = ?")
+        .prepare("UPDATE factory_jobs SET status = 'Cancelled', finished_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?")
         .run(now, now, id);
       const dag = this.#resolveDagDependentsInTx(id, false, now);
       return { job: this.getJob(id)!, dag };
@@ -1061,8 +1161,16 @@ export class DaemonFactoryStore {
   ): { requeued: number; deadLettered: number; dag: DaemonFactoryDagResolution } {
     return this.#transaction(() => {
       const inflight = this.#db
-        .prepare("SELECT id, status, attempts, max_attempts FROM factory_jobs WHERE status IN ('Claimed', 'Running')")
-        .all() as unknown as Array<{ id: string; status: string; attempts: number; max_attempts: number }>;
+        .prepare(
+          "SELECT id, status, attempts, max_attempts, checkpoint_json FROM factory_jobs WHERE status IN ('Claimed', 'Running')",
+        )
+        .all() as unknown as Array<{
+        id: string;
+        status: string;
+        attempts: number;
+        max_attempts: number;
+        checkpoint_json: string | null;
+      }>;
       let requeued = 0;
       let deadLettered = 0;
       const deadLetteredIds: string[] = [];
@@ -1078,10 +1186,18 @@ export class DaemonFactoryStore {
           { type: "Recover" },
         );
         if (step.next.phase === "RetryWait") {
-          requeued += Number(
+          const changes = Number(
             updateStmt.run("RetryWait", step.next.attempts, now, "Recovered after daemon restart", null, now, row.id)
               .changes ?? 0,
           );
+          requeued += changes;
+          const checkpoint = row.checkpoint_json ? checkpointFromJson(row.checkpoint_json)?.checkpoint : undefined;
+          if (changes > 0 && checkpoint) {
+            // Keep the checkpoint so the retried attempt can resume; recovery is what makes it resumable.
+            this.#db
+              .prepare("UPDATE factory_jobs SET checkpoint_json = ? WHERE id = ?")
+              .run(JSON.stringify({ ...checkpoint, resumable: true, recoveredAt: now }), row.id);
+          }
         } else if (step.next.phase === "DeadLetter") {
           const changes = Number(
             updateStmt.run(
@@ -1097,6 +1213,7 @@ export class DaemonFactoryStore {
           if (changes > 0) {
             deadLettered += changes;
             deadLetteredIds.push(row.id);
+            this.#db.prepare("UPDATE factory_jobs SET checkpoint_json = NULL WHERE id = ?").run(row.id);
           }
         }
       }
@@ -1526,6 +1643,90 @@ export class DaemonFactoryStore {
       .run(offset, seq ?? null, now, id);
   }
 
+  /** Monotonic: a lower or equal seq never moves the cursor back. */
+  updateActorFactoryCursor(actorId: string, seq: number): void {
+    if (!Number.isFinite(seq)) return;
+    this.#db
+      .prepare("UPDATE factory_actors SET factory_cursor_seq = MAX(factory_cursor_seq, ?) WHERE id = ?")
+      .run(Math.trunc(seq), actorId);
+  }
+
+  setActorEnabled(actorId: string, enabled: boolean, now = Date.now()): DaemonFactoryActor | undefined {
+    const res = this.#db
+      .prepare("UPDATE factory_actors SET enabled = ?, updated_at = ? WHERE id = ?")
+      .run(enabled ? 1 : 0, now, actorId);
+    return Number(res.changes ?? 0) > 0 ? this.getActor(actorId) : undefined;
+  }
+
+  /** Writes or clears the crash-resume checkpoint; only while the job is Claimed or Running. */
+  updateJobCheckpoint(jobId: string, checkpoint: DaemonFactoryJobCheckpoint | null): boolean {
+    const res = this.#db
+      .prepare("UPDATE factory_jobs SET checkpoint_json = ? WHERE id = ? AND status IN ('Claimed', 'Running')")
+      .run(checkpoint ? JSON.stringify(checkpoint) : null, jobId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  appendFactoryEvent(
+    input: FactoryEventInput,
+    now = Date.now(),
+    maxStored = MAX_STORED_FACTORY_EVENTS,
+  ): DaemonFactoryEvent {
+    return this.#transaction(() => {
+      const id = `fevt-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      const hopDepth = Math.max(0, Math.trunc(input.hopDepth ?? 0));
+      let payloadJson: string;
+      try {
+        payloadJson = JSON.stringify(input.payload ?? {}) ?? "{}";
+      } catch {
+        payloadJson = JSON.stringify({ error: "unserializable payload" });
+      }
+      const res = this.#db
+        .prepare(
+          `INSERT INTO factory_events (
+            id, topic, source, scope_key, job_id, conversation_id, cwd, origin_actor_id, hop_depth, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.topic,
+          input.source,
+          input.scopeKey ?? null,
+          input.jobId ?? null,
+          input.conversationId ?? null,
+          input.cwd ?? null,
+          input.originActorId ?? null,
+          hopDepth,
+          payloadJson,
+          now,
+        );
+      const seq = Number(res.lastInsertRowid);
+      // seq is gap-free in practice, so this primary-key range delete is a no-op until the cap is exceeded.
+      this.#db.prepare("DELETE FROM factory_events WHERE seq <= ?").run(seq - Math.max(1, Math.trunc(maxStored)));
+      return rowToEvent(this.#db.prepare("SELECT * FROM factory_events WHERE seq = ?").get(seq) as unknown as EventRow);
+    });
+  }
+
+  listFactoryEvents(filter: DaemonFactoryEventsFilter = {}): DaemonFactoryEvent[] {
+    const clauses = ["seq > ?"];
+    const values: Array<string | number> = [Math.max(0, Math.trunc(filter.afterSeq ?? 0))];
+    const pattern = filter.topic?.trim();
+    if (pattern && pattern !== "*") {
+      if (pattern.endsWith("*")) {
+        const prefix = pattern.slice(0, -1);
+        clauses.push("substr(topic, 1, ?) = ?");
+        values.push(prefix.length, prefix);
+      } else {
+        clauses.push("topic = ?");
+        values.push(pattern);
+      }
+    }
+    const limit = Math.max(1, Math.min(Math.trunc(Number.isFinite(filter.limit) ? filter.limit! : 100), 1_000));
+    const rows = this.#db
+      .prepare(`SELECT * FROM factory_events WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
+      .all(...values, limit) as unknown as EventRow[];
+    return rows.map(rowToEvent).filter((event) => !pattern || matchFactoryTopic(pattern, event.topic));
+  }
+
   deleteActor(idOrName: string, cwd?: string): DaemonFactoryActor | undefined {
     const existing = this.getActor(idOrName, cwd);
     if (!existing) return undefined;
@@ -1593,6 +1794,7 @@ export class DaemonFactoryStore {
     reason?: string;
     windowSpendUsd: number;
     windowTriggers: number;
+    step: VerifiedBreakerOutcome;
   } {
     const row = this.#ensureBreakerRow(scopeKey, now);
     const windowSpendUsd = this.sumRollingSpendUsd(scopeKey, policy.spendWindowMs, now);
@@ -1611,6 +1813,17 @@ export class DaemonFactoryStore {
       windowTriggers: Math.max(0, Math.trunc(windowTriggers)),
       maxTriggersPerWindow: Math.max(0, Math.trunc(policy.maxTriggersPerWindow)),
     });
+    // The verified statechart decides the next breaker phase for this admission.
+    const step = stepDaemonCircuitBreaker(
+      Math.max(0, Math.trunc(policy.maxConsecutiveFailures)),
+      { phase: breakerPhaseOf(row.state), consecutiveFailures: Math.max(0, Math.trunc(row.consecutive_failures)) },
+      {
+        type: "Trigger",
+        cooldownElapsed,
+        windowSpendExceeded,
+        rateLimitReached: policy.maxTriggersPerWindow > 0 && windowTriggers >= policy.maxTriggersPerWindow,
+      },
+    );
 
     if (decision.action === "TripSpendLimit") {
       return {
@@ -1618,6 +1831,7 @@ export class DaemonFactoryStore {
         reason: `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`,
         windowSpendUsd,
         windowTriggers,
+        step,
       };
     }
     if (decision.action === "TripFailureLimit") {
@@ -1626,6 +1840,7 @@ export class DaemonFactoryStore {
         reason: `Consecutive failures ${row.consecutive_failures} reached limit ${policy.maxConsecutiveFailures}`,
         windowSpendUsd,
         windowTriggers,
+        step,
       };
     }
     if (decision.action === "TripRateLimit") {
@@ -1634,6 +1849,7 @@ export class DaemonFactoryStore {
         reason: `Trigger count ${windowTriggers} reached rate limit ${policy.maxTriggersPerWindow}`,
         windowSpendUsd,
         windowTriggers,
+        step,
       };
     }
     if (decision.action === "DenyOpen") {
@@ -1642,12 +1858,14 @@ export class DaemonFactoryStore {
         reason: row.tripped_reason ?? "Circuit breaker is open",
         windowSpendUsd,
         windowTriggers,
+        step,
       };
     }
     return {
       action: decision.action,
       windowSpendUsd,
       windowTriggers,
+      step,
     };
   }
 
@@ -1657,12 +1875,13 @@ export class DaemonFactoryStore {
     reason: string,
     cooldownMs: number,
     now: number,
+    step: VerifiedBreakerOutcome,
   ): BreakerTrippedEvent {
     const openUntil = now + Math.max(1, Math.trunc(cooldownMs));
     this.#db
       .prepare(
         `UPDATE factory_breakers
-         SET state = 'open',
+         SET state = ?,
              opened_at = ?,
              open_until = ?,
              trip_count = trip_count + 1,
@@ -1670,21 +1889,21 @@ export class DaemonFactoryStore {
              updated_at = ?
          WHERE scope_key = ?`,
       )
-      .run(now, openUntil, reason, now, scopeKey);
+      .run(breakerStateOf(step.next.phase), now, openUntil, reason, now, scopeKey);
     return { scopeKey, reason, action, openUntil };
   }
 
-  #applyHalfOpenProbe(scopeKey: string, cooldownMs: number, now: number): void {
+  #applyHalfOpenProbe(scopeKey: string, cooldownMs: number, now: number, step: VerifiedBreakerOutcome): void {
     const openUntil = now + Math.max(1, Math.trunc(cooldownMs));
     this.#db
       .prepare(
         `UPDATE factory_breakers
-         SET state = 'half_open',
+         SET state = ?,
              open_until = ?,
              updated_at = ?
          WHERE scope_key = ?`,
       )
-      .run(openUntil, now, scopeKey);
+      .run(breakerStateOf(step.next.phase), openUntil, now, scopeKey);
   }
 
   enqueueTriggeredJob(
@@ -1729,6 +1948,7 @@ export class DaemonFactoryStore {
           globalPlan.reason ?? "Circuit breaker tripped",
           opts.globalPolicy.cooldownMs,
           now,
+          globalPlan.step,
         );
         return { enqueued: false, tripped: [event] };
       }
@@ -1742,6 +1962,7 @@ export class DaemonFactoryStore {
             reason?: string;
             windowSpendUsd: number;
             windowTriggers: number;
+            step: VerifiedBreakerOutcome;
           }
         | undefined;
       if (opts.scopeKey !== "global") {
@@ -1757,6 +1978,7 @@ export class DaemonFactoryStore {
             scopePlan.reason ?? "Circuit breaker tripped",
             opts.scopePolicy.cooldownMs,
             now,
+            scopePlan.step,
           );
           return { enqueued: false, tripped: [event] };
         }
@@ -1767,10 +1989,10 @@ export class DaemonFactoryStore {
 
       const job = this.#insertJobInTx(params, now, idempotencyKey);
       if (globalPlan.action === "AllowHalfOpenProbe") {
-        this.#applyHalfOpenProbe("global", opts.globalPolicy.cooldownMs, now);
+        this.#applyHalfOpenProbe("global", opts.globalPolicy.cooldownMs, now, globalPlan.step);
       }
       if (scopePlan?.action === "AllowHalfOpenProbe") {
-        this.#applyHalfOpenProbe(opts.scopeKey, opts.scopePolicy.cooldownMs, now);
+        this.#applyHalfOpenProbe(opts.scopeKey, opts.scopePolicy.cooldownMs, now, scopePlan.step);
       }
       return { enqueued: true, job, tripped: [] };
     });
@@ -1781,44 +2003,60 @@ export class DaemonFactoryStore {
     outcome: "completed" | "failed",
     policy: ResolvedFactoryBreakerPolicy,
     now = Date.now(),
-  ): { breaker: DaemonFactoryBreakerState; tripped?: BreakerTrippedEvent } {
+  ): { breaker: DaemonFactoryBreakerState; tripped?: BreakerTrippedEvent; recovered?: BreakerRecoveredEvent } {
     return this.#transaction(() => {
       const row = this.#ensureBreakerRow(scopeKey, now);
       const windowSpendUsd = this.sumRollingSpendUsd(scopeKey, policy.spendWindowMs, now);
       const windowTriggers = this.countRollingTriggers(scopeKey, policy.triggerWindowMs, now);
       const windowSpendExceeded =
         policy.maxWindowSpendUsd > 0 && !budgetAdmits(windowSpendUsd, policy.maxWindowSpendUsd);
+      const step = stepDaemonCircuitBreaker(
+        Math.max(0, Math.trunc(policy.maxConsecutiveFailures)),
+        { phase: breakerPhaseOf(row.state), consecutiveFailures: Math.max(0, Math.trunc(row.consecutive_failures)) },
+        { type: outcome === "completed" ? "Success" : "Failure", windowSpendExceeded },
+      );
+      const nextState = breakerStateOf(step.next.phase);
+      const nextFailures = step.next.consecutiveFailures;
 
-      if (outcome === "completed") {
-        if (windowSpendExceeded) {
-          const reason = `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`;
-          const openUntil = now + Math.max(1, Math.trunc(policy.cooldownMs));
-          this.#db
-            .prepare(
-              `UPDATE factory_breakers
-               SET state = 'open',
-                   consecutive_failures = 0,
-                   tripped_reason = ?,
-                   opened_at = ?,
-                   open_until = ?,
-                   trip_count = trip_count + 1,
-                   last_success_at = ?,
-                   updated_at = ?
-               WHERE scope_key = ?`,
-            )
-            .run(reason, now, openUntil, now, now, scopeKey);
-          const updated = this.#getBreakerRow(scopeKey)!;
-          return {
-            breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers),
-            tripped: { scopeKey, reason, action: "TripSpendLimit", openUntil },
-          };
-        }
+      let tripReason: string | undefined;
+      if (step.action === "TripSpendLimit") {
+        tripReason = `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`;
+      } else if (step.action === "TripFailureLimit") {
+        tripReason =
+          row.state === "half_open"
+            ? "Half-open probe failed"
+            : `Consecutive failures ${nextFailures} reached limit ${policy.maxConsecutiveFailures}`;
+      }
 
+      if (tripReason !== undefined) {
+        const openUntil = now + Math.max(1, Math.trunc(policy.cooldownMs));
         this.#db
           .prepare(
             `UPDATE factory_breakers
-             SET state = 'closed',
-                 consecutive_failures = 0,
+             SET state = ?,
+                 consecutive_failures = ?,
+                 tripped_reason = ?,
+                 opened_at = ?,
+                 open_until = ?,
+                 trip_count = trip_count + 1,
+                 ${outcome === "completed" ? "last_success_at" : "last_failure_at"} = ?,
+                 updated_at = ?
+             WHERE scope_key = ?`,
+          )
+          .run(nextState, nextFailures, tripReason, now, openUntil, now, now, scopeKey);
+        const updated = this.#getBreakerRow(scopeKey)!;
+        return {
+          breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers),
+          tripped: { scopeKey, reason: tripReason, action: step.action, openUntil },
+        };
+      }
+
+      if (outcome === "completed") {
+        this.#db
+          .prepare(
+            `UPDATE factory_breakers
+             SET state = ?,
+                 consecutive_failures = ?,
                  tripped_reason = NULL,
                  opened_at = NULL,
                  open_until = NULL,
@@ -1826,45 +2064,14 @@ export class DaemonFactoryStore {
                  updated_at = ?
              WHERE scope_key = ?`,
           )
-          .run(now, now, scopeKey);
+          .run(nextState, nextFailures, now, now, scopeKey);
         const updated = this.#getBreakerRow(scopeKey)!;
-        return { breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers) };
-      }
-
-      const nextFailures = row.consecutive_failures + 1;
-      let tripAction: string | undefined;
-      let tripReason: string | undefined;
-      if (windowSpendExceeded) {
-        tripAction = "TripSpendLimit";
-        tripReason = `Rolling spend $${windowSpendUsd.toFixed(4)} reached limit $${policy.maxWindowSpendUsd.toFixed(4)}`;
-      } else if (row.state === "half_open") {
-        tripAction = "TripFailureLimit";
-        tripReason = "Half-open probe failed";
-      } else if (policy.maxConsecutiveFailures > 0 && nextFailures >= policy.maxConsecutiveFailures) {
-        tripAction = "TripFailureLimit";
-        tripReason = `Consecutive failures ${nextFailures} reached limit ${policy.maxConsecutiveFailures}`;
-      }
-
-      if (tripAction && tripReason) {
-        const openUntil = now + Math.max(1, Math.trunc(policy.cooldownMs));
-        this.#db
-          .prepare(
-            `UPDATE factory_breakers
-             SET state = 'open',
-                 consecutive_failures = ?,
-                 tripped_reason = ?,
-                 opened_at = ?,
-                 open_until = ?,
-                 trip_count = trip_count + 1,
-                 last_failure_at = ?,
-                 updated_at = ?
-             WHERE scope_key = ?`,
-          )
-          .run(nextFailures, tripReason, now, openUntil, now, now, scopeKey);
-        const updated = this.#getBreakerRow(scopeKey)!;
+        const wasOpen = row.state === "open" || row.state === "half_open";
         return {
           breaker: rowToBreaker(updated, windowSpendUsd, windowTriggers),
-          tripped: { scopeKey, reason: tripReason, action: tripAction, openUntil },
+          ...(wasOpen && nextState === "closed"
+            ? { recovered: { scopeKey, previousState: row.state as "open" | "half_open" } }
+            : {}),
         };
       }
 
@@ -1942,13 +2149,28 @@ export class DaemonFactoryStore {
   }
 
   resetBreaker(scopeKey: string, now = Date.now()): boolean {
+    return this.resetBreakerDetailed(scopeKey, now).reset;
+  }
+
+  /** Operator reset via the verified breaker statechart; reports whether it closed an open breaker. */
+  resetBreakerDetailed(
+    scopeKey: string,
+    now = Date.now(),
+  ): { reset: boolean; recovered?: BreakerRecoveredEvent } {
     return this.#transaction(() => {
+      const row = this.#getBreakerRow(scopeKey);
+      if (!row) return { reset: false };
+      const step = stepDaemonCircuitBreaker(
+        Math.max(0, Math.trunc(DEFAULT_RESET_MAX_FAILURES)),
+        { phase: breakerPhaseOf(row.state), consecutiveFailures: Math.max(0, Math.trunc(row.consecutive_failures)) },
+        { type: "Reset" },
+      );
       const resetSeq = this.#currentMaxJobSeq();
-      const res = this.#db
+      this.#db
         .prepare(
           `UPDATE factory_breakers
-           SET state = 'closed',
-               consecutive_failures = 0,
+           SET state = ?,
+               consecutive_failures = ?,
                tripped_reason = NULL,
                opened_at = NULL,
                open_until = NULL,
@@ -1957,8 +2179,12 @@ export class DaemonFactoryStore {
                updated_at = ?
            WHERE scope_key = ?`,
         )
-        .run(resetSeq, resetSeq, now, scopeKey);
-      return Number(res.changes ?? 0) > 0;
+        .run(breakerStateOf(step.next.phase), step.next.consecutiveFailures, resetSeq, resetSeq, now, scopeKey);
+      const wasOpen = row.state === "open" || row.state === "half_open";
+      return {
+        reset: true,
+        ...(wasOpen ? { recovered: { scopeKey, previousState: row.state as "open" | "half_open" } } : {}),
+      };
     });
   }
 

@@ -3,14 +3,28 @@ import path from "node:path";
 import { ActorMeshMonitor } from "../actors/mesh-monitor.js";
 import { DEFAULT_FABRIC_CONFIG } from "../config.js";
 import { MeshStore, type MeshEvent } from "../mesh/store.js";
-import type { DaemonFactoryStore, ResolvedFactoryBreakerPolicy } from "./factory-store.js";
+import { defaultRssLowWatermark, stepDaemonRssBackpressure } from "../verified/daemon.js";
+import {
+  formatFactoryEventPrompt,
+  nextHopDepth,
+  shouldDispatchFactoryEventToActor,
+} from "./factory-events.js";
+import type {
+  BreakerRecoveredEvent,
+  DaemonFactoryStore,
+  FactoryEventInput,
+  ResolvedFactoryBreakerPolicy,
+} from "./factory-store.js";
 import type {
   DaemonFactoryActor,
   DaemonFactoryActorUpsertParams,
   DaemonFactoryBreakerLimits,
   DaemonFactoryBreakerState,
   DaemonFactoryEnqueueParams,
+  DaemonFactoryEvent,
+  DaemonFactoryEventsFilter,
   DaemonFactoryJob,
+  DaemonFactoryJobCheckpoint,
   DaemonFactoryJobsFilter,
   DaemonFactoryRetryResult,
   DaemonFactorySchedule,
@@ -39,6 +53,10 @@ export interface DaemonFactoryEngineOptions {
   autoGcIntervalMs?: number;
   runAutoGc?: () => Promise<void>;
 }
+
+export type FactoryEventListener = (event: DaemonFactoryEvent) => void;
+
+type JobEventKind = "completed" | "failed" | "dead_letter" | "cancelled" | "requeued";
 
 const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_TICK_MS = 500;
@@ -148,6 +166,7 @@ export class DaemonFactoryEngine {
   #ticking = false;
   #wakeQueued = false;
   #closed = false;
+  readonly #eventListeners = new Set<FactoryEventListener>();
   #lastRssBytes: number | undefined;
   #rssBackpressureActive = false;
   #lastPeriodicGcAt = Number.NEGATIVE_INFINITY;
@@ -228,7 +247,71 @@ export class DaemonFactoryEngine {
   }
 
   resetBreaker(scopeKey: string): boolean {
-    return this.#store.resetBreaker(scopeKey, this.#now());
+    const res = this.#store.resetBreakerDetailed(scopeKey, this.#now());
+    if (res.recovered) this.#emitBreakerRecovered(res.recovered);
+    return res.reset;
+  }
+
+  /** Subscribes to persisted factory events. Listener exceptions are swallowed. Returns an unsubscribe. */
+  onFactoryEvent(listener: FactoryEventListener): () => void {
+    this.#eventListeners.add(listener);
+    return () => {
+      this.#eventListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Persists an event, notifies listeners, and dispatches actor turns to subscribed actors.
+   * Never throws; returns undefined if the event could not be persisted.
+   */
+  emitFactoryEvent(input: FactoryEventInput): DaemonFactoryEvent | undefined {
+    if (this.#closed) return undefined;
+    let event: DaemonFactoryEvent;
+    try {
+      event = this.#store.appendFactoryEvent(input, this.#now());
+    } catch {
+      return undefined;
+    }
+    for (const listener of [...this.#eventListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Listener failures never affect the engine.
+      }
+    }
+    try {
+      this.#dispatchEventToActors(event);
+    } catch {
+      // Dispatch failures never surface out of emit.
+    }
+    return event;
+  }
+
+  /** Entry point for events produced outside the engine (server, worktree, decisions). */
+  emitExternalEvent(input: Omit<FactoryEventInput, "source"> & { source?: string }): DaemonFactoryEvent | undefined {
+    return this.emitFactoryEvent({ ...input, source: input.source?.trim() || "external" });
+  }
+
+  listEvents(filter?: DaemonFactoryEventsFilter): DaemonFactoryEvent[] {
+    return this.#store.listFactoryEvents(filter);
+  }
+
+  setActorEnabled(idOrName: string, enabled: boolean, cwd?: string): DaemonFactoryActor | undefined {
+    const existing = this.#store.getActor(idOrName, cwd);
+    if (!existing) return undefined;
+    const actor = this.#store.setActorEnabled(existing.id, enabled, this.#now());
+    this.#syncMeshMonitors();
+    this.#emitPins();
+    return actor;
+  }
+
+  getJobCheckpoint(id: string): DaemonFactoryJobCheckpoint | undefined {
+    return this.#store.getJob(id)?.checkpoint;
+  }
+
+  /** Persists (or clears with null) the crash-resume checkpoint of a Claimed/Running job. */
+  updateJobCheckpoint(id: string, checkpoint: DaemonFactoryJobCheckpoint | null): boolean {
+    return this.#store.updateJobCheckpoint(id, checkpoint);
   }
 
   status(): DaemonFactoryStatusSnapshot {
@@ -271,6 +354,8 @@ export class DaemonFactoryEngine {
 
   retryJob(id: string, options?: { cascade?: boolean }): DaemonFactoryRetryResult {
     const { job, retriedDescendants } = this.#store.retryJobWithDag(id, options, this.#now());
+    this.#emitJobEvent(job, "requeued");
+    for (const descendant of retriedDescendants) this.#emitJobEvent(descendant, "requeued");
     this.#emitPins();
     this.wake();
     return options?.cascade ? { ...job, retriedDescendants: retriedDescendants.map((d) => d.id) } : job;
@@ -279,6 +364,7 @@ export class DaemonFactoryEngine {
   cancelJob(id: string): DaemonFactoryJob {
     const { job, dag } = this.#store.cancelJobWithDag(id, this.#now());
     this.#settleWaiters(job);
+    this.#emitJobEvent(job, "cancelled");
     for (const cascaded of dag.cascaded) {
       this.#settleWaiters(cascaded);
       this.#notifyJobSettled(cascaded);
@@ -432,7 +518,86 @@ export class DaemonFactoryEngine {
     });
   }
 
+  #emitJobEvent(job: DaemonFactoryJob, kind: JobEventKind): void {
+    try {
+      const isActorTurn = job.kind === "actor_turn";
+      // actor_turn jobs never use factory.job.*: wildcard job subscribers must not see actor chatter.
+      if (isActorTurn && kind === "requeued") return;
+      const topic = isActorTurn
+        ? kind === "completed"
+          ? "factory.actor_turn.completed"
+          : "factory.actor_turn.failed"
+        : `factory.job.${kind}`;
+      const actorId = typeof job.payload.actorId === "string" ? job.payload.actorId : undefined;
+      const payloadOrigin = typeof job.payload.originActorId === "string" ? job.payload.originActorId : undefined;
+      const originActorId = payloadOrigin ?? (isActorTurn ? actorId : undefined);
+      const rawHop = job.payload.hopDepth;
+      const hopDepth = typeof rawHop === "number" && Number.isFinite(rawHop) && rawHop > 0 ? Math.trunc(rawHop) : 0;
+      this.emitFactoryEvent({
+        topic,
+        source: "factory.engine",
+        ...(job.triggerSource ? { scopeKey: job.triggerSource } : {}),
+        jobId: job.id,
+        ...(job.conversationId ? { conversationId: job.conversationId } : {}),
+        cwd: job.cwd,
+        ...(originActorId ? { originActorId } : {}),
+        hopDepth,
+        payload: {
+          jobId: job.id,
+          kind: job.kind,
+          status: job.status,
+          pool: job.pool,
+          attempts: job.attempts,
+          maxAttempts: job.maxAttempts,
+          ...(actorId ? { actorId } : {}),
+          ...(job.error ? { error: job.error } : {}),
+          ...(job.triggerSource ? { triggerSource: job.triggerSource } : {}),
+        },
+      });
+    } catch {
+      // Event emission never breaks job lifecycle.
+    }
+  }
+
+  #dispatchEventToActors(event: DaemonFactoryEvent): void {
+    for (const actor of this.#store.listActors()) {
+      if (!actor.enabled) continue;
+      // Scope rule: an event with a cwd only reaches actors in that cwd, unless the actor has no meshRoot.
+      if (event.cwd && actor.meshRoot && path.resolve(event.cwd) !== actor.cwd) continue;
+      if (!shouldDispatchFactoryEventToActor(event, actor).dispatch) continue;
+      const scopeKey = `factory:${actor.id}`;
+      const triggered = this.#store.enqueueTriggeredJob(
+        {
+          kind: "actor_turn",
+          actorId: actor.id,
+          pool: `actor:${actor.id}`,
+          cwd: actor.cwd,
+          message: formatFactoryEventPrompt(event, actor),
+          data: { topic: event.topic, factoryEventSeq: event.seq, factoryEventId: event.id },
+          payload: { originActorId: actor.id, hopDepth: nextHopDepth(event) },
+          idempotencyKey: `factory:${actor.id}:${event.seq}`,
+          triggerSource: scopeKey,
+        },
+        {
+          scopeKey,
+          globalPolicy: this.#globalPolicy,
+          scopePolicy: mergeBreakerPolicy(this.#globalPolicy, actor.definition.limits),
+        },
+        this.#now(),
+      );
+      for (const tripped of triggered.tripped) this.#emitBreakerTripped(tripped);
+      if (triggered.enqueued) {
+        this.#emitPins();
+        this.wake();
+      }
+      this.#store.updateActorFactoryCursor(actor.id, event.seq);
+    }
+  }
+
   #notifyJobSettled(job: DaemonFactoryJob): void {
+    if (job.status === "Completed") this.#emitJobEvent(job, "completed");
+    else if (job.status === "DeadLetter") this.#emitJobEvent(job, "dead_letter");
+    else if (job.status === "Cancelled") this.#emitJobEvent(job, "cancelled");
     try {
       this.#options.onJobSettled?.(job);
     } catch {
@@ -453,8 +618,8 @@ export class DaemonFactoryEngine {
       const schedule = this.#store.getSchedule(scopeKey.slice("schedule:".length));
       return mergeBreakerPolicy(this.#globalPolicy, schedule?.limits);
     }
-    if (scopeKey.startsWith("mesh:")) {
-      const actor = this.#store.getActor(scopeKey.slice("mesh:".length));
+    if (scopeKey.startsWith("mesh:") || scopeKey.startsWith("factory:")) {
+      const actor = this.#store.getActor(scopeKey.slice(scopeKey.indexOf(":") + 1));
       return mergeBreakerPolicy(this.#globalPolicy, actor?.definition.limits);
     }
     return this.#globalPolicy;
@@ -465,6 +630,21 @@ export class DaemonFactoryEngine {
       this.#options.onBreakerTripped?.(event);
     } catch {
     }
+    this.emitFactoryEvent({
+      topic: "factory.breaker.tripped",
+      source: "factory.breaker",
+      scopeKey: event.scopeKey,
+      payload: { ...event },
+    });
+  }
+
+  #emitBreakerRecovered(event: BreakerRecoveredEvent): void {
+    this.emitFactoryEvent({
+      topic: "factory.breaker.recovered",
+      source: "factory.breaker",
+      scopeKey: event.scopeKey,
+      payload: { ...event },
+    });
   }
 
   #recordScopeOutcome(
@@ -475,6 +655,7 @@ export class DaemonFactoryEngine {
   ): void {
     const res = this.#store.recordTriggerOutcome(scopeKey, outcome, policy, now);
     if (res.tripped) this.#emitBreakerTripped(res.tripped);
+    if (res.recovered) this.#emitBreakerRecovered(res.recovered);
   }
 
   #checkScopeSpend(
@@ -516,8 +697,15 @@ export class DaemonFactoryEngine {
         return this.#rssBackpressureActive;
       }
       this.#lastRssBytes = measured;
-      const nextActive = measured >= this.#maxRssBytes;
-      if (nextActive !== this.#rssBackpressureActive) {
+      const lowBytes = defaultRssLowWatermark(this.#maxRssBytes);
+      const step = stepDaemonRssBackpressure({
+        active: this.#rssBackpressureActive,
+        measuredBytes: Math.trunc(measured),
+        maxBytes: this.#maxRssBytes,
+        lowBytes,
+      });
+      const nextActive = step.active;
+      if (step.changed) {
         this.#rssBackpressureActive = nextActive;
         try {
           this.#options.onRssBackpressureChanged?.({
@@ -528,6 +716,11 @@ export class DaemonFactoryEngine {
         } catch {
           // Never let backpressure observers break engine tick.
         }
+        this.emitFactoryEvent({
+          topic: nextActive ? "factory.backpressure.active" : "factory.backpressure.cleared",
+          source: "factory.backpressure",
+          payload: { rssBytes: measured, limitBytes: this.#maxRssBytes, lowBytes },
+        });
       }
       return nextActive;
     } catch {
@@ -566,7 +759,7 @@ export class DaemonFactoryEngine {
           this.#emitBreakerTripped(event);
         }
       }
-      this.#store.requeueDueRetries(now);
+      for (const requeued of this.#store.requeueDueRetries(now)) this.#emitJobEvent(requeued, "requeued");
       const dag = this.#store.reconcileWaitingDeps(now);
       for (const cascaded of dag.cascaded) {
         this.#settleWaiters(cascaded);
@@ -673,6 +866,7 @@ export class DaemonFactoryEngine {
             this.#settleWaiters(failed);
             this.#notifyJobSettled(failed);
           } else if (failed.status === "RetryWait") {
+            this.#emitJobEvent(failed, "failed");
             this.#checkScopeSpend("global", this.#globalPolicy, settledAt);
             if (failed.triggerSource) {
               this.#checkScopeSpend(

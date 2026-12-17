@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAssistantMessageEventStream,
   createModels,
@@ -193,8 +193,8 @@ describe("DaemonFactoryStore", () => {
     expect(retryWait?.attempts).toBe(1);
     expect(retryWait?.nextRunAt).toBe(now + 510);
 
-    expect(store.requeueDueRetries(now + 400)).toBe(0);
-    expect(store.requeueDueRetries(now + 600)).toBe(1);
+    expect(store.requeueDueRetries(now + 400)).toHaveLength(0);
+    expect(store.requeueDueRetries(now + 600).map((j) => j.id)).toEqual([j1.id]);
     const reclaimed = store.claimNextDueJobs(4, now + 600, new Set(["actor:act-1"]));
     expect(reclaimed.some((j) => j.id === j1.id)).toBe(true);
     store.markJobRunning(j1.id, "conv-j1", now + 601);
@@ -1966,5 +1966,446 @@ describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed br
     const job = store.enqueueJob({ prompt: "no upstream", injectUpstream: false, cwd: dir }, 1_700_000_000_000);
     expect(job.payload.injectUpstream).toBe(false);
     expect(store.getJob(job.id)?.payload.injectUpstream).toBe(false);
+  });
+});
+
+describe("DaemonFactoryStore factory events and job checkpoints", () => {
+  const checkpoint = (overrides: Record<string, unknown> = {}) =>
+    ({
+      version: 1,
+      resumable: false,
+      attempt: 1,
+      stage: "worktree_ready",
+      conversationId: "conv-1",
+      updatedAt: 1,
+      ...overrides,
+    }) as never;
+
+  it("persists events in seq order, filters by topic/afterSeq/limit, and prunes to the newest rows", async () => {
+    const dir = makeTempDir("pf-factory-events-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const first = store.appendFactoryEvent(
+      { topic: "factory.job.completed", source: "t", jobId: "j1", cwd: dir, originActorId: "a1", hopDepth: 2, payload: { x: 1 } },
+      10,
+    );
+    expect(first).toMatchObject({
+      seq: 1,
+      topic: "factory.job.completed",
+      jobId: "j1",
+      originActorId: "a1",
+      hopDepth: 2,
+      payload: { x: 1 },
+      createdAt: 10,
+    });
+    expect(first.id).toMatch(/^fevt-/);
+
+    for (let i = 0; i < 11; i++) {
+      store.appendFactoryEvent({ topic: i % 2 ? "factory.job.failed" : "factory.breaker.tripped", source: "t", payload: { i } }, 20 + i, 5);
+    }
+    const kept = store.listFactoryEvents({ limit: 1000 });
+    expect(kept.map((e) => e.seq)).toEqual([8, 9, 10, 11, 12]);
+    expect(store.listFactoryEvents({ afterSeq: 10 }).map((e) => e.seq)).toEqual([11, 12]);
+    expect(store.listFactoryEvents({ topic: "factory.job.*" }).every((e) => e.topic === "factory.job.failed")).toBe(true);
+    expect(store.listFactoryEvents({ topic: "factory.breaker.tripped", limit: 2 })).toHaveLength(2);
+    expect(store.listFactoryEvents({ limit: 3 }).map((e) => e.seq)).toEqual([8, 9, 10]);
+  });
+
+  it("bounds stored events at the default cap", async () => {
+    const dir = makeTempDir("pf-factory-events-cap-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    const { MAX_STORED_FACTORY_EVENTS } = await import("../src/daemon/factory-events.js");
+    for (let i = 0; i < MAX_STORED_FACTORY_EVENTS + 20; i++) {
+      store.appendFactoryEvent({ topic: "factory.job.completed", source: "t", payload: {} }, i);
+    }
+    const raw = new DatabaseSync(path.join(dir, "factory.sqlite"));
+    const row = raw.prepare("SELECT COUNT(*) AS n, MIN(seq) AS lo, MAX(seq) AS hi FROM factory_events").get() as {
+      n: number;
+      lo: number;
+      hi: number;
+    };
+    raw.close();
+    expect(row.n).toBe(MAX_STORED_FACTORY_EVENTS);
+    expect(row.hi).toBe(MAX_STORED_FACTORY_EVENTS + 20);
+    expect(row.lo).toBe(21);
+  });
+
+  it("migrates a DB created without checkpoint/cursor columns idempotently", async () => {
+    const dir = makeTempDir("pf-factory-w6-migrate-");
+    const dbPath = path.join(dir, "factory.sqlite");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE factory_jobs (
+        id TEXT PRIMARY KEY, pool TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3,
+        next_run_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER,
+        finished_at INTEGER, conversation_id TEXT, result_json TEXT, error TEXT, idempotency_key TEXT, root_id TEXT,
+        parent_job_id TEXT, on_dep_failure TEXT, cwd TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0,
+        trigger_source TEXT, job_seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE factory_actors (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, mesh_root TEXT, definition_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'idle', enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, last_error TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, cursor_offset INTEGER NOT NULL DEFAULT 0, cursor_seq INTEGER
+      );
+      INSERT INTO factory_actors (id, name, cwd, definition_json, created_at, updated_at)
+        VALUES ('act-old', 'old', '${dir}', '{"instructions":"x"}', 1, 1);
+      INSERT INTO factory_jobs (id, pool, kind, payload_json, status, next_run_at, created_at, updated_at, cwd)
+        VALUES ('job-old', 'default', 'prompt', '{"prompt":"p"}', 'Queued', 1, 1, 1, '${dir}');
+    `);
+    raw.close();
+
+    for (let round = 0; round < 2; round++) {
+      const store = await DaemonFactoryStore.open(dbPath);
+      expect(store.getActor("act-old")?.factoryCursorSeq).toBe(0);
+      expect(store.getJob("job-old")?.checkpoint).toBeUndefined();
+      expect(store.appendFactoryEvent({ topic: "factory.job.completed", source: "t" }, round).seq).toBe(round + 1);
+      store.close();
+    }
+    const check = new DatabaseSync(dbPath);
+    const cols = (table: string) =>
+      (check.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((r) => r.name);
+    expect(cols("factory_jobs").filter((c) => c === "checkpoint_json")).toHaveLength(1);
+    expect(cols("factory_actors").filter((c) => c === "factory_cursor_seq")).toHaveLength(1);
+    check.close();
+  });
+
+  it("keeps the actor factory cursor monotonic and toggles enabled without side effects", async () => {
+    const dir = makeTempDir("pf-factory-cursor-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    const actor = store.upsertActor({ name: "a", cwd: dir, definition: { instructions: "x" } }, 1);
+    expect(actor.factoryCursorSeq).toBe(0);
+    store.updateActorFactoryCursor(actor.id, 5);
+    store.updateActorFactoryCursor(actor.id, 3);
+    expect(store.getActor(actor.id)?.factoryCursorSeq).toBe(5);
+    // Re-upserting the definition keeps the cursor.
+    store.upsertActor({ name: "a", cwd: dir, definition: { instructions: "y" } }, 2);
+    expect(store.getActor(actor.id)?.factoryCursorSeq).toBe(5);
+    expect(store.setActorEnabled(actor.id, false, 3)?.enabled).toBe(false);
+    expect(store.setActorEnabled(actor.id, true, 4)?.enabled).toBe(true);
+    expect(store.setActorEnabled("missing", true)).toBeUndefined();
+  });
+
+  it("preserves checkpoints as resumable across recovery and clears them on complete/fail/retry/cancel", async () => {
+    const dir = makeTempDir("pf-factory-checkpoint-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    let t = 1_700_000_000_000;
+
+    const start = (prompt: string, maxAttempts = 3) => {
+      const job = store.enqueueJob({ prompt, maxAttempts, cwd: dir }, ++t);
+      store.claimNextDueJobs(1, ++t);
+      expect(store.updateJobCheckpoint(job.id, checkpoint())).toBe(true);
+      store.markJobRunning(job.id, "conv-1", ++t);
+      return job;
+    };
+
+    // Queued/terminal jobs reject checkpoint writes.
+    const idle = store.enqueueJob({ prompt: "idle", cwd: dir }, ++t);
+    expect(store.updateJobCheckpoint(idle.id, checkpoint())).toBe(false);
+    store.cancelJob(idle.id, ++t);
+
+    // Recovery keeps the checkpoint and marks it resumable.
+    const recovered = start("recover");
+    expect(store.getJob(recovered.id)?.checkpoint?.resumable).toBe(false);
+    const recoverAt = ++t;
+    expect(store.recoverInflightJobsWithDag(recoverAt).requeued).toBe(1);
+    const afterRecovery = store.getJob(recovered.id)!;
+    expect(afterRecovery.status).toBe("RetryWait");
+    expect(afterRecovery.checkpoint).toMatchObject({ resumable: true, recoveredAt: recoverAt, stage: "worktree_ready" });
+
+    // Cancel after recovery clears it.
+    const cancelled = start("cancel");
+    store.recoverInflightJobsWithDag(++t);
+    expect(store.getJob(cancelled.id)?.checkpoint?.resumable).toBe(true);
+    expect(store.cancelJob(cancelled.id, ++t).checkpoint).toBeUndefined();
+
+    // Complete clears it.
+    const done = start("complete");
+    expect(store.completeJob(done.id, { ok: true }, undefined, ++t)?.checkpoint).toBeUndefined();
+
+    // Fail into retry-wait clears it, and so does terminal failure.
+    const retrying = start("retry-wait", 2);
+    expect(store.failJob(retrying.id, "boom", () => 10, ++t)?.status).toBe("RetryWait");
+    expect(store.getJob(retrying.id)?.checkpoint).toBeUndefined();
+    const dead = start("dead", 1);
+    expect(store.failJob(dead.id, "boom", () => 10, ++t)?.status).toBe("DeadLetter");
+    expect(store.getJob(dead.id)?.checkpoint).toBeUndefined();
+
+    // Retry clears it.
+    expect(store.retryJob(recovered.id, ++t).checkpoint).toBeUndefined();
+
+    // A raw read confirms the column itself is cleared, not just hidden.
+    const raw = new DatabaseSync(path.join(dir, "factory.sqlite"));
+    const rows = raw.prepare("SELECT COUNT(*) AS n FROM factory_jobs WHERE checkpoint_json IS NOT NULL").get() as { n: number };
+    raw.close();
+    expect(rows.n).toBe(0);
+  });
+
+  it("reports breaker recovery from recordTriggerOutcome and resetBreakerDetailed", async () => {
+    const dir = makeTempDir("pf-factory-breaker-recover-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    const policy = {
+      maxConsecutiveFailures: 2,
+      maxWindowSpendUsd: 0,
+      spendWindowMs: 3_600_000,
+      maxTriggersPerWindow: 0,
+      triggerWindowMs: 3_600_000,
+      cooldownMs: 5_000,
+    };
+    const t = 1_700_000_000_000;
+    expect(store.recordTriggerOutcome("s", "failed", policy, t).tripped).toBeUndefined();
+    const trip = store.recordTriggerOutcome("s", "failed", policy, t + 1);
+    expect(trip.tripped).toMatchObject({ scopeKey: "s", action: "TripFailureLimit", reason: "Consecutive failures 2 reached limit 2" });
+    expect(trip.breaker.state).toBe("open");
+    const ok = store.recordTriggerOutcome("s", "completed", policy, t + 2);
+    expect(ok.recovered).toEqual({ scopeKey: "s", previousState: "open" });
+    expect(ok.breaker).toMatchObject({ state: "closed", consecutiveFailures: 0 });
+    expect(store.recordTriggerOutcome("s", "completed", policy, t + 3).recovered).toBeUndefined();
+
+    store.recordTriggerOutcome("s", "failed", policy, t + 4);
+    store.recordTriggerOutcome("s", "failed", policy, t + 5);
+    expect(store.resetBreakerDetailed("s", t + 6)).toEqual({ reset: true, recovered: { scopeKey: "s", previousState: "open" } });
+    expect(store.resetBreakerDetailed("s", t + 7)).toEqual({ reset: true });
+    expect(store.resetBreakerDetailed("nope", t + 8)).toEqual({ reset: false });
+  });
+});
+
+describe("DaemonFactoryEngine factory events", () => {
+  async function setup(opts: {
+    maxRssBytes?: number;
+    measureRssBytes?: () => number;
+    runPromptJob?: () => Promise<{ result: unknown }>;
+    breakerPolicy?: ConstructorParameters<typeof DaemonFactoryEngine>[0]["breakerPolicy"];
+  } = {}) {
+    const dir = makeTempDir("pf-factory-engine-events-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    let clock = 1_700_000_000_000;
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      ...(opts.breakerPolicy ? { breakerPolicy: opts.breakerPolicy } : {}),
+      ...(opts.maxRssBytes ? { maxRssBytes: opts.maxRssBytes, measureRssBytes: opts.measureRssBytes! } : {}),
+      runPromptJob: opts.runPromptJob ?? (async () => ({ result: { ok: true } })),
+      runActorTurn: async () => ({ result: { ok: true } }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+    return { dir, store, engine, advance: (ms: number) => (clock += ms), now: () => clock };
+  }
+
+  const actorJobs = (engine: DaemonFactoryEngine, actorId: string) =>
+    engine.listJobs({ kind: "actor_turn" }).filter((j) => j.payload.actorId === actorId);
+
+  it("dispatches factory.job.completed to a subscribed actor with hop, origin, idempotency and cursor", async () => {
+    const { dir, store, engine } = await setup();
+    const actor = engine.upsertActor({
+      name: "watcher",
+      cwd: dir,
+      definition: { instructions: "x", topics: ["factory.job.completed"] },
+    });
+    const job = engine.enqueueJob({ prompt: "work", cwd: dir });
+    await engine.stepOnce();
+
+    const events = engine.listEvents({ topic: "factory.job.completed" });
+    expect(events).toHaveLength(1);
+    const event = events[0]!;
+    expect(event).toMatchObject({ jobId: job.id, source: "factory.engine", cwd: dir, payload: { status: "Completed", kind: "prompt" } });
+
+    const jobs = actorJobs(engine, actor.id);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({
+      status: "Queued",
+      pool: `actor:${actor.id}`,
+      triggerSource: `factory:${actor.id}`,
+      idempotencyKey: `factory:${actor.id}:${event.seq}`,
+      payload: { originActorId: actor.id, hopDepth: 1 },
+    });
+    expect(String(jobs[0]!.payload.message)).toContain("topic: factory.job.completed");
+    expect(store.getActor(actor.id)?.factoryCursorSeq).toBe(event.seq);
+  });
+
+  it("does not dispatch to disabled actors, already-seen seqs, self-origin or hop-limited events", async () => {
+    const { dir, store, engine } = await setup();
+    const make = (name: string) =>
+      engine.upsertActor({ name, cwd: dir, definition: { instructions: "x", topics: ["factory.custom.*"] } });
+    const disabled = make("disabled");
+    engine.setActorEnabled(disabled.id, false);
+    const seen = make("seen");
+    const selfy = make("selfy");
+    const hopper = make("hopper");
+    store.updateActorFactoryCursor(seen.id, 1_000);
+
+    // Self-origin only blocks the origin actor; hop >= 3 blocks everyone.
+    const selfEvent = engine.emitExternalEvent({ topic: "factory.custom.a", originActorId: selfy.id, payload: {} })!;
+    expect(actorJobs(engine, selfy.id)).toHaveLength(0);
+    expect(actorJobs(engine, hopper.id).map((j) => j.idempotencyKey)).toEqual([`factory:${hopper.id}:${selfEvent.seq}`]);
+    engine.emitExternalEvent({ topic: "factory.custom.b", hopDepth: 3, payload: {} });
+    expect(actorJobs(engine, hopper.id)).toHaveLength(1);
+    engine.emitExternalEvent({ topic: "factory.custom.c", hopDepth: 2, payload: {} });
+    expect(actorJobs(engine, hopper.id).map((j) => j.payload.hopDepth).sort()).toEqual([1, 3]);
+
+    expect(actorJobs(engine, disabled.id)).toHaveLength(0);
+    expect(actorJobs(engine, seen.id)).toHaveLength(0);
+    expect(store.getActor(seen.id)?.factoryCursorSeq).toBe(1_000);
+    // Disabling emits nothing.
+    expect(engine.listEvents({ topic: "factory.actor*" })).toHaveLength(0);
+  });
+
+  it("keeps actor_turn results out of wildcard subscribers and uses actor_turn topics only", async () => {
+    const { dir, engine } = await setup();
+    const star = engine.upsertActor({ name: "star", cwd: dir, definition: { instructions: "x", topics: ["*", "factory.*"] } });
+    const worker = engine.upsertActor({ name: "worker", cwd: dir, definition: { instructions: "x" } });
+    const explicit = engine.upsertActor({
+      name: "explicit",
+      cwd: dir,
+      definition: { instructions: "x", topics: ["factory.actor_turn.completed"] },
+    });
+
+    const { job } = engine.tellActor(worker.id, "hello");
+    await engine.stepOnce();
+
+    const topics = engine.listEvents().map((e) => e.topic);
+    expect(topics).toContain("factory.actor_turn.completed");
+    expect(topics.some((t) => t.startsWith("factory.job."))).toBe(false);
+    const turnEvent = engine.listEvents({ topic: "factory.actor_turn.completed" })[0]!;
+    expect(turnEvent).toMatchObject({ jobId: job.id, originActorId: worker.id });
+    expect(turnEvent.hopDepth ?? 0).toBe(0);
+    // Only the actor naming the actor_turn namespace receives it.
+    expect(actorJobs(engine, explicit.id)).toHaveLength(1);
+    expect(actorJobs(engine, star.id)).toHaveLength(0);
+  });
+
+  it("emits failed, dead_letter, cancelled and requeued job events and listener errors are swallowed", async () => {
+    let calls = 0;
+    const { dir, engine, advance } = await setup({
+      runPromptJob: async () => {
+        calls++;
+        throw new Error("boom");
+      },
+    });
+    const seen: string[] = [];
+    const unsub = engine.onFactoryEvent((e) => {
+      seen.push(e.topic);
+      throw new Error("listener exploded");
+    });
+
+    const job = engine.enqueueJob({ prompt: "p", maxAttempts: 2, cwd: dir });
+    await engine.stepOnce();
+    expect(engine.getJob(job.id)?.status).toBe("RetryWait");
+    advance(2_000);
+    await engine.stepOnce();
+    expect(engine.getJob(job.id)?.status).toBe("DeadLetter");
+    expect(calls).toBe(2);
+    expect(seen).toEqual(["factory.job.failed", "factory.job.requeued", "factory.job.dead_letter"]);
+
+    engine.retryJob(job.id);
+    expect(seen.at(-1)).toBe("factory.job.requeued");
+    engine.cancelJob(job.id);
+    expect(seen.at(-1)).toBe("factory.job.cancelled");
+
+    unsub();
+    engine.emitExternalEvent({ topic: "factory.custom.after", payload: {} });
+    expect(seen).not.toContain("factory.custom.after");
+    expect(engine.listEvents({ topic: "factory.custom.after" })).toHaveLength(1);
+  });
+
+  it("applies RSS hysteresis and emits exactly one event per backpressure transition", async () => {
+    let rss = 0;
+    const { engine } = await setup({ maxRssBytes: 1_000, measureRssBytes: () => rss });
+    const changes: boolean[] = [];
+    engine.onFactoryEvent((e) => {
+      if (e.topic.startsWith("factory.backpressure.")) changes.push(e.topic.endsWith("active"));
+    });
+    for (const [measured, active] of [
+      [900, false],
+      [1_000, true],
+      [950, true],
+      [850, true],
+      [801, true],
+      [800, false],
+      [900, false],
+      [999, false],
+      [1_200, true],
+    ] as const) {
+      rss = measured;
+      await engine.stepOnce();
+      expect(engine.status().rssBackpressure, `rss=${measured}`).toBe(active);
+    }
+    expect(changes).toEqual([true, false, true]);
+    expect(engine.listEvents({ topic: "factory.backpressure.*" }).map((e) => e.topic)).toEqual([
+      "factory.backpressure.active",
+      "factory.backpressure.cleared",
+      "factory.backpressure.active",
+    ]);
+  });
+
+  it("emits factory.breaker.tripped and factory.breaker.recovered on transitions", async () => {
+    let fail = true;
+    const { dir, engine } = await setup({
+      breakerPolicy: { maxConsecutiveFailures: 2, maxWindowSpendUsd: 0, maxTriggersPerWindow: 0, cooldownMs: 5_000 },
+      runPromptJob: async () => {
+        if (fail) throw new Error("boom");
+        return { result: { ok: true } };
+      },
+    });
+    for (let i = 0; i < 2; i++) {
+      engine.enqueueJob({ prompt: `f${i}`, maxAttempts: 1, cwd: dir });
+      await engine.stepOnce();
+    }
+    const tripped = engine.listEvents({ topic: "factory.breaker.tripped" });
+    expect(tripped).toHaveLength(1);
+    expect(tripped[0]).toMatchObject({ scopeKey: "global", payload: { action: "TripFailureLimit", scopeKey: "global" } });
+
+    fail = false;
+    engine.enqueueJob({ prompt: "ok", cwd: dir });
+    await engine.stepOnce();
+    expect(engine.listEvents({ topic: "factory.breaker.recovered" })).toHaveLength(1);
+    expect(engine.listEvents({ topic: "factory.breaker.recovered" })[0]).toMatchObject({
+      scopeKey: "global",
+      payload: { previousState: "open" },
+    });
+    // A further success does not re-announce recovery; an operator reset of a closed breaker is silent.
+    engine.enqueueJob({ prompt: "ok2", cwd: dir });
+    await engine.stepOnce();
+    engine.resetBreaker("global");
+    expect(engine.listEvents({ topic: "factory.breaker.recovered" })).toHaveLength(1);
+  });
+
+  it("exposes job checkpoints through the engine and never throws out of emit", async () => {
+    let release: (() => void) | undefined;
+    const { dir, engine } = await setup({
+      runPromptJob: () =>
+        new Promise((resolve) => {
+          release = () => resolve({ result: { ok: true } });
+        }),
+    });
+    const job = engine.enqueueJob({ prompt: "long", cwd: dir });
+    const stepping = engine.stepOnce();
+    await vi.waitFor(() => expect(engine.getJob(job.id)?.status).toBe("Running"));
+    expect(
+      engine.updateJobCheckpoint(job.id, {
+        version: 1,
+        resumable: false,
+        attempt: 1,
+        stage: "initial_turn_done",
+        conversationId: "c",
+        updatedAt: 5,
+      }),
+    ).toBe(true);
+    expect(engine.getJobCheckpoint(job.id)?.stage).toBe("initial_turn_done");
+    expect(engine.getJob(job.id)?.checkpoint?.stage).toBe("initial_turn_done");
+    release?.();
+    await stepping;
+    expect(engine.getJob(job.id)?.status).toBe("Completed");
+    expect(engine.getJobCheckpoint(job.id)).toBeUndefined();
+    expect(engine.emitExternalEvent({ topic: "factory.custom.x", payload: { big: 1n as unknown as number } })).toBeDefined();
   });
 });

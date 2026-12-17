@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { decideDaemonMergeQueue } from "../verified/daemon.js";
+import { decideDaemonMergeAutoRebase, decideDaemonMergeQueue } from "../verified/daemon.js";
 import { addCloneFirstWorktree, removeWorktree, worktreeRollbackError } from "./clone-first-worktree.js";
 import {
   addOvnfsWorktree,
@@ -763,7 +763,19 @@ export class WorktreeManager {
       };
 
       let rebased = false;
-      if (!dryRun && options.autoRebase === true && !parentTrackedDirty && !(await targetIsAncestor())) {
+      const autoRebase = options.autoRebase === true;
+      // The verified kernel owns every auto-rebase decision. Git facts are probed lazily so
+      // ineligible merges never pay for `merge-base`/`symbolic-ref` calls.
+      const rebaseEligible = !dryRun && autoRebase && !parentTrackedDirty;
+      const ancestor = rebaseEligible ? await targetIsAncestor() : false;
+      const rebaseCandidate = decideDaemonMergeAutoRebase({
+        dryRun,
+        autoRebase,
+        parentTrackedDirty,
+        targetIsAncestor: ancestor,
+        onOwnBranch: true,
+      });
+      if (rebaseCandidate.attemptsRebase) {
         // Only rebase when the worktree is on its own branch; a detached or foreign HEAD would
         // rewrite commits the branch (and the stored baseRef) know nothing about.
         const checkedOutBranch = await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
@@ -773,7 +785,16 @@ export class WorktreeManager {
           (r) => r.stdout.trim(),
           () => "",
         );
-        if (checkedOutBranch === lease.branch) {
+        const onOwnBranch = checkedOutBranch === lease.branch;
+        const rebasePlan = decideDaemonMergeAutoRebase({
+          dryRun,
+          autoRebase,
+          parentTrackedDirty,
+          targetIsAncestor: ancestor,
+          onOwnBranch,
+        });
+        if (rebasePlan.attemptsRebase) {
+          let rebaseSucceeded = false;
           try {
             if (lease.backend === "ovnfs") {
               // An ovnfs checkout has its own object store: bring the target tip over by ref name
@@ -792,7 +813,7 @@ export class WorktreeManager {
             if (lease.backend === "ovnfs") {
               await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef, { force: true });
             }
-            rebased = true;
+            rebaseSucceeded = true;
           } catch {
             // Never leave the worktree mid-rebase; fall through to normal parking.
             await executeFile("git", ["rebase", "--abort"], {
@@ -808,11 +829,33 @@ export class WorktreeManager {
                 })
               ).stdout.trim(),
             );
-            if (fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"))) {
+            const abortLeftMidRebase =
+              fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"));
+            const failed = decideDaemonMergeAutoRebase({
+              dryRun,
+              autoRebase,
+              parentTrackedDirty,
+              targetIsAncestor: ancestor,
+              onOwnBranch,
+              rebaseSucceeded: false,
+              abortLeftMidRebase,
+            });
+            if (failed.action === "AbortFailedError") {
               throw new Error(
                 `Auto-rebase failed and the worktree at ${currentLease.path} is still mid-rebase; resolve it manually (git rebase --abort)`,
               );
             }
+          }
+          if (rebaseSucceeded) {
+            rebased =
+              decideDaemonMergeAutoRebase({
+                dryRun,
+                autoRebase,
+                parentTrackedDirty,
+                targetIsAncestor: ancestor,
+                onOwnBranch,
+                rebaseSucceeded: true,
+              }).action === "RebaseSucceeded";
           }
         }
       }
