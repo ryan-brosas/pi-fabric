@@ -31,6 +31,7 @@ export interface DaemonFactoryEngineOptions {
   onPinsChanged?(pins: number): void;
   onJobSettled?(job: DaemonFactoryJob): void;
   onBreakerTripped?(event: { scopeKey: string; reason: string; action: string; openUntil?: number }): void;
+  countParkedWorktrees?(): number;
 }
 
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -152,7 +153,11 @@ export class DaemonFactoryEngine {
 
   start(): void {
     if (this.#closed) return;
-    this.#store.recoverInflightJobs(this.#now());
+    const recovered = this.#store.recoverInflightJobsWithDag(this.#now());
+    for (const cascaded of recovered.dag.cascaded) {
+      this.#settleWaiters(cascaded);
+      this.#notifyJobSettled(cascaded);
+    }
     this.#syncMeshMonitors();
     this.#emitPins();
     if (!this.#disableTimers) {
@@ -208,6 +213,7 @@ export class DaemonFactoryEngine {
       this.#maxConcurrent,
       this.#now(),
       this.#globalPolicy.spendWindowMs,
+      this.#options.countParkedWorktrees?.(),
     );
   }
 
@@ -216,6 +222,10 @@ export class DaemonFactoryEngine {
       triggerSource?: unknown;
     };
     const job = this.#store.enqueueJob(cleanParams, this.#now());
+    if (job.status === "DeadLetter" || job.status === "Cancelled") {
+      this.#settleWaiters(job);
+      this.#notifyJobSettled(job);
+    }
     this.#emitPins();
     this.wake();
     return job;
@@ -237,9 +247,14 @@ export class DaemonFactoryEngine {
   }
 
   cancelJob(id: string): DaemonFactoryJob {
-    const job = this.#store.cancelJob(id, this.#now());
+    const { job, dag } = this.#store.cancelJobWithDag(id, this.#now());
     this.#settleWaiters(job);
+    for (const cascaded of dag.cascaded) {
+      this.#settleWaiters(cascaded);
+      this.#notifyJobSettled(cascaded);
+    }
     this.#emitPins();
+    if (dag.promoted.length > 0) this.wake();
     return job;
   }
 
@@ -470,6 +485,11 @@ export class DaemonFactoryEngine {
         }
       }
       this.#store.requeueDueRetries(now);
+      const dag = this.#store.reconcileWaitingDeps(now);
+      for (const cascaded of dag.cascaded) {
+        this.#settleWaiters(cascaded);
+        this.#notifyJobSettled(cascaded);
+      }
 
       const availableSlots = this.#maxConcurrent - this.#activeJobs.size;
       if (availableSlots > 0) {
@@ -511,7 +531,7 @@ export class DaemonFactoryEngine {
         }
         const settledAt = this.#now();
         const costUsd = extractOutcomeCostUsd(outcome);
-        const completed = this.#store.completeJob(
+        const { job: completed, dag } = this.#store.completeJobWithDag(
           running.id,
           outcome.result,
           outcome.conversationId,
@@ -531,6 +551,10 @@ export class DaemonFactoryEngine {
           this.#settleWaiters(completed);
           if (completed.status === "Completed") this.#notifyJobSettled(completed);
         }
+        for (const cascaded of dag.cascaded) {
+          this.#settleWaiters(cascaded);
+          this.#notifyJobSettled(cascaded);
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         const costUsd =
@@ -538,7 +562,7 @@ export class DaemonFactoryEngine {
             ? extractPositiveCostUsd((error as { costUsd?: unknown }).costUsd)
             : undefined;
         const settledAt = this.#now();
-        const failed = this.#store.failJob(
+        const { job: failed, dag } = this.#store.failJobWithDag(
           running.id,
           msg,
           (attempts) => Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.max(0, attempts - 1)),
@@ -568,6 +592,10 @@ export class DaemonFactoryEngine {
               );
             }
           }
+        }
+        for (const cascaded of dag.cascaded) {
+          this.#settleWaiters(cascaded);
+          this.#notifyJobSettled(cascaded);
         }
       } finally {
         this.#activeJobs.delete(job.id);
