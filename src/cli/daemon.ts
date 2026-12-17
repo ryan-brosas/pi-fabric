@@ -9,6 +9,7 @@ import {
   type DaemonConversationStatus,
   type DaemonFactoryActorDefinition,
   type DaemonFactoryDependencyFailurePolicy,
+  type DaemonFactoryEvent,
   type DaemonFactoryJob,
   type DaemonFactoryJobKind,
   type DaemonFactoryJobStatus,
@@ -67,7 +68,7 @@ function readPostMergeVerify(result: object): PostMergeVerifySummary | undefined
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|service|omarchy|widget> [options]",
+    "Usage: pi-fabric daemon <start|stop|status|ls|logs|abort|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|events|decisions|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -83,8 +84,10 @@ function daemonUsage(): string {
     "  parked           List parked conversation/job worktrees (parked [--all])",
     "  worktree         Inspect, merge, or clean up a worktree (worktree <diff|merge|cleanup> <id>)",
     "  schedules        List, upsert, or delete factory schedules (schedules [upsert|delete])",
-    "  actors           List, inspect, upsert, delete, or message actors (actors [get|upsert|delete|ask|tell])",
+    "  actors           List, inspect, upsert, delete, toggle, or message actors (actors [get|upsert|delete|enable|disable|ask|tell])",
     "  breakers         List or reset daemon factory circuit breakers (breakers [reset <scopeKey>])",
+    "  events           List or follow factory events (events [--topic <pattern>] [--after <seq>] [--limit <n>] [--follow])",
+    "  decisions        List, answer, or cancel factory decisions (decisions [list|answer|cancel])",
     "  service          Manage systemd --user unit (<install|uninstall|status>)",
     "  omarchy          Manage Omarchy integration & widget (<status|install-plugin|uninstall-plugin>)",
     "  widget           Emit a compact snapshot for bar widgets (daemon + factory + open decisions)",
@@ -115,6 +118,12 @@ function daemonUsage(): string {
     "  --enabled                     Enable schedule or actor (schedules upsert, actors upsert)",
     "  --disabled                    Disable schedule or actor (schedules upsert, actors upsert)",
     "  --data <json>                 JSON payload for actor message (actors ask, actors tell)",
+    "  --topic <pattern>             Filter factory events by topic pattern (events)",
+    "  --after <seq>                 List or stream events after sequence number (events)",
+    "  --follow                      Stream live factory events until interrupted (events)",
+    "  --answer <choice>             Decision answer choice or text (decisions answer)",
+    "  --note <text>                 Optional note when answering a decision (decisions answer)",
+    "  --reason <text>               Optional reason when cancelling a decision (decisions cancel)",
     "  --max-shards <n>              Max shard processes (start, service install)",
     "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start, service install)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
@@ -128,9 +137,9 @@ function daemonUsage(): string {
     "  --unit-dir <dir>              Override systemd --user unit directory (service)",
     "  --target-dir <dir>            Override Omarchy plugin target directory (omarchy)",
     "  --mesh-root <dir>             Override Fabric mesh root for open decision count (widget)",
-    "  --cwd <dir>                   Filter or set working dir (ls, jobs, schedules, actors, widget)",
+    "  --cwd <dir>                   Filter or set working dir (ls, jobs, schedules, actors, decisions, widget)",
     "  --kind <session|agent|actor>  Filter conversations by kind (ls)",
-    "  --status <status>             Filter conversations or jobs by status (ls, jobs)",
+    "  --status <status>             Filter items by status (ls, jobs, decisions)",
     "  --strategy <mode>             Merge strategy for job-merge/worktree merge (ff-only, merge, squash)",
     "  --cleanup                     Remove worktree after successful merge",
     "  --base-ref <ref>              Git ref to base the job worktree on (jobs enqueue)",
@@ -147,7 +156,7 @@ function daemonUsage(): string {
     "  --max-chars <n>               Max diff patch chars for job-diff or worktree diff",
     "  --commit-message <msg>        Commit message override for job-merge or worktree merge",
     "  --verify <cmd>                Run post-merge verification command (job-merge, worktree merge)",
-    "  --limit <n>                   Max rows to list (ls, jobs, default 50)",
+    "  --limit <n>                   Max rows to list (ls, jobs, events, decisions, default 50)",
     "  --lines <n>                   Log lines to print (logs, default 50)",
     "  --agent-dir <dir>             Override Pi agent directory",
     "  --state-dir <dir>             Override daemon state directory",
@@ -189,6 +198,12 @@ interface DaemonSubOptions {
   timeoutMs?: number;
   enabled?: boolean;
   data?: unknown;
+  topic?: string;
+  afterSeq?: number;
+  follow: boolean;
+  answer?: string;
+  note?: string;
+  reason?: string;
   targetId?: string;
   positionalArgs: string[];
   maxShards?: number;
@@ -293,6 +308,7 @@ const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = 
   "--auto-merge": (opts) => { opts.autoMerge = true; },
   "--auto-rebase": (opts) => { opts.autoRebase = true; },
   "--no-auto-rebase": (opts) => { opts.autoRebase = false; },
+  "--follow": (opts) => { opts.follow = true; },
 };
 
 const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) => void> = {
@@ -364,6 +380,19 @@ const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) 
       throw new Error(`Invalid --data JSON: ${error instanceof Error ? error.message : String(error)}`);
     }
   },
+  "--topic": (opts, val) => {
+    const topic = val.trim();
+    if (!topic) throw new Error("--topic must be non-empty");
+    opts.topic = topic;
+  },
+  "--after": (opts, val) => { opts.afterSeq = parseFiniteInt(val, "--after", 0); },
+  "--answer": (opts, val) => {
+    const answer = val.trim();
+    if (!answer) throw new Error("--answer must be non-empty");
+    opts.answer = answer;
+  },
+  "--note": (opts, val) => { opts.note = val; },
+  "--reason": (opts, val) => { opts.reason = val; },
   "--max-shards": (opts, val) => { opts.maxShards = parseFiniteInt(val, "--max-shards", 1); },
   "--idle-exit-ms": (opts, val) => { opts.idleExitMs = parseFiniteInt(val, "--idle-exit-ms", 0); },
   "--context-retention-ms": (opts, val) => { opts.contextRetentionMs = parseFiniteInt(val, "--context-retention-ms", 0); },
@@ -420,6 +449,7 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     cascade: false,
     deleteBranch: false,
     topics: [],
+    follow: false,
     positionalArgs: [],
     noEnable: false,
     noReload: false,
@@ -987,6 +1017,34 @@ async function runActorsDelete(opts: DaemonSubOptions, pathOpts: DaemonPathOpts)
   }
 }
 
+async function runActorsSetEnabled(
+  enabled: boolean,
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const action = enabled ? "enable" : "disable";
+  const idOrName = opts.positionalArgs[1]?.trim();
+  if (!idOrName || opts.positionalArgs.length > 2) {
+    process.stderr.write(`Usage: pi-fabric daemon actors ${action} <id-or-name> [--cwd <dir>] [--json]\n`);
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const { actor } = await client.factoryActorSetEnabled(idOrName, enabled, opts.cwd);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(actor, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `${enabled ? "Enabled" : "Disabled"} actor ${actor.name} (${actor.id}, status=${actor.status}, cwd=${actor.cwd})\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
 async function runActorsMessage(
   mode: "ask" | "tell",
   opts: DaemonSubOptions,
@@ -1036,9 +1094,13 @@ async function runDaemonActorsCli(
   if (action === "get") return runActorsGet(opts, pathOpts);
   if (action === "upsert") return runActorsUpsert(opts, pathOpts);
   if (action === "delete") return runActorsDelete(opts, pathOpts);
+  if (action === "enable") return runActorsSetEnabled(true, opts, pathOpts);
+  if (action === "disable") return runActorsSetEnabled(false, opts, pathOpts);
   if (action === "ask" || action === "tell") return runActorsMessage(action, opts, pathOpts);
   if (action !== undefined) {
-    process.stderr.write(`pi-fabric daemon actors: unknown action ${JSON.stringify(action)} (expected get|upsert|delete|ask|tell)\n`);
+    process.stderr.write(
+      `pi-fabric daemon actors: unknown action ${JSON.stringify(action)} (expected get|upsert|delete|enable|disable|ask|tell)\n`,
+    );
     return 2;
   }
 
@@ -1057,6 +1119,209 @@ async function runDaemonActorsCli(
     for (const actor of actors) {
       process.stdout.write(
         `${actor.id.padEnd(20)} ${actor.status.padEnd(8)} ${actor.enabled ? "enabled " : "disabled"} topics=${(actor.definition.topics ?? []).join(",") || "-"} name=${actor.name} cwd=${actor.cwd}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+function formatFactoryEventHuman(ev: DaemonFactoryEvent): string {
+  const parts = [
+    `#${ev.seq}`,
+    ev.topic,
+    `source=${ev.source}`,
+    ...(ev.scopeKey ? [`scope=${ev.scopeKey}`] : []),
+    ...(ev.jobId ? [`job=${ev.jobId}`] : []),
+    ...(ev.conversationId ? [`conv=${ev.conversationId}`] : []),
+    ...(ev.originActorId ? [`actor=${ev.originActorId}`] : []),
+    ...(ev.cwd ? [`cwd=${ev.cwd}`] : []),
+    `at=${new Date(ev.createdAt).toISOString()}`,
+    ...(Object.keys(ev.payload ?? {}).length > 0 ? [`payload=${JSON.stringify(ev.payload)}`] : []),
+  ];
+  return parts.join(" ");
+}
+
+async function runDaemonEventsCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  if (opts.positionalArgs.length > 0) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon events [--topic <pattern>] [--after <seq>] [--limit <n>] [--follow] [--json]\n",
+    );
+    return 2;
+  }
+  if (opts.follow) {
+    const client = await connectExistingOrFail(opts, pathOpts);
+    if (!client) return 1;
+    try {
+      const watch = await client.factoryEventsWatch(
+        {
+          ...(opts.topic ? { topics: [opts.topic] } : {}),
+          ...(opts.afterSeq !== undefined ? { afterSeq: opts.afterSeq } : {}),
+        },
+        (ev) => {
+          if (opts.json) {
+            process.stdout.write(`${JSON.stringify(ev)}\n`);
+          } else {
+            process.stdout.write(`${formatFactoryEventHuman(ev)}\n`);
+          }
+        },
+      );
+      try {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            process.off("SIGINT", finish);
+            process.off("SIGTERM", finish);
+            clearInterval(closedPoll);
+            resolve();
+          };
+          process.on("SIGINT", finish);
+          process.on("SIGTERM", finish);
+          const closedPoll = setInterval(() => {
+            if (client.closed) finish();
+          }, 200);
+          closedPoll.unref();
+        });
+      } finally {
+        await watch.stop().catch(() => undefined);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+
+  const client = await connectExistingOrEmptyList(opts, pathOpts);
+  if (!client) return 0;
+  try {
+    const { events } = await client.factoryEventsList({
+      ...(opts.topic ? { topic: opts.topic } : {}),
+      ...(opts.afterSeq !== undefined ? { afterSeq: opts.afterSeq } : {}),
+      limit: opts.limit,
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(events, null, 2)}\n`);
+      return 0;
+    }
+    if (events.length === 0) {
+      process.stdout.write("No factory events found.\n");
+      return 0;
+    }
+    for (const ev of events) {
+      process.stdout.write(`${formatFactoryEventHuman(ev)}\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDecisionsAnswer(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  const positionalAnswer = opts.positionalArgs.slice(2).join(" ").trim();
+  const answer = opts.answer ?? (positionalAnswer || undefined);
+  if (!id || !answer || (opts.answer !== undefined && opts.positionalArgs.length > 2)) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon decisions answer <id> --answer <choice> [--note <text>] [--cwd <dir>] [--json]\n",
+    );
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const { decision } = await client.factoryDecisionsAnswer({
+      id,
+      answer,
+      ...(opts.note !== undefined ? { note: opts.note } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Answered decision ${decision.id} (status=${decision.status}, title=${decision.title})\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDecisionsCancel(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): Promise<number> {
+  const id = opts.positionalArgs[1]?.trim();
+  if (!id || opts.positionalArgs.length > 2) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon decisions cancel <id> [--reason <text>] [--cwd <dir>] [--json]\n",
+    );
+    return 2;
+  }
+  const client = await connectExistingOrFail(opts, pathOpts);
+  if (!client) return 1;
+  try {
+    const { decision } = await client.factoryDecisionsCancel({
+      id,
+      ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Cancelled decision ${decision.id} (status=${decision.status}, title=${decision.title})\n`);
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDaemonDecisionsCli(
+  opts: DaemonSubOptions,
+  pathOpts: DaemonPathOpts,
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "answer") return runDecisionsAnswer(opts, pathOpts);
+  if (action === "cancel") return runDecisionsCancel(opts, pathOpts);
+  if (action !== undefined && action !== "list") {
+    process.stderr.write(
+      `pi-fabric daemon decisions: unknown action ${JSON.stringify(action)} (expected list|answer|cancel)\n`,
+    );
+    return 2;
+  }
+  if (action === "list" && opts.positionalArgs.length > 1) {
+    process.stderr.write(
+      "Usage: pi-fabric daemon decisions [list] [--cwd <dir>] [--status <status>] [--limit <n>] [--json]\n",
+    );
+    return 2;
+  }
+
+  const client = await connectExistingOrEmptyList(opts, pathOpts);
+  if (!client) return 0;
+  try {
+    const { decisions } = await client.factoryDecisionsList({
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.status ? { status: opts.status } : {}),
+      limit: opts.limit,
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(decisions, null, 2)}\n`);
+      return 0;
+    }
+    if (decisions.length === 0) {
+      process.stdout.write("No factory decisions found.\n");
+      return 0;
+    }
+    for (const decision of decisions) {
+      const optionsPart = decision.options?.length
+        ? ` options=[${decision.options.map((o) => `${o.id}:${o.label}`).join(", ")}]`
+        : "";
+      const cwdPart = decision.cwd ? ` cwd=${decision.cwd}` : "";
+      process.stdout.write(
+        `${decision.id.padEnd(20)} ${decision.status.padEnd(10)} ${decision.title}${optionsPart}${cwdPart}\n`,
       );
     }
     return 0;
@@ -1663,6 +1928,14 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
 
   if (sub === "breakers") {
     return runDaemonBreakersCli(opts, pathOpts);
+  }
+
+  if (sub === "events") {
+    return runDaemonEventsCli(opts, pathOpts);
+  }
+
+  if (sub === "decisions") {
+    return runDaemonDecisionsCli(opts, pathOpts);
   }
 
   if (sub === "service") {
