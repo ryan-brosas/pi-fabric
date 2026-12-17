@@ -763,22 +763,47 @@ export class WorktreeManager {
 
       let rebased = false;
       if (!dryRun && options.autoRebase === true && !parentTrackedDirty && !(await targetIsAncestor())) {
-        try {
-          const rebaseIdentity = await this.#gitIdentityPrefix(currentLease.path);
-          await executeFile("git", [...rebaseIdentity, "rebase", targetHeadBefore], {
-            cwd: currentLease.path,
-            timeoutMs: REBASE_TIMEOUT_MS,
-          });
-          if (lease.backend === "ovnfs") {
-            await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef, { force: true });
+        // Only rebase when the worktree is on its own branch; a detached or foreign HEAD would
+        // rewrite commits the branch (and the stored baseRef) know nothing about.
+        const checkedOutBranch = await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+          cwd: currentLease.path,
+          timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+        }).then(
+          (r) => r.stdout.trim(),
+          () => "",
+        );
+        if (checkedOutBranch === lease.branch) {
+          try {
+            const rebaseIdentity = await this.#gitIdentityPrefix(currentLease.path);
+            await executeFile("git", [...rebaseIdentity, "rebase", targetHeadBefore], {
+              cwd: currentLease.path,
+              timeoutMs: REBASE_TIMEOUT_MS,
+            });
+            if (lease.backend === "ovnfs") {
+              await preserveOvnfsBranch(lease.gitRoot, lease.path, lease.branch, lease.baseRef, { force: true });
+            }
+            rebased = true;
+          } catch {
+            // Never leave the worktree mid-rebase; fall through to normal parking.
+            await executeFile("git", ["rebase", "--abort"], {
+              cwd: currentLease.path,
+              timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+            }).catch(() => undefined);
+            const gitDir = path.resolve(
+              currentLease.path,
+              (
+                await executeFile("git", ["rev-parse", "--git-dir"], {
+                  cwd: currentLease.path,
+                  timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
+                })
+              ).stdout.trim(),
+            );
+            if (fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"))) {
+              throw new Error(
+                `Auto-rebase failed and the worktree at ${currentLease.path} is still mid-rebase; resolve it manually (git rebase --abort)`,
+              );
+            }
           }
-          rebased = true;
-        } catch {
-          // Never leave the worktree mid-rebase; fall through to normal parking.
-          await executeFile("git", ["rebase", "--abort"], {
-            cwd: currentLease.path,
-            timeoutMs: GIT_SUMMARY_TIMEOUT_MS,
-          }).catch(() => undefined);
         }
       }
       const rebaseInfo = rebased ? { rebased: true as const, rebasedOnto: targetHeadBefore } : {};

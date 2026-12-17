@@ -155,6 +155,26 @@ describe("merge autoRebase", () => {
     expect(fs.existsSync(path.join(gitDir, "rebase-merge"))).toBe(false);
   });
 
+  it("skips auto-rebase on a detached HEAD and leaves baseRef untouched", async () => {
+    const manager = new WorktreeManager();
+    const id = "dh00000011112222";
+    const { root, lease } = await setupMovedBase(manager, id);
+    const originalBase = lease.baseRef;
+    const branchBefore = git(lease.path, "rev-parse", "HEAD");
+    const rootBefore = git(root, "rev-parse", "HEAD");
+    git(lease.path, "checkout", "-q", "--detach");
+    const result = await manager.merge(id, { strategy: "ff-only", autoRebase: true });
+    expect(result.rebased).toBeUndefined();
+    expect(result.merged).toBe(false);
+    expect(result).toMatchObject({ parked: true, parkReason: "diverged" });
+    expect(git(lease.path, "rev-parse", "HEAD")).toBe(branchBefore);
+    expect(git(root, "rev-parse", "HEAD")).toBe(rootBefore);
+    expect(manager.get(id)?.baseRef).toBe(originalBase);
+    const gitDir = path.resolve(lease.path, git(lease.path, "rev-parse", "--git-dir"));
+    expect(fs.existsSync(path.join(gitDir, "rebase-merge"))).toBe(false);
+    expect(fs.existsSync(path.join(gitDir, "rebase-apply"))).toBe(false);
+  });
+
   it("dryRun never rebases", async () => {
     const manager = new WorktreeManager();
     const id = "dr00000011112222";

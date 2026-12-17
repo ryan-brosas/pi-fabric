@@ -288,6 +288,11 @@ const gitToplevel = (cwd: string): Promise<string | undefined> =>
     });
   });
 
+const gitRefExists = (cwd: string, ref: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    execFileCb("git", ["show-ref", "--verify", "--quiet", ref], { cwd }, (error) => resolve(!error));
+  });
+
 /** Only internal server code may set per-conversation shard sandbox mode. */
 const stripUntrustedConversationFields = <T extends Record<string, unknown>>(params: T): T => {
   if (!Object.hasOwn(params, "bashSandbox")) return params;
@@ -2294,7 +2299,7 @@ export class FabricDaemonServer {
           existingLease = undefined;
         }
       }
-      const startPoint = existingLease ? undefined : await this.#resolveJobStartPoint(job).catch(() => undefined);
+      const startPoint = existingLease ? undefined : await this.#resolveJobStartPoint(job);
       const lease =
         existingLease?.lease ??
         (await this.#worktrees.create(
@@ -2568,7 +2573,21 @@ export class FabricDaemonServer {
   /** Git ref a chained job's worktree should start from, preserving unmerged ovnfs upstream branches first. */
   async #resolveJobStartPoint(job: DaemonFactoryJob): Promise<string | undefined> {
     const upstreams = this.#upstreamEntries(job);
-    if (upstreams.length === 0 && typeof job.payload.baseRef !== "string") return undefined;
+    const explicitBaseRef = typeof job.payload.baseRef === "string" && job.payload.baseRef.trim() !== "";
+    const baseJobId =
+      typeof job.payload.baseJobId === "string" && job.payload.baseJobId.trim() ? job.payload.baseJobId.trim() : undefined;
+    // An explicit baseJobId is honored even when it is not a dependency; baseRef and chainWorktree:false still win.
+    const useBaseJob = baseJobId !== undefined && !explicitBaseRef && job.payload.chainWorktree !== false;
+    if (useBaseJob && !upstreams.some((entry) => entry.jobId === baseJobId)) {
+      const baseJob = this.#factoryStore.getJob(baseJobId);
+      if (!baseJob) throw new Error(`Unknown baseJobId: ${baseJobId}`);
+      upstreams.push({
+        jobId: baseJobId,
+        job: baseJob,
+        fallbackWorktree: baseJob.conversationId ? this.#indexDb.get(baseJob.conversationId)?.worktree : undefined,
+      });
+    }
+    if (upstreams.length === 0 && !explicitBaseRef) return undefined;
     const targetGitRoot = await gitToplevel(job.cwd);
     if (!targetGitRoot) return undefined;
     for (const entry of upstreams) {
@@ -2580,7 +2599,15 @@ export class FabricDaemonServer {
         // Best-effort: fall through to whatever ref already exists.
       }
     }
-    return resolveUpstreamWorktreeStartPoint({ job, upstreams, targetGitRoot });
+    const startPoint = resolveUpstreamWorktreeStartPoint({ job, upstreams, targetGitRoot });
+    if (startPoint?.startsWith("refs/heads/") && !(await gitRefExists(targetGitRoot, startPoint))) {
+      if (useBaseJob) {
+        throw new Error(`baseJobId ${baseJobId} branch ${startPoint} no longer exists in ${targetGitRoot}`);
+      }
+      // The upstream was merged and its branch deleted: start from HEAD instead.
+      return undefined;
+    }
+    return startPoint;
   }
 
   #updateWorktreeParkState(

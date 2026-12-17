@@ -125,13 +125,36 @@ export const addOvnfsWorktree = async (
   }
 
   try {
-    const checkoutArgs = parentCheckout && startPoint
-      ? ["checkout", "-qb", options.branch, startPoint]
-      : ["checkout", "-qb", options.branch];
-    await executeFile("git", checkoutArgs, {
-      cwd: checkoutPath,
-      timeoutMs: OVNFS_TIMEOUT_MS,
-    });
+    if (parentCheckout && startPoint) {
+      // The forked checkout may not contain the start point (e.g. an unmerged upstream branch of the parent repo).
+      const known = await executeFile("git", ["rev-parse", "--verify", "--quiet", `${startPoint}^{commit}`], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      }).then(
+        () => true,
+        () => false,
+      );
+      if (known) {
+        await executeFile("git", ["checkout", "-qb", options.branch, startPoint], {
+          cwd: checkoutPath,
+          timeoutMs: OVNFS_TIMEOUT_MS,
+        });
+      } else {
+        await executeFile("git", ["fetch", "--no-tags", options.gitRoot, startPoint], {
+          cwd: checkoutPath,
+          timeoutMs: OVNFS_TIMEOUT_MS,
+        });
+        await executeFile("git", ["checkout", "-qb", options.branch, "FETCH_HEAD"], {
+          cwd: checkoutPath,
+          timeoutMs: OVNFS_TIMEOUT_MS,
+        });
+      }
+    } else {
+      await executeFile("git", ["checkout", "-qb", options.branch], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      });
+    }
     return { path: checkoutPath, checkoutName: options.checkoutName };
   } catch (error) {
     try {

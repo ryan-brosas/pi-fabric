@@ -499,6 +499,126 @@ describe("Wave 5 daemon integration", () => {
     expect(git(h.repoDir, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
   }, 60_000);
 
+  it("forwards autoRebase through the shard agents.merge and factory.mergeJob bridges", async () => {
+    let execCode = "";
+    const fixture = createModelsFixture({
+      fast: (ctx) => {
+        const prompt = lastMessageText(ctx.messages);
+        if (prompt.includes("EXEC_MERGE")) {
+          return fauxAssistantMessage([fauxToolCall("fabric_exec", { code: execCode })], { stopReason: "toolUse" });
+        }
+        return fauxAssistantMessage("ok");
+      },
+    });
+    const h = await startHarness(fixture);
+    const wtManager = new WorktreeManager();
+    const makeLease = async (id: string, name: string) => {
+      const lease = await wtManager.create(id, h.repoDir, name, true);
+      await h.client.createConversation({
+        id,
+        kind: "agent",
+        name,
+        cwd: lease.cwd,
+        worktree: {
+          gitRoot: lease.gitRoot,
+          path: lease.path,
+          cwd: lease.cwd,
+          branch: lease.branch,
+          ...(lease.baseRef ? { baseRef: lease.baseRef } : {}),
+          backend: "git",
+        },
+      });
+      return lease;
+    };
+    const runExec = async (code: string) => {
+      execCode = code;
+      const job = await h.client.factoryEnqueueJob({ prompt: "EXEC_MERGE", cwd: h.repoDir, worktree: false });
+      await settled(h, job.id);
+    };
+
+    // agents.merge: the second branch diverges once the first lands; only autoRebase can fast-forward it.
+    const a = await makeLease("conv-fx-a", "fx-a");
+    const b = await makeLease("conv-fx-b", "fx-b");
+    commitFile(a.path, "fx-a.txt", "a\n");
+    commitFile(b.path, "fx-b.txt", "b\n");
+    expect((await h.server.mergeConversation("conv-fx-a", { strategy: "ff-only", cleanup: false })).merged).toBe(true);
+    await runExec(`return await agents.merge({ id: "conv-fx-b", strategy: "ff-only", cleanup: false, autoRebase: true });`);
+    expect(fs.existsSync(path.join(h.repoDir, "fx-b.txt"))).toBe(true);
+
+    // factory.mergeJob: same shape through the factory bridge.
+    const j1 = await h.client.factoryEnqueueJob({ prompt: "J1", cwd: h.repoDir, worktree: true, autoMerge: false });
+    const j2 = await h.client.factoryEnqueueJob({ prompt: "J2", cwd: h.repoDir, worktree: true, autoMerge: false });
+    const wt1 = worktreeOf(await settled(h, j1.id));
+    const wt2 = worktreeOf(await settled(h, j2.id));
+    commitFile(wt1.path, "fx-j1.txt", "j1\n");
+    commitFile(wt2.path, "fx-j2.txt", "j2\n");
+    expect((await h.client.factoryMergeJob(j1.id, { strategy: "ff-only", cleanup: false })).merged).toBe(true);
+    await runExec(`return await factory.mergeJob({ id: ${JSON.stringify(j2.id)}, strategy: "ff-only", cleanup: false, autoRebase: true });`);
+    expect(fs.existsSync(path.join(h.repoDir, "fx-j2.txt"))).toBe(true);
+  }, 90_000);
+
+  it("chains from an explicit baseJobId that is not a dependency and fails loudly when it is unknown", async () => {
+    const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }));
+    const upstream = await h.client.factoryEnqueueJob({ prompt: "BASE", cwd: h.repoDir, worktree: true, autoMerge: false });
+    const upstreamWt = worktreeOf(await settled(h, upstream.id));
+    const upstreamSha = commitFile(upstreamWt.path, "base.txt", "from-base\n");
+
+    const chained = await h.client.factoryEnqueueJob({
+      prompt: "CHAIN_BY_BASE_JOB",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      baseJobId: upstream.id,
+    });
+    const chainedWt = worktreeOf(await settled(h, chained.id));
+    expect(chainedWt.baseRef).toBe(upstreamSha);
+    expect(fs.readFileSync(path.join(chainedWt.path, "base.txt"), "utf8")).toBe("from-base\n");
+
+    const unknown = await h.client.factoryEnqueueJob({
+      prompt: "UNKNOWN_BASE",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      maxAttempts: 1,
+      baseJobId: "job-does-not-exist",
+    });
+    const dead = await settled(h, unknown.id, "DeadLetter");
+    expect(dead.error).toContain("Unknown baseJobId: job-does-not-exist");
+
+    // Explicit baseJobId whose branch is gone fails loudly instead of silently starting from HEAD.
+    git(h.repoDir, "worktree", "remove", "--force", upstreamWt.path);
+    git(h.repoDir, "branch", "-D", "-f", upstreamWt.branch);
+    const gone = await h.client.factoryEnqueueJob({
+      prompt: "GONE_BASE",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      maxAttempts: 1,
+      baseJobId: upstream.id,
+    });
+    const goneDead = await settled(h, gone.id, "DeadLetter");
+    expect(goneDead.error).toContain(upstream.id);
+  }, 90_000);
+
+  it("falls back to HEAD when a chained upstream branch was merged and deleted", async () => {
+    const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }));
+    const upstream = await h.client.factoryEnqueueJob({ prompt: "UP", cwd: h.repoDir, worktree: true, autoMerge: false });
+    const upstreamWt = worktreeOf(await settled(h, upstream.id));
+    commitFile(upstreamWt.path, "gone.txt", "x\n");
+    git(h.repoDir, "worktree", "remove", "--force", upstreamWt.path);
+    git(h.repoDir, "branch", "-D", "-f", upstreamWt.branch);
+    const child = await h.client.factoryEnqueueJob({
+      prompt: "CHILD",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      dependsOn: [upstream.id],
+    });
+    const childWt = worktreeOf(await settled(h, child.id));
+    expect(childWt.baseRef).toBe(git(h.repoDir, "rev-parse", "HEAD"));
+    expect(fs.existsSync(path.join(childWt.path, "gone.txt"))).toBe(false);
+  }, 60_000);
+
   it("strips bashSandbox from external RPC params while internal creates validate it", async () => {
     const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }));
     // An untrusted client cannot set (or even trip validation on) the shard sandbox mode.

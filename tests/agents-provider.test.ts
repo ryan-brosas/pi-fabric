@@ -3033,6 +3033,18 @@ describe("AgentsProvider switchModel", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
+  it("agents.merge forwards autoRebase to the worktree manager and ignores non-boolean values", async () => {
+    const { provider, agents } = setup();
+    vi.spyOn(agents, "worktreeLease").mockReturnValue({} as never);
+    const merge = vi.spyOn(agents, "mergeWorktree").mockResolvedValue({ merged: true } as never);
+    await provider.invoke("merge", { id: "agent-1", strategy: "ff-only", autoRebase: true }, context);
+    expect(merge).toHaveBeenLastCalledWith("agent-1", expect.objectContaining({ strategy: "ff-only", autoRebase: true }));
+    await provider.invoke("merge", { id: "agent-1", autoRebase: false }, context);
+    expect(merge).toHaveBeenLastCalledWith("agent-1", expect.objectContaining({ autoRebase: false }));
+    await provider.invoke("merge", { id: "agent-1", autoRebase: "yes" }, context);
+    expect(merge.mock.calls.at(-1)?.[1]).not.toHaveProperty("autoRebase");
+  });
+
   it("enqueue validates modelMatch exact before reaching the daemon and forwards the exact model", async () => {
     const factoryEnqueueJob = vi.fn(async (params: Record<string, unknown>) => ({ id: "job-1", ...params }));
     const connect = vi

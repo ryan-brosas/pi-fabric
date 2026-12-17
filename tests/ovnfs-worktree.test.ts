@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   calls: [] as Array<{ command: string; args: string[] }>,
   failOvnfsRm: false,
   failGitCheckout: false,
+  afterFork: undefined as ((dest: string) => void) | undefined,
 }));
 
 vi.mock("../src/agents/transports/process-utils.js", async (importOriginal) => {
@@ -48,6 +49,7 @@ vi.mock("../src/agents/transports/process-utils.js", async (importOriginal) => {
           fs.cpSync(parentDir, dest, { recursive: true });
           execFileSync("git", ["config", "ovnfs.checkout", coName], { cwd: dest });
           state.checkouts.set(coName, dest);
+          state.afterFork?.(dest);
           return { stdout: `${dest}\n`, stderr: "", exitCode: 0 };
         }
         if (sub === "rm") {
@@ -112,6 +114,7 @@ afterEach(() => {
   state.fusermountAvailable = true;
   state.failOvnfsRm = false;
   state.failGitCheckout = false;
+  state.afterFork = undefined;
   state.checkouts.clear();
   state.calls.length = 0;
   for (const root of roots.splice(0)) {
@@ -181,6 +184,47 @@ describe("ovnfs worktree backend", () => {
 
     await manager.cleanup(childId, true);
     await manager.cleanup(ID, true);
+  });
+
+  it("fetches a startPoint missing from the forked checkout before branching", async () => {
+    const repo = initRepo();
+    const manager = new WorktreeManager();
+    const parent = await manager.create(ID, repo, "parent", false, { backend: "ovnfs" });
+    const parentBranch = git(parent.path, "symbolic-ref", "--short", "HEAD").trim();
+    git(parent.path, "config", "user.name", "Test");
+    git(parent.path, "config", "user.email", "test@example.invalid");
+    git(parent.path, "checkout", "-qb", "side");
+    fs.writeFileSync(path.join(parent.path, "side.txt"), "side\n");
+    git(parent.path, "add", "side.txt");
+    git(parent.path, "commit", "-qm", "side commit");
+    const sideSha = git(parent.path, "rev-parse", "HEAD").trim();
+    git(parent.path, "checkout", "-q", parentBranch);
+    // Simulate a fork that lacks the upstream branch entirely.
+    state.afterFork = (dest) => {
+      git(dest, "branch", "-D", "side");
+      git(dest, "reflog", "expire", "--expire=now", "--all");
+      git(dest, "gc", "-q", "--prune=now");
+    };
+    const childId = "dddddddd1234567890eeeeeeeeeeeeeeee";
+    const child = await manager.create(childId, parent.path, "child", false, {
+      backend: "ovnfs",
+      startPoint: "refs/heads/side",
+    });
+
+    const fetchCall = state.calls.find((c) => c.command === "git" && c.args[0] === "fetch");
+    expect(fetchCall?.args).toEqual(["fetch", "--no-tags", parent.path, sideSha]);
+    expect(git(child.path, "rev-parse", "HEAD").trim()).toBe(sideSha);
+    expect(git(child.path, "symbolic-ref", "--short", "HEAD").trim()).toBe(child.branch);
+
+    // A start point the fork already has branches directly, with no fetch.
+    state.calls.length = 0;
+    state.afterFork = undefined;
+    const direct = await manager.create("ffffffff1234567890eeeeeeeeeeeeeeee", parent.path, "direct", false, {
+      backend: "ovnfs",
+      startPoint: "refs/heads/side",
+    });
+    expect(state.calls.some((c) => c.command === "git" && c.args[0] === "fetch")).toBe(false);
+    expect(git(direct.path, "rev-parse", "HEAD").trim()).toBe(sideSha);
   });
 
   it("preserves commits in parent repo when cleanup runs with deleteBranch=false", async () => {

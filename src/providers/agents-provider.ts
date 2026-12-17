@@ -1179,6 +1179,7 @@ export class AgentsProvider implements FabricProvider {
           ...(typeof args.dryRun === "boolean" ? { dryRun: args.dryRun } : {}),
           ...(typeof args.cleanup === "boolean" ? { cleanup: args.cleanup } : {}),
           ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
+          ...(typeof args.autoRebase === "boolean" ? { autoRebase: args.autoRebase } : {}),
         };
         let daemonVerify: CodingPipelineVerifyInput | undefined;
         if (args.verify !== undefined) {

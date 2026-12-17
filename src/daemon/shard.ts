@@ -119,6 +119,7 @@ export interface DaemonShardCoordinatorBridge {
       deleteBranch?: boolean;
       autoCommit?: boolean;
       parkOnDirtyParent?: boolean;
+      autoRebase?: boolean;
     },
   ): Promise<AgentWorktreeMergeResult>;
   cleanupAgentWorktree?(id: string, deleteBranch?: boolean): Promise<{ cleanedUp: boolean }>;
@@ -161,6 +162,7 @@ export interface DaemonShardCoordinatorBridge {
       parkOnDirtyParent?: boolean;
       verify?: CodingPipelineVerifyInput;
       onlyWhenBaseMoved?: boolean;
+      autoRebase?: boolean;
     },
   ): Promise<AgentWorktreeMergeResult>;
   factoryUpsertSchedule?(params: DaemonFactoryScheduleUpsertParams): Promise<DaemonFactorySchedule>;
@@ -743,6 +745,7 @@ export class DaemonShard {
             ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
             ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
             ...(typeof args.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: args.parkOnDirtyParent } : {}),
+            ...(typeof args.autoRebase === "boolean" ? { autoRebase: args.autoRebase } : {}),
           });
         },
         cleanup: async (args) => {
@@ -967,6 +970,7 @@ export class DaemonShard {
             ...(typeof args.deleteBranch === "boolean" ? { deleteBranch: args.deleteBranch } : {}),
             ...(typeof args.autoCommit === "boolean" ? { autoCommit: args.autoCommit } : {}),
             ...(typeof args.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: args.parkOnDirtyParent } : {}),
+            ...(typeof args.autoRebase === "boolean" ? { autoRebase: args.autoRebase } : {}),
             ...(verify !== undefined ? { verify } : {}),
             ...(typeof args.onlyWhenBaseMoved === "boolean" ? { onlyWhenBaseMoved: args.onlyWhenBaseMoved } : {}),
           });
