@@ -2398,7 +2398,7 @@ export class FabricDaemonServer {
 
   #trackPipelineTask(task: Promise<void>): void {
     this.#pipelineTasks.add(task);
-    void task.finally(() => {
+    void task.catch(() => undefined).finally(() => {
       this.#pipelineTasks.delete(task);
     });
   }
@@ -2474,6 +2474,13 @@ export class FabricDaemonServer {
           pipeline.commit = cp.commit;
         }
         pipeline.merge = cp.merge;
+        if (cp.merge.cleanedUp) {
+          activeWorktree = undefined;
+          this.#indexDb.setWorktree(conversationId, null);
+        } else if (cp.worktree) {
+          activeWorktree = cp.worktree;
+          this.#indexDb.setWorktree(conversationId, cp.worktree);
+        }
       } else {
         if (opts.verifyCfg) {
           const verifyBaseline = deserializeOracleBaseline(cp?.oracleBaseline) ?? opts.oracleBaseline;
@@ -2538,6 +2545,7 @@ export class FabricDaemonServer {
             }
             const earlyFix = earlyBySub.get(fixSub.submissionId);
             this.#earlyTurnSettlements.delete(conversationId);
+            if (abortCtrl.signal.aborted || this.#closing) return false;
             const repairTurn = earlyFix ?? await this.#waitForTurnSettlement(conversationId, fixSub.submissionId);
             totalUsage = mergeAgentUsage(totalUsage, repairTurn.usage);
             lastTurn = repairTurn;
@@ -2605,67 +2613,58 @@ export class FabricDaemonServer {
       }
 
       if (opts.hasWorktree && opts.autoMergeCfg) {
-        if (cp && stageAtLeast(cp.stage, "merged") && cp.merge) {
-          pipeline.merge = cp.merge;
-          if (cp.merge.cleanedUp) {
-            activeWorktree = undefined;
-          } else if (cp.worktree) {
-            activeWorktree = cp.worktree;
-          }
-        } else {
-          const cpCfg = this.#codingPipelineDefaults;
-          const shouldVerifyAfterMerge =
-            Boolean(opts.verifyCfg) &&
-            cpCfg.verifyAfterMerge !== false &&
-            opts.autoMergeCfg.verifyAfterMerge !== false;
-          const mergeRes = await this.#worktrees.merge(conversationId, {
-            ...(opts.autoMergeCfg.strategy ? { strategy: opts.autoMergeCfg.strategy } : {}),
-            ...(opts.autoMergeCfg.cleanup !== undefined ? { cleanup: opts.autoMergeCfg.cleanup } : {}),
-            ...(opts.autoMergeCfg.deleteBranch !== undefined ? { deleteBranch: opts.autoMergeCfg.deleteBranch } : {}),
-            parkOnDirtyParent:
-              opts.autoMergeCfg.parkOnDirtyParent ?? cpCfg.parkOnDirtyParent ?? true,
-            autoCommit: true,
-            autoRebase: opts.autoMergeCfg.autoRebase ?? cpCfg.autoRebase ?? false,
-            ...(opts.autoMergeCfg.commitMessage ?? opts.commitMessage
-              ? { commitMessage: opts.autoMergeCfg.commitMessage ?? opts.commitMessage }
-              : {}),
-            ...(shouldVerifyAfterMerge && opts.verifyCfg
-              ? {
-                  verify: {
-                    command: opts.verifyCfg.command,
-                    timeoutMs: opts.verifyCfg.timeoutMs,
-                    maxOutputChars: opts.verifyCfg.maxOutputChars,
-                    sandbox: opts.verifyCfg.sandbox,
-                    allowNetwork: opts.verifyCfg.allowNetwork,
-                    ...(opts.verifyCfg.envAllowlist ? { envAllowlist: opts.verifyCfg.envAllowlist } : {}),
-                    signal: abortCtrl.signal,
-                  },
-                  onlyWhenBaseMoved: true,
-                }
-              : {}),
+        const cpCfg = this.#codingPipelineDefaults;
+        const shouldVerifyAfterMerge =
+          Boolean(opts.verifyCfg) &&
+          cpCfg.verifyAfterMerge !== false &&
+          opts.autoMergeCfg.verifyAfterMerge !== false;
+        const mergeRes = await this.#worktrees.merge(conversationId, {
+          ...(opts.autoMergeCfg.strategy ? { strategy: opts.autoMergeCfg.strategy } : {}),
+          ...(opts.autoMergeCfg.cleanup !== undefined ? { cleanup: opts.autoMergeCfg.cleanup } : {}),
+          ...(opts.autoMergeCfg.deleteBranch !== undefined ? { deleteBranch: opts.autoMergeCfg.deleteBranch } : {}),
+          parkOnDirtyParent:
+            opts.autoMergeCfg.parkOnDirtyParent ?? cpCfg.parkOnDirtyParent ?? true,
+          autoCommit: true,
+          autoRebase: opts.autoMergeCfg.autoRebase ?? cpCfg.autoRebase ?? false,
+          ...(opts.autoMergeCfg.commitMessage ?? opts.commitMessage
+            ? { commitMessage: opts.autoMergeCfg.commitMessage ?? opts.commitMessage }
+            : {}),
+          ...(shouldVerifyAfterMerge && opts.verifyCfg
+            ? {
+                verify: {
+                  command: opts.verifyCfg.command,
+                  timeoutMs: opts.verifyCfg.timeoutMs,
+                  maxOutputChars: opts.verifyCfg.maxOutputChars,
+                  sandbox: opts.verifyCfg.sandbox,
+                  allowNetwork: opts.verifyCfg.allowNetwork,
+                  ...(opts.verifyCfg.envAllowlist ? { envAllowlist: opts.verifyCfg.envAllowlist } : {}),
+                  signal: abortCtrl.signal,
+                },
+                onlyWhenBaseMoved: true,
+              }
+            : {}),
+        });
+        pipeline.merge = mergeRes;
+        activeWorktree = this.#updateWorktreeParkState(
+          conversationId,
+          activeWorktree,
+          mergeRes,
+          false,
+        );
+        persistCheckpoint?.({
+          stage: "merged",
+          merge: mergeRes,
+          ...(activeWorktree ? { worktree: activeWorktree } : {}),
+          ...(totalUsage ? { totalUsage } : {}),
+        });
+        if (mergeRes.parked && mergeRes.parkReason === "post_merge_verify_failed") {
+          void this.#sendAlertNotification({
+            title: "Post-merge verification failed",
+            body: `${conversationId}: ${mergeRes.branch} -> ${mergeRes.targetBranch} (worktree parked)`,
+            category: "factory.merge_parked",
+            urgency: "critical",
+            glyph: "󰘬",
           });
-          pipeline.merge = mergeRes;
-          activeWorktree = this.#updateWorktreeParkState(
-            conversationId,
-            activeWorktree,
-            mergeRes,
-            false,
-          );
-          persistCheckpoint?.({
-            stage: "merged",
-            merge: mergeRes,
-            ...(activeWorktree ? { worktree: activeWorktree } : {}),
-            ...(totalUsage ? { totalUsage } : {}),
-          });
-          if (mergeRes.parked && mergeRes.parkReason === "post_merge_verify_failed") {
-            void this.#sendAlertNotification({
-              title: "Post-merge verification failed",
-              body: `${conversationId}: ${mergeRes.branch} -> ${mergeRes.targetBranch} (worktree parked)`,
-              category: "factory.merge_parked",
-              urgency: "critical",
-              glyph: "󰘬",
-            });
-          }
         }
       }
       }
@@ -2885,8 +2884,7 @@ export class FabricDaemonServer {
             : await isGitRepository(job.cwd);
 
     let effectiveCwd = job.cwd;
-    let worktreeMeta: DaemonConversationWorktreeMeta | undefined =
-      alreadyMergedCleanedUp ? existingCp?.worktree : undefined;
+    let worktreeMeta: DaemonConversationWorktreeMeta | undefined;
     if (shouldWorktree) {
       let existingLease = this.#resolveWorktreeLease(conversationId);
       if (!existingLease && resumedWorktree && existingCp?.worktree) {
@@ -2921,7 +2919,16 @@ export class FabricDaemonServer {
           false,
           { ...this.#worktreeDefaults, ...(startPoint ? { startPoint } : {}) },
         ));
-      worktreeMeta = leaseToWorktreeMeta(lease);
+      const leasedMeta = leaseToWorktreeMeta(lease);
+      worktreeMeta =
+        resumedWorktree && existingCp?.worktree
+          ? {
+              ...leasedMeta,
+              ...(existingCp.worktree.baseRef ? { baseRef: existingCp.worktree.baseRef } : {}),
+              ...(existingCp.worktree.parkReason !== undefined ? { parkReason: existingCp.worktree.parkReason } : {}),
+              ...(existingCp.worktree.parkedAt !== undefined ? { parkedAt: existingCp.worktree.parkedAt } : {}),
+            }
+          : leasedMeta;
       effectiveCwd = lease.cwd;
       const setupCmd =
         typeof payload.worktreeSetup === "string" && payload.worktreeSetup.trim()
@@ -2958,7 +2965,7 @@ export class FabricDaemonServer {
       effectiveCwd,
       this.#codingPipelineDefaults,
     );
-    const autoCommit = worktreeMeta
+    const autoCommit = (worktreeMeta || alreadyMergedCleanedUp)
       ? payload.autoCommit !== false
       : false;
     const autoMergeCfg = normalizeAutoMergeConfig(
@@ -2983,12 +2990,13 @@ export class FabricDaemonServer {
     ].filter(Boolean);
     const effectiveSystemPrompt = systemPromptParts.length > 0 ? systemPromptParts.join("\n\n") : undefined;
 
+    const resolvedProjectRoot = worktreeMeta?.gitRoot ?? existingCp?.worktree?.gitRoot;
     const conversation = await this.createConversation({
       id: conversationId,
       kind: job.kind === "agent" ? "agent" : "session",
       name: typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : `job-${job.id.slice(4, 12)}`,
       cwd: effectiveCwd,
-      ...(worktreeMeta ? { projectRoot: worktreeMeta.gitRoot } : {}),
+      ...(resolvedProjectRoot ? { projectRoot: resolvedProjectRoot } : {}),
       ...(job.rootId ? { rootId: job.rootId } : {}),
       ...(attemptModel ? { model: attemptModel } : {}),
       ...(payload.modelMatch === "exact" || payload.modelMatch === "fallback" ? { modelMatch: payload.modelMatch } : {}),
@@ -3004,16 +3012,19 @@ export class FabricDaemonServer {
       updateIfExists: true,
       ...(worktreeMeta ? { worktree: worktreeMeta } : {}),
     });
+    if (alreadyMergedCleanedUp) {
+      this.#indexDb.setWorktree(conversation.id, null);
+    }
     this.#factoryStore.markJobRunning(job.id, conversation.id);
     const requestId = `${job.id}:a${job.attempts}:${randomUUID().slice(0, 8)}`;
-    if (verifyCfg || (worktreeMeta && (autoCommit || autoMergeCfg))) {
+    if (verifyCfg || alreadyMergedCleanedUp || (worktreeMeta && (autoCommit || autoMergeCfg))) {
       await this.#startConversationWithPipeline({
         conversationId: conversation.id,
         cwd: effectiveCwd,
-        observationCwd: worktreeMeta?.gitRoot ?? job.cwd,
+        observationCwd: resolvedProjectRoot ?? job.cwd,
         content: effectiveText,
         requestId,
-        hasWorktree: Boolean(worktreeMeta),
+        hasWorktree: Boolean(worktreeMeta) || alreadyMergedCleanedUp,
         autoCommit,
         checkpointJobId: job.id,
         checkpointAttempt: job.attempts,

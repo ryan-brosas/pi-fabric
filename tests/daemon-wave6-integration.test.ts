@@ -1100,7 +1100,101 @@ describe("FabricDaemonServer Wave 6 integration", () => {
       return g?.status === "Completed" ? g : undefined;
     });
     expect(fs.existsSync(removedWtPath)).toBe(false);
-    expect((finishedMerged.result as { pipeline?: { merge?: { cleanedUp?: boolean } } })?.pipeline?.merge?.cleanedUp).toBe(true);
+    const finishedMergedRes = finishedMerged.result as {
+      pipeline?: { merge?: { cleanedUp?: boolean } };
+      worktree?: unknown;
+    };
+    expect(finishedMergedRes?.pipeline?.merge?.cleanedUp).toBe(true);
+    expect(finishedMergedRes?.worktree).toBeUndefined();
+    expect((await client1!.getConversation(`job:${mergedJob.id}`)).worktree).toBeUndefined();
+
+    // Part 1b: merged with parked: true preserves parkReason/parkedAt on result and conversation indexDb.
+    const rootParked = makeTempDir("pf-w6-merged-parked-");
+    const agentDirParked = path.join(rootParked, "agent");
+    const runtimeDirParked = path.join(rootParked, "run");
+    const stateDirParked = path.join(rootParked, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION);
+    const repoDirParked = path.join(rootParked, "repo");
+    initGitRepo(repoDirParked);
+    const headShaParked = git(repoDirParked, "rev-parse", "HEAD");
+    const parkedWtPath = path.join(rootParked, "parked-worktree");
+    git(repoDirParked, "worktree", "add", "-b", "feat-already-parked", parkedWtPath, "HEAD");
+
+    const seedStoreParked = await DaemonFactoryStore.open(path.join(stateDirParked, "factory.sqlite"));
+    const parkedJob = seedStoreParked.enqueueJob(
+      { prompt: "already-parked-job", cwd: repoDirParked, verify: "true", autoMerge: { cleanup: true } },
+      1_000,
+    );
+    expect(seedStoreParked.claimNextDueJobs(1, 1_000).map((j) => j.id)).toEqual([parkedJob.id]);
+    seedStoreParked.markJobRunning(parkedJob.id, `job:${parkedJob.id}`);
+    seedStoreParked.updateJobCheckpoint(parkedJob.id, {
+      version: 1,
+      resumable: false,
+      attempt: 0,
+      stage: "merged",
+      conversationId: `job:${parkedJob.id}`,
+      worktree: {
+        path: parkedWtPath,
+        cwd: parkedWtPath,
+        branch: "feat-already-parked",
+        baseRef: headShaParked,
+        gitRoot: repoDirParked,
+        backend: "git",
+        parkReason: "conflicts",
+        parkedAt: 1_090,
+      },
+      worktreeSetupDone: true,
+      firstTurn: { text: "parked text", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0.01 } },
+      totalUsage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+      verify: { phase: "Passed", fixRounds: 0, attempts: [] },
+      commit: { committed: true, sha: headShaParked, changedFiles: [] },
+      merge: {
+        merged: false,
+        branch: "feat-already-parked",
+        targetBranch: "main",
+        strategy: "merge",
+        parked: true,
+        parkReason: "conflicts",
+        cleanedUp: false,
+      },
+      updatedAt: 1_100,
+    });
+    seedStoreParked.close();
+
+    const serverParked = await FabricDaemonServer.start({
+      agentDir: agentDirParked,
+      runtimeDir: runtimeDirParked,
+      stateDir: stateDirParked,
+      buildHash: "testwave6-merged-parked-resume",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: fixture1.models,
+      listModels: fixture1.listModels,
+      defaultModel: fixture1.defaultModel,
+    });
+    cleanups.push(() => serverParked.close());
+    const clientParked = await FabricDaemonClient.connectExisting({
+      agentDir: agentDirParked,
+      runtimeDir: runtimeDirParked,
+      stateDir: stateDirParked,
+      buildHash: "testwave6-merged-parked-resume",
+    });
+    cleanups.push(() => clientParked?.close());
+    const finishedParked = await waitFor(async () => {
+      const g = await clientParked!.factoryGetJob(parkedJob.id);
+      return g?.status === "Completed" ? g : undefined;
+    });
+    const finishedParkedRes = finishedParked.result as {
+      pipeline?: { merge?: { parked?: boolean; parkReason?: string } };
+      worktree?: { parkReason?: string; parkedAt?: number };
+    };
+    expect(finishedParkedRes?.pipeline?.merge?.parked).toBe(true);
+    expect(finishedParkedRes?.pipeline?.merge?.parkReason).toBe("conflicts");
+    expect(finishedParkedRes?.worktree?.parkReason).toBe("conflicts");
+    expect(finishedParkedRes?.worktree?.parkedAt).toBe(1_090);
+    const parkedConv = await clientParked!.getConversation(`job:${parkedJob.id}`);
+    expect(parkedConv.worktree?.parkReason).toBe("conflicts");
+    expect(parkedConv.worktree?.parkedAt).toBe(1_090);
 
     // Part 2: initial_turn_done with missing oracleBaseline must NOT re-capture a tampered worktree as baseline.
     const root2 = makeTempDir("pf-w6-oracle-guard-");
