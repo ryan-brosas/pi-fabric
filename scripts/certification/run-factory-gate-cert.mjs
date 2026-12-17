@@ -1,17 +1,21 @@
 #!/usr/bin/env bun
-// Offline deterministic certification of Wave 1 & Wave 2 factory gate and breaker invariants.
+// Offline deterministic certification of Wave 1 - Wave 4 factory gate, DAG, sandbox, GC, and RSS invariants.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import {
+  buildVerifyEnv,
   detectOracleTampering,
   executeVerifyProcess,
   resetVerifySandboxProbeCache,
   resolveVerifySandbox,
+  resolveWorktreeGitRoBinds,
 } from "../../src/agents/verify-security.js";
 import { WorktreeManager } from "../../src/agents/worktree-manager.js";
+import { buildUpstreamDagHandoff } from "../../src/daemon/dag-handoff.js";
 import { DaemonFactoryEngine } from "../../src/daemon/factory-engine.js";
 import { DaemonFactoryStore } from "../../src/daemon/factory-store.js";
 
@@ -544,6 +548,509 @@ const runWorktreeSpeculativeMergeChecks = async (rootDir, record) => {
   }
 };
 
+const runDagLifecycleChecks = async (tempRoot, record) => {
+  const dagDir = path.join(tempRoot, "dag-lifecycle");
+  fs.mkdirSync(dagDir, { recursive: true });
+  const t0 = 1_700_200_000_000;
+
+  // 1. WaitingDeps promotion and <upstream_dependencies> handoff injection + opt-out.
+  const handoffDbPath = path.join(dagDir, "dag-handoff.sqlite");
+  const handoffStore = await DaemonFactoryStore.open(handoffDbPath);
+  let handoffSummary = {};
+  try {
+    const root = handoffStore.enqueueJob(
+      { name: "root-build", prompt: "build root", maxAttempts: 1, cwd: dagDir },
+      t0,
+    );
+    const child = handoffStore.enqueueJob(
+      { prompt: "downstream task", dependsOn: [root.id], cwd: dagDir },
+      t0 + 1,
+    );
+    const claimed = handoffStore.claimNextDueJobs(1, t0 + 10);
+    handoffStore.markJobRunning(root.id, "conv-root", t0 + 20);
+    const completed = handoffStore.completeJobWithDag(
+      root.id,
+      {
+        text: "Root build succeeded",
+        worktree: {
+          gitRoot: dagDir,
+          path: path.join(dagDir, ".wt", "root"),
+          cwd: path.join(dagDir, ".wt", "root"),
+          branch: "fabric/root-build",
+          baseRef: "main",
+        },
+        pipeline: {
+          merge: {
+            merged: true,
+            targetHead: "abc1234",
+            targetBranch: "main",
+          },
+        },
+      },
+      "conv-root",
+      t0 + 30,
+    );
+
+    const completedRoot = handoffStore.getJob(root.id);
+    const promotedChild = handoffStore.getJob(child.id);
+    const injected = promotedChild
+      ? buildUpstreamDagHandoff(
+          promotedChild,
+          [{ jobId: root.id, job: completedRoot }],
+          "downstream task",
+        )
+      : "";
+    const optedOut = promotedChild
+      ? buildUpstreamDagHandoff(
+          {
+            ...promotedChild,
+            payload: { ...promotedChild.payload, injectUpstream: false },
+          },
+          [{ jobId: root.id, job: completedRoot }],
+          "downstream task",
+        )
+      : "";
+
+    const passed =
+      child.status === "WaitingDeps" &&
+      claimed.length === 1 &&
+      claimed[0]?.id === root.id &&
+      completed.dag.promoted.some((j) => j.id === child.id) &&
+      promotedChild?.status === "Queued" &&
+      injected.startsWith("<upstream_dependencies>\n") &&
+      injected.includes("fabric/root-build") &&
+      injected.includes("merge: merged commit abc1234 into main") &&
+      injected.includes("result: Root build succeeded") &&
+      injected.endsWith("\n</upstream_dependencies>\n\ndownstream task") &&
+      optedOut === "downstream task";
+
+    record(
+      "dag.waiting-deps-promotes-and-injects-upstream",
+      passed,
+      `initialChild=${child.status} promotedChild=${promotedChild?.status} injectedLen=${injected.length} optOutPreserved=${optedOut === "downstream task"}`,
+    );
+    handoffSummary = {
+      initialChildStatus: child.status,
+      promotedChildStatus: promotedChild?.status,
+      injectedChars: injected.length,
+      optOutPreserved: optedOut === "downstream task",
+    };
+  } finally {
+    handoffStore.close();
+  }
+
+  // 2. Failure cascades ("fail" -> DeadLetter, "block" -> Cancelled, "skip" -> Completed) and subtree retry.
+  const retryDbPath = path.join(dagDir, "dag-retry.sqlite");
+  const retryStore = await DaemonFactoryStore.open(retryDbPath);
+  let retrySummary = {};
+  try {
+    const root = retryStore.enqueueJob({ prompt: "fail-root", maxAttempts: 1, cwd: dagDir }, t0 + 100);
+    const childFail = retryStore.enqueueJob(
+      { prompt: "child-fail", dependsOn: [root.id], onDependencyFailure: "fail", cwd: dagDir },
+      t0 + 101,
+    );
+    const childBlock = retryStore.enqueueJob(
+      { prompt: "child-block", dependsOn: [root.id], onDependencyFailure: "block", cwd: dagDir },
+      t0 + 102,
+    );
+    const childSkip = retryStore.enqueueJob(
+      {
+        prompt: "child-skip",
+        dependsOn: [root.id],
+        onDependencyFailure: "skip",
+        maxAttempts: 1,
+        cwd: dagDir,
+      },
+      t0 + 103,
+    );
+
+    retryStore.claimNextDueJobs(1, t0 + 110);
+    retryStore.markJobRunning(root.id, undefined, t0 + 115);
+    retryStore.failJobWithDag(root.id, "induced root failure", () => 0, t0 + 120);
+
+    // "skip" policy promotes childSkip to Queued when root fails; drive it to Completed.
+    retryStore.claimNextDueJobs(1, t0 + 130);
+    retryStore.markJobRunning(childSkip.id, undefined, t0 + 135);
+    retryStore.completeJobWithDag(childSkip.id, { text: "skip completed" }, undefined, t0 + 140);
+
+    const beforeFail = retryStore.getJob(childFail.id)?.status;
+    const beforeBlock = retryStore.getJob(childBlock.id)?.status;
+    const beforeSkip = retryStore.getJob(childSkip.id)?.status;
+
+    const retried = retryStore.retryJobWithDag(root.id, { cascade: true }, t0 + 200);
+    const afterRoot = retried.job.status;
+    const afterFail = retryStore.getJob(childFail.id)?.status;
+    const afterBlock = retryStore.getJob(childBlock.id)?.status;
+    const afterSkip = retryStore.getJob(childSkip.id)?.status;
+    const retriedIds = retried.retriedDescendants.map((j) => j.id);
+
+    const passed =
+      beforeFail === "DeadLetter" &&
+      beforeBlock === "Cancelled" &&
+      beforeSkip === "Completed" &&
+      afterRoot === "Queued" &&
+      afterFail === "WaitingDeps" &&
+      afterBlock === "WaitingDeps" &&
+      afterSkip === "Completed" &&
+      retriedIds.includes(childFail.id) &&
+      retriedIds.includes(childBlock.id) &&
+      !retriedIds.includes(childSkip.id);
+
+    record(
+      "dag.failure-cascades-and-subtree-retry-revives",
+      passed,
+      `before=${beforeFail}/${beforeBlock}/${beforeSkip} after=${afterRoot}/${afterFail}/${afterBlock}/${afterSkip} retriedDescendants=${retriedIds.length}`,
+    );
+    retrySummary = {
+      before: { fail: beforeFail, block: beforeBlock, skip: beforeSkip },
+      after: { root: afterRoot, fail: afterFail, block: afterBlock, skip: afterSkip },
+      retriedDescendantCount: retriedIds.length,
+    };
+  } finally {
+    retryStore.close();
+  }
+
+  // 3. Cycle rejection and pruneTerminalJobs preserving Completed upstream for WaitingDeps children.
+  const pruneDbPath = path.join(dagDir, "dag-cycle-prune.sqlite");
+  const pruneStore = await DaemonFactoryStore.open(pruneDbPath);
+  let cycleAndPruneSummary = {};
+  try {
+    const cyc1 = pruneStore.enqueueJob({ prompt: "cyc-1", cwd: dagDir }, t0 + 300);
+    const cyc2 = pruneStore.enqueueJob(
+      { prompt: "cyc-2", dependsOn: [cyc1.id], cwd: dagDir },
+      t0 + 301,
+    );
+    const rawDb = new DatabaseSync(pruneDbPath);
+    try {
+      rawDb
+        .prepare("INSERT INTO factory_job_deps (job_id, depends_on_job_id) VALUES (?, ?)")
+        .run(cyc1.id, cyc2.id);
+    } finally {
+      rawDb.close();
+    }
+
+    let cycleRejected = false;
+    let cycleError = "";
+    try {
+      pruneStore.enqueueJob({ prompt: "cyc-3", dependsOn: [cyc2.id], cwd: dagDir }, t0 + 302);
+    } catch (err) {
+      cycleError = err instanceof Error ? err.message : String(err);
+      cycleRejected = /Dependency cycle detected/.test(cycleError);
+    }
+
+    // Cancel cyclic nodes so they don't compete with claimNextDueJobs below.
+    pruneStore.cancelJob(cyc2.id, t0 + 305);
+    pruneStore.cancelJob(cyc1.id, t0 + 306);
+
+    const upDone = pruneStore.enqueueJob(
+      { prompt: "up-done", priority: 10, cwd: dagDir },
+      t0 + 400,
+    );
+    const upPending = pruneStore.enqueueJob({ prompt: "up-pending", cwd: dagDir }, t0 + 401);
+    const waitingChild = pruneStore.enqueueJob(
+      { prompt: "waiting-child", dependsOn: [upDone.id, upPending.id], cwd: dagDir },
+      t0 + 402,
+    );
+
+    const claimedDone = pruneStore.claimNextDueJobs(1, t0 + 410);
+    pruneStore.markJobRunning(upDone.id, undefined, t0 + 415);
+    pruneStore.completeJobWithDag(upDone.id, { ok: true }, undefined, t0 + 420);
+
+    // cyc1 & cyc2 are also Cancelled at t0+305..306; verify upDone itself is preserved while waitingChild is WaitingDeps.
+    const prunedWhileWaiting = pruneStore.pruneTerminalJobs(1_000, false, t0 + 10_000);
+    const upDonePreserved = pruneStore.getJob(upDone.id)?.status === "Completed";
+    const childStillWaiting = pruneStore.getJob(waitingChild.id)?.status === "WaitingDeps";
+
+    const claimedPending = pruneStore.claimNextDueJobs(1, t0 + 430);
+    pruneStore.markJobRunning(upPending.id, undefined, t0 + 435);
+    pruneStore.completeJobWithDag(upPending.id, { ok: true }, undefined, t0 + 440);
+    const childPromoted = pruneStore.getJob(waitingChild.id)?.status === "Queued";
+
+    const prunedAfterPromote = pruneStore.pruneTerminalJobs(1_000, false, t0 + 10_000);
+    const upDonePrunedAfterPromote = pruneStore.getJob(upDone.id) === undefined;
+    const upPendingPrunedAfterPromote = pruneStore.getJob(upPending.id) === undefined;
+    const childKeptAfterPrune = pruneStore.getJob(waitingChild.id)?.status === "Queued";
+
+    const passed =
+      cycleRejected &&
+      claimedDone[0]?.id === upDone.id &&
+      claimedPending[0]?.id === upPending.id &&
+      prunedWhileWaiting === 2 &&
+      upDonePreserved &&
+      childStillWaiting &&
+      childPromoted &&
+      prunedAfterPromote === 2 &&
+      upDonePrunedAfterPromote &&
+      upPendingPrunedAfterPromote &&
+      childKeptAfterPrune;
+
+    record(
+      "dag.cycle-rejected-and-prune-preserves-active-upstream",
+      passed,
+      `cycleRejected=${cycleRejected} upDonePreservedWhileWaiting=${upDonePreserved} prunedAfterPromote=${prunedAfterPromote} childKept=${childKeptAfterPrune}`,
+    );
+    cycleAndPruneSummary = {
+      cycleRejected,
+      upDonePreservedWhileWaiting: upDonePreserved,
+      prunedAfterPromote,
+      childKeptAfterPrune,
+    };
+  } finally {
+    pruneStore.close();
+  }
+
+  return {
+    handoff: handoffSummary,
+    retry: retrySummary,
+    cycleAndPrune: cycleAndPruneSummary,
+  };
+};
+
+const runWorktreeBwrapAndGcChecks = async (tempRoot, record) => {
+  const repoDir = path.join(tempRoot, "wt-bwrap-repo");
+  const wtPath = path.join(tempRoot, "wt-bwrap-worktree");
+  fs.mkdirSync(repoDir, { recursive: true });
+  initGitRepo(repoDir, { "README.md": "baseline\n" });
+  runGit(repoDir, ["worktree", "add", "-b", "wt-bwrap-branch", wtPath]);
+
+  let bwrapSummary = {};
+  try {
+    const roBinds = resolveWorktreeGitRoBinds(wtPath);
+    const expectedCommon = fs.realpathSync(path.join(repoDir, ".git"));
+    const expectedGitdir = fs.realpathSync(
+      path.join(repoDir, ".git", "worktrees", path.basename(wtPath)),
+    );
+    const roBindsOk = roBinds.includes(expectedCommon) && roBinds.includes(expectedGitdir);
+
+    const bwrapEnv = buildVerifyEnv(
+      {
+        ...process.env,
+        HOME: "/nonexistent/home",
+        TMPDIR: "/var/tmp/nonexistent",
+        TMP: "/var/tmp/nonexistent",
+        TEMP: "/var/tmp/nonexistent",
+        BUN_INSTALL_CACHE_DIR: "/nonexistent/bun-cache",
+        OPENAI_API_KEY: "sk-secret-must-strip",
+      },
+      { sandbox: "bwrap" },
+    );
+    const tmpfsDefaultsOk =
+      bwrapEnv.TMPDIR === "/tmp" &&
+      bwrapEnv.TMP === "/tmp" &&
+      bwrapEnv.TEMP === "/tmp" &&
+      bwrapEnv.HOME === "/tmp/.pi-verify-home" &&
+      bwrapEnv.BUN_INSTALL_CACHE_DIR === "/tmp/.pi-verify-cache/bun" &&
+      bwrapEnv.npm_config_cache === "/tmp/.pi-verify-cache/npm" &&
+      bwrapEnv.XDG_CACHE_HOME === "/tmp/.pi-verify-cache/xdg" &&
+      bwrapEnv.UV_CACHE_DIR === "/tmp/.pi-verify-cache/uv" &&
+      bwrapEnv.OPENAI_API_KEY === undefined;
+
+    resetVerifySandboxProbeCache();
+    const autoResolved = resolveVerifySandbox("auto");
+    let liveExecuted = false;
+    let livePassed = true;
+    let gitdirRoBlocked = false;
+    let tmpWritable = false;
+    let insideWorkTree = false;
+
+    if (autoResolved.applied === "bwrap") {
+      liveExecuted = true;
+      const probeScript = [
+        "const fs = require('fs');",
+        "const path = require('path');",
+        "const { execFileSync } = require('child_process');",
+        "const inWt = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' }).trim();",
+        "fs.writeFileSync(path.join(process.env.TMPDIR, 'bwrap-tmp-probe.txt'), 'ok');",
+        "fs.writeFileSync(path.join(process.env.BUN_INSTALL_CACHE_DIR, 'bwrap-cache-probe.txt'), 'ok');",
+        `let roBlocked = false; try { fs.writeFileSync(${JSON.stringify(path.join(expectedGitdir, "ro-probe.txt"))}, 'nope'); } catch (err) { roBlocked = Boolean(err && (err.code === 'EROFS' || err.code === 'EACCES' || err.code === 'EPERM')); }`,
+        "console.log(JSON.stringify({ inWt, roBlocked, tmpdir: process.env.TMPDIR }));",
+      ].join(" ");
+      const liveResult = await executeVerifyProcess({
+        cwd: wtPath,
+        command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(probeScript)}`,
+        sandbox: "bwrap",
+        allowNetwork: false,
+      });
+      let parsed = null;
+      try {
+        parsed = JSON.parse(liveResult.outputTail.trim());
+      } catch {
+        parsed = null;
+      }
+      insideWorkTree = parsed?.inWt === "true";
+      gitdirRoBlocked = parsed?.roBlocked === true;
+      tmpWritable = parsed?.tmpdir === "/tmp";
+      livePassed =
+        liveResult.passed === true &&
+        liveResult.sandbox === "bwrap" &&
+        insideWorkTree &&
+        gitdirRoBlocked &&
+        tmpWritable;
+    }
+
+    const passed = roBindsOk && tmpfsDefaultsOk && livePassed;
+    record(
+      "sandbox.worktree-bwrap-tmpfs-and-git-ro-binds",
+      passed,
+      `roBinds=${roBinds.length} tmpfsDefaults=${tmpfsDefaultsOk} liveExecuted=${liveExecuted} insideWorkTree=${insideWorkTree} tmpWritable=${tmpWritable} gitdirRoBlocked=${gitdirRoBlocked}`,
+    );
+    bwrapSummary = {
+      roBindCount: roBinds.length,
+      tmpfsDefaultsOk,
+      liveExecuted,
+      insideWorkTree,
+      tmpWritable,
+      gitdirRoBlocked,
+    };
+  } finally {
+    try {
+      runGit(repoDir, ["worktree", "remove", "--force", wtPath]);
+    } catch {
+      // Best-effort git worktree metadata cleanup before tempRoot removal.
+    }
+  }
+
+  // Breaker GC check.
+  const gcDir = path.join(tempRoot, "gc-breakers");
+  fs.mkdirSync(gcDir, { recursive: true });
+  const gcDbPath = path.join(gcDir, "factory.sqlite");
+  const gcStore = await DaemonFactoryStore.open(gcDbPath);
+  let gcSummary = {};
+  try {
+    const now = 1_700_500_000_000;
+    const staleAt = now - 40 * 24 * 60 * 60 * 1_000;
+    const freshAt = now - 1 * 24 * 60 * 60 * 1_000;
+    const olderThanMs = 30 * 24 * 60 * 60 * 1_000;
+
+    const rawDb = new DatabaseSync(gcDbPath);
+    try {
+      const insert = rawDb.prepare(
+        `INSERT INTO factory_breakers (scope_key, state, consecutive_failures, trip_count, open_until, updated_at)
+         VALUES (?, ?, 0, 1, ?, ?)`,
+      );
+      insert.run("global", "closed", null, staleAt);
+      insert.run("schedule:stale-closed", "closed", null, staleAt);
+      insert.run("mesh:stale-closed-cooldown", "closed", now - 1_000, staleAt);
+      insert.run("schedule:stale-cooldown-future", "closed", now + 60_000, staleAt);
+      insert.run("schedule:stale-open", "open", now + 60_000, staleAt);
+      insert.run("schedule:stale-half-open", "half_open", now + 60_000, staleAt);
+      insert.run("schedule:fresh-closed", "closed", null, freshAt);
+    } finally {
+      rawDb.close();
+    }
+
+    const dryRunCount = gcStore.pruneStaleClosedBreakers({ olderThanMs, dryRun: true, now });
+    const countAfterDryRun = gcStore.listBreakers(3_600_000, now).length;
+    const prunedCount = gcStore.pruneStaleClosedBreakers({ olderThanMs, dryRun: false, now });
+    const remainingKeys = gcStore.listBreakers(3_600_000, now).map((b) => b.scopeKey);
+
+    const passed =
+      dryRunCount === 2 &&
+      countAfterDryRun === 7 &&
+      prunedCount === 2 &&
+      remainingKeys.includes("global") &&
+      remainingKeys.includes("schedule:stale-cooldown-future") &&
+      remainingKeys.includes("schedule:stale-open") &&
+      remainingKeys.includes("schedule:stale-half-open") &&
+      remainingKeys.includes("schedule:fresh-closed") &&
+      !remainingKeys.includes("schedule:stale-closed") &&
+      !remainingKeys.includes("mesh:stale-closed-cooldown");
+
+    record(
+      "gc.prunes-stale-closed-breakers-and-preserves-active",
+      passed,
+      `dryRun=${dryRunCount} pruned=${prunedCount} remaining=${remainingKeys.length}`,
+    );
+    gcSummary = {
+      dryRunCount,
+      prunedCount,
+      remainingKeys,
+    };
+  } finally {
+    gcStore.close();
+  }
+
+  return { bwrap: bwrapSummary, gc: gcSummary };
+};
+
+const runRssBackpressureChecks = async (tempRoot, record) => {
+  const rssDir = path.join(tempRoot, "rss-backpressure");
+  fs.mkdirSync(rssDir, { recursive: true });
+  const rssDbPath = path.join(rssDir, "factory.sqlite");
+  const rssStore = await DaemonFactoryStore.open(rssDbPath);
+
+  let clock = 1_700_600_000_000;
+  let currentRss = 1_500;
+  let gcCalls = 0;
+  const executedIds = [];
+
+  const rssEngine = new DaemonFactoryEngine({
+    store: rssStore,
+    stateDir: rssDir,
+    now: () => clock,
+    disableTimers: true,
+    maxRssBytes: 1_000,
+    measureRssBytes: () => currentRss,
+    runAutoGc: async () => {
+      gcCalls += 1;
+    },
+    runPromptJob: async (job) => {
+      executedIds.push(job.id);
+      return { result: { ok: true } };
+    },
+    runActorTurn: async () => ({ result: { ok: true } }),
+  });
+
+  try {
+    rssEngine.start();
+    const job = rssEngine.enqueueJob({ prompt: "rss-backpressure-job", cwd: rssDir });
+
+    await rssEngine.stepOnce();
+    const statusWhileHigh = rssEngine.status();
+    const jobStatusWhileHigh = rssEngine.getJob(job.id)?.status;
+    const executedWhileHigh = executedIds.length;
+    const gcCallsWhileHigh = gcCalls;
+
+    clock += 1_000;
+    currentRss = 700;
+    await rssEngine.stepOnce();
+    const statusAfterDrop = rssEngine.status();
+    const jobStatusAfterDrop = rssEngine.getJob(job.id)?.status;
+
+    const passed =
+      jobStatusWhileHigh === "Queued" &&
+      executedWhileHigh === 0 &&
+      statusWhileHigh.rssBackpressure === true &&
+      statusWhileHigh.rssBytes === 1_500 &&
+      statusWhileHigh.rssLimitBytes === 1_000 &&
+      gcCallsWhileHigh === 1 &&
+      statusAfterDrop.rssBackpressure === false &&
+      statusAfterDrop.rssBytes === 700 &&
+      jobStatusAfterDrop === "Completed" &&
+      executedIds.length === 1 &&
+      executedIds[0] === job.id;
+
+    record(
+      "backpressure.rss-watermark-pauses-claims-and-recovers",
+      passed,
+      `highJob=${jobStatusWhileHigh} highBp=${statusWhileHigh.rssBackpressure} gcCalls=${gcCallsWhileHigh} lowBp=${statusAfterDrop.rssBackpressure} lowJob=${jobStatusAfterDrop}`,
+    );
+
+    return {
+      maxRssBytes: 1_000,
+      highRssBytes: statusWhileHigh.rssBytes,
+      highBackpressure: statusWhileHigh.rssBackpressure,
+      gcCallsDuringPressure: gcCallsWhileHigh,
+      recoveredRssBytes: statusAfterDrop.rssBytes,
+      recoveredBackpressure: statusAfterDrop.rssBackpressure,
+      jobStatusAfterRecovery: jobStatusAfterDrop,
+    };
+  } finally {
+    await rssEngine.stop();
+    rssStore.close();
+  }
+};
+
 export const runFactoryGateCert = async () => {
   const tempRoot = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-factory-cert-")),
@@ -558,6 +1065,9 @@ export const runFactoryGateCert = async () => {
     const sandbox = await runSandboxChecks(tempRoot, record);
     const breaker = await runBreakerAndSpendChecks(tempRoot, record);
     const worktree = await runWorktreeSpeculativeMergeChecks(tempRoot, record);
+    const dag = await runDagLifecycleChecks(tempRoot, record);
+    const worktreeBwrapAndGc = await runWorktreeBwrapAndGcChecks(tempRoot, record);
+    const rssBackpressure = await runRssBackpressureChecks(tempRoot, record);
 
     const evaluation = {
       passed: checks.every((entry) => entry.passed),
@@ -576,6 +1086,9 @@ export const runFactoryGateCert = async () => {
         sandbox,
         breaker,
         worktree,
+        dag,
+        worktreeBwrapAndGc,
+        rssBackpressure,
       },
       evaluation,
     };
