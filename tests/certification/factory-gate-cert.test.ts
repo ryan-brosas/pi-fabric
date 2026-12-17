@@ -13,9 +13,18 @@ const EXPECTED_CHECK_IDS = [
   "breaker.half-open-probe-resets-closed",
   "worktree.post-merge-verify-fail-parks-cleanly",
   "worktree.conflict-parks-cleanly-main-intact",
+  "dag.waiting-deps-promotes-and-injects-upstream",
+  "dag.failure-cascades-and-subtree-retry-revives",
+  "dag.cycle-rejected-and-prune-preserves-active-upstream",
+  "sandbox.worktree-bwrap-tmpfs-and-git-ro-binds",
+  "gc.prunes-stale-closed-breakers-and-preserves-active",
+  "backpressure.rss-watermark-pauses-claims-and-recovers",
+  "dag.worktree-chaining-inherits-upstream-commit",
+  "merge.auto-rebase-lands-disjoint-and-aborts-conflict",
+  "learning.verify-failure-records-structured-observation",
 ] as const;
 
-describe("Wave 1 and Wave 2 factory gate certification harness", () => {
+describe("Wave 1-5 factory gate certification harness", () => {
   it("passes every runtime gate, breaker, sandbox, oracle, and speculative merge check", async () => {
     const report = await runFactoryGateCert();
 
@@ -33,6 +42,13 @@ describe("Wave 1 and Wave 2 factory gate certification harness", () => {
       checkIds.includes("sandbox.explicit-bwrap-live") ||
       checkIds.includes("sandbox.explicit-bwrap-fail-closed");
     expect(hasExplicitBwrapCheck).toBe(true);
+
+    const hasShardSandboxCheck =
+      checkIds.includes("sandbox.daemon-shard-bwrap-enforces-ro-and-strips-secrets") ||
+      checkIds.includes("sandbox.daemon-shard-bwrap-fail-closed");
+    expect(hasShardSandboxCheck).toBe(true);
+    expect(checkIds).toHaveLength(21);
+    expect(report.evaluation.checks.filter((entry: { passed: boolean }) => !entry.passed)).toEqual([]);
 
     expect(["bwrap", "sandbox-exec", "env-only", "off"]).toContain(
       report.evidence.sandbox.measuredBackend,
