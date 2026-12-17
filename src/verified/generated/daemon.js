@@ -279,3 +279,99 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const daemonFactoryCascadeRetryDecision = /* @__PURE__ */ (() => {
+// Generated from the machine daemon factory cascade retry. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"out.action": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"cascade": $n(input["cascade"], "input cascade"), "childStatus": $n(input["childStatus"], "input childStatus"), "pendingDeps": $n(input["pendingDeps"], "input pendingDeps"), "hasFailedDep": $n(input["hasFailedDep"], "input hasFailedDep"), "onFailure": $n(input["onFailure"], "input onFailure")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!((env["cascade"] <= 1) && (env["childStatus"] < 4) && (env["hasFailedDep"] <= 1) && (env["onFailure"] < 3))) throw new RangeError("daemon factory cascade retry: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.action": (((env["cascade"] === 1) && ((env["childStatus"] === 2) || (env["childStatus"] === 3)) && (!((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2))))) ? ((env["pendingDeps"] === 0) ? 1 : 2) : 0)};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();
+
+export const daemonMergeAutoRebaseDecision = /* @__PURE__ */ (() => {
+// Generated from the machine daemon merge auto rebase. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"out.action": 0, "out.attemptsRebase": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"dryRun": $n(input["dryRun"], "input dryRun"), "autoRebase": $n(input["autoRebase"], "input autoRebase"), "parentTrackedDirty": $n(input["parentTrackedDirty"], "input parentTrackedDirty"), "targetIsAncestor": $n(input["targetIsAncestor"], "input targetIsAncestor"), "onOwnBranch": $n(input["onOwnBranch"], "input onOwnBranch"), "rebaseSucceeded": $n(input["rebaseSucceeded"], "input rebaseSucceeded"), "abortLeftMidRebase": $n(input["abortLeftMidRebase"], "input abortLeftMidRebase")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!((env["dryRun"] <= 1) && (env["autoRebase"] <= 1) && (env["parentTrackedDirty"] <= 1) && (env["targetIsAncestor"] <= 1) && (env["onOwnBranch"] <= 1) && (env["rebaseSucceeded"] <= 1) && (env["abortLeftMidRebase"] <= 1))) throw new RangeError("daemon merge auto rebase: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.action": ((!((!(env["dryRun"] === 1)) && (env["autoRebase"] === 1) && (!(env["parentTrackedDirty"] === 1)))) ? 1 : ((env["targetIsAncestor"] === 1) ? 0 : ((!(env["onOwnBranch"] === 1)) ? 1 : ((env["rebaseSucceeded"] === 1) ? 2 : ((env["abortLeftMidRebase"] === 1) ? 4 : 3))))), "out.attemptsRebase": (((((!((!(env["dryRun"] === 1)) && (env["autoRebase"] === 1) && (!(env["parentTrackedDirty"] === 1)))) ? 1 : ((env["targetIsAncestor"] === 1) ? 0 : ((!(env["onOwnBranch"] === 1)) ? 1 : ((env["rebaseSucceeded"] === 1) ? 2 : ((env["abortLeftMidRebase"] === 1) ? 4 : 3))))) === 2) || (((!((!(env["dryRun"] === 1)) && (env["autoRebase"] === 1) && (!(env["parentTrackedDirty"] === 1)))) ? 1 : ((env["targetIsAncestor"] === 1) ? 0 : ((!(env["onOwnBranch"] === 1)) ? 1 : ((env["rebaseSucceeded"] === 1) ? 2 : ((env["abortLeftMidRebase"] === 1) ? 4 : 3))))) === 3) || (((!((!(env["dryRun"] === 1)) && (env["autoRebase"] === 1) && (!(env["parentTrackedDirty"] === 1)))) ? 1 : ((env["targetIsAncestor"] === 1) ? 0 : ((!(env["onOwnBranch"] === 1)) ? 1 : ((env["rebaseSucceeded"] === 1) ? 2 : ((env["abortLeftMidRebase"] === 1) ? 4 : 3))))) === 4)) ? 1 : 0)};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();
+
+export const daemonCircuitBreakerStep = /* @__PURE__ */ (() => {
+// Generated from the machine daemon circuit breaker lifecycle. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {"maxConsecutiveFailures": $n(params["maxConsecutiveFailures"], "param maxConsecutiveFailures")}, s = {};
+  return {scalars: {"phase": 0, "consecutiveFailures": 0, "action": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"maxConsecutiveFailures": $n(params["maxConsecutiveFailures"], "param maxConsecutiveFailures"), "event": $n(input["event"], "input event"), "cooldownElapsed": $n(input["cooldownElapsed"], "input cooldownElapsed"), "spendExceeded": $n(input["spendExceeded"], "input spendExceeded"), "rateExceeded": $n(input["rateExceeded"], "input rateExceeded")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const flag0 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 2) && (!(env["cooldownElapsed"] === 1)));
+  const flag1 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 1) && (!(env["cooldownElapsed"] === 1)));
+  const flag2 = ((env["event"] === 0) && (0 <= 0) && (1 <= s["phase"]) && ((env["cooldownElapsed"] === 1) && (env["spendExceeded"] === 1)));
+  const flag3 = ((env["event"] === 0) && (0 <= 0) && (1 <= s["phase"]) && ((env["cooldownElapsed"] === 1) && (!(env["spendExceeded"] === 1)) && (env["rateExceeded"] === 1)));
+  const flag4 = ((env["event"] === 0) && (0 <= 0) && (1 <= s["phase"]) && ((env["cooldownElapsed"] === 1) && (!(env["spendExceeded"] === 1)) && (!(env["rateExceeded"] === 1))));
+  const flag5 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && (env["spendExceeded"] === 1));
+  const flag6 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && ((!(env["spendExceeded"] === 1)) && ((0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= s["consecutiveFailures"]))));
+  const flag7 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && ((!(env["spendExceeded"] === 1)) && (!((0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= s["consecutiveFailures"]))) && (env["rateExceeded"] === 1)));
+  const flag8 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && ((!(env["spendExceeded"] === 1)) && (!((0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= s["consecutiveFailures"]))) && (!(env["rateExceeded"] === 1))));
+  const flag9 = ((env["event"] === 1) && (0 <= 0) && (0 <= 0) && (env["spendExceeded"] === 1));
+  const flag10 = ((env["event"] === 1) && (0 <= 0) && ((s["phase"] === 0) || (s["phase"] === 2)) && (!(env["spendExceeded"] === 1)));
+  const flag11 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 1) && (!(env["spendExceeded"] === 1)));
+  const flag12 = ((env["event"] === 2) && (0 <= 0) && (0 <= 0) && (env["spendExceeded"] === 1));
+  const flag13 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 1) && (!(env["spendExceeded"] === 1)));
+  const flag14 = ((env["event"] === 2) && (0 <= 0) && ((s["phase"] === 0) || (s["phase"] === 2)) && ((!(env["spendExceeded"] === 1)) && ((0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= $x(s["consecutiveFailures"] + 1)))));
+  const flag15 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 0) && ((!(env["spendExceeded"] === 1)) && (!((0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= $x(s["consecutiveFailures"] + 1))))));
+  const flag16 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 2) && ((!(env["spendExceeded"] === 1)) && (!((0 < env["maxConsecutiveFailures"]) && (env["maxConsecutiveFailures"] <= $x(s["consecutiveFailures"] + 1))))));
+  const flag17 = ((env["event"] === 3) && (0 <= 0) && (0 <= 0));
+  const flag18 = flag0;
+  const flag19 = flag1;
+  const flag20 = (flag2 && (!flag0) && (!flag1));
+  const flag21 = (flag3 && (!flag0) && (!flag1) && (!flag2));
+  const flag22 = (flag4 && (!flag0) && (!flag1) && (!flag2) && (!flag3));
+  const flag23 = flag5;
+  const flag24 = (flag6 && (!flag5));
+  const flag25 = (flag7 && (!flag5) && (!flag6));
+  const flag26 = (flag8 && (!flag5) && (!flag6) && (!flag7));
+  const flag27 = flag9;
+  const flag28 = (flag10 && (!flag9));
+  const flag29 = (flag11 && (!flag9));
+  const flag30 = flag12;
+  const flag31 = (flag13 && (!flag12));
+  const flag32 = (flag14 && (!flag12));
+  const flag33 = (flag15 && (!flag12) && (!flag14));
+  const flag34 = (flag16 && (!flag12) && (!flag14));
+  const flag35 = flag17;
+  if (!((env["event"] < 4) && (env["cooldownElapsed"] <= 1) && (env["spendExceeded"] <= 1) && (env["rateExceeded"] <= 1))) throw new RangeError("daemon circuit breaker lifecycle: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "consecutiveFailures": ((flag27 || flag28 || flag29 || flag35) ? 0 : ((flag30 || flag31 || flag32 || flag33 || flag34) ? $x(s["consecutiveFailures"] + 1) : s["consecutiveFailures"])), "phase": ((flag18 || flag20 || flag21 || flag23 || flag24 || flag25 || flag27 || flag30 || flag31 || flag32 || flag34) ? 2 : ((flag19 || flag22) ? 1 : ((flag26 || flag28 || flag29 || flag33 || flag35) ? 0 : s["phase"]))), "action": ((flag18 || flag19) ? 2 : ((flag20 || flag23 || flag27 || flag30) ? 4 : ((flag21 || flag25) ? 5 : (flag22 ? 6 : ((flag24 || flag31 || flag32) ? 3 : (flag26 ? 1 : ((flag28 || flag29 || flag35) ? 7 : ((flag33 || flag34) ? 0 : 0))))))))};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();
+
+export const daemonRssBackpressureStep = /* @__PURE__ */ (() => {
+// Generated from the machine daemon rss backpressure. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"out.nextActive": 0, "out.changed": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"active": $n(input["active"], "input active"), "measured": $n(input["measured"], "input measured"), "maxBytes": $n(input["maxBytes"], "input maxBytes"), "lowBytes": $n(input["lowBytes"], "input lowBytes")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  if (!(env["active"] <= 1)) throw new RangeError("daemon rss backpressure: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "out.nextActive": (((0 < env["maxBytes"]) && (((env["lowBytes"] < env["maxBytes"]) && (((env["active"] === 1) && (!(env["measured"] <= env["lowBytes"]))) || ((!(env["active"] === 1)) && (env["maxBytes"] <= env["measured"])))) || ((!(env["lowBytes"] < env["maxBytes"])) && (env["maxBytes"] <= env["measured"])))) ? 1 : 0), "out.changed": (((((0 < env["maxBytes"]) && (((env["lowBytes"] < env["maxBytes"]) && (((env["active"] === 1) && (!(env["measured"] <= env["lowBytes"]))) || ((!(env["active"] === 1)) && (env["maxBytes"] <= env["measured"])))) || ((!(env["lowBytes"] < env["maxBytes"])) && (env["maxBytes"] <= env["measured"])))) && (!(env["active"] === 1))) || ((!((0 < env["maxBytes"]) && (((env["lowBytes"] < env["maxBytes"]) && (((env["active"] === 1) && (!(env["measured"] <= env["lowBytes"]))) || ((!(env["active"] === 1)) && (env["maxBytes"] <= env["measured"])))) || ((!(env["lowBytes"] < env["maxBytes"])) && (env["maxBytes"] <= env["measured"]))))) && (env["active"] === 1))) ? 1 : 0)};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();

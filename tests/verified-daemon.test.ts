@@ -18,13 +18,18 @@ import {
 import {
   decideDaemonAuth,
   decideDaemonCircuitBreaker,
+  decideDaemonFactoryCascadeRetry,
   decideDaemonFactoryDag,
+  decideDaemonMergeAutoRebase,
   decideDaemonMergeQueue,
   decideDaemonShardRoute,
   decideSharedDaemonEligibility,
+  defaultRssLowWatermark,
   stepDaemonApproval,
+  stepDaemonCircuitBreaker,
   stepDaemonFactoryJob,
   stepDaemonIdle,
+  stepDaemonRssBackpressure,
   stepDaemonUiPrompt,
   stepDaemonVerifyGate,
   type VerifiedFactoryDagDecision,
@@ -733,6 +738,196 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     expect(() =>
       decideDaemonFactoryDag({ phase: "WaitingDeps", pendingDeps: 1.5, event: "Evaluate" }),
     ).toThrow(RangeError);
+  });
+
+  it("enforces cascading factory retry requeue rules over the full input table", () => {
+    const statuses = ["Completed", "Active", "DeadLetter", "Cancelled"] as const;
+    const policies = ["fail", "block", "skip"] as const;
+    let requeued = 0;
+    for (const cascade of [false, true]) {
+      for (const childStatus of statuses) {
+        for (const pendingDeps of [0, 1, 3]) {
+          for (const hasFailedDep of [false, true]) {
+            for (const onFailure of policies) {
+              const got = decideDaemonFactoryCascadeRetry({ cascade, childStatus, pendingDeps, hasFailedDep, onFailure });
+              const retriable = childStatus === "DeadLetter" || childStatus === "Cancelled";
+              const blocked = hasFailedDep && onFailure !== "skip";
+              const want = !cascade || !retriable || blocked ? "Skip" : pendingDeps === 0 ? "RequeueQueued" : "RequeueWaiting";
+              expect(got.action, JSON.stringify({ cascade, childStatus, pendingDeps, hasFailedDep, onFailure })).toBe(want);
+              expect(got.requeue).toBe(want !== "Skip");
+              if (got.requeue) requeued++;
+              if (childStatus === "Completed" || childStatus === "Active") expect(got.requeue).toBe(false);
+              if (blocked) expect(got.requeue).toBe(false);
+            }
+          }
+        }
+      }
+    }
+    expect(requeued).toBeGreaterThan(0);
+    expect(decideDaemonFactoryCascadeRetry({ cascade: true, childStatus: "DeadLetter", pendingDeps: 0, hasFailedDep: false }).action).toBe(
+      "RequeueQueued",
+    );
+    expect(() =>
+      decideDaemonFactoryCascadeRetry({ cascade: true, childStatus: "DeadLetter", pendingDeps: -1, hasFailedDep: false }),
+    ).toThrow(RangeError);
+  });
+
+  it("enforces merge auto-rebase pre-step: ancestor skip, conflict abort-and-park, abort failure error", () => {
+    const bools = [false, true];
+    for (const dryRun of bools)
+      for (const autoRebase of bools)
+        for (const parentTrackedDirty of bools)
+          for (const targetIsAncestor of bools)
+            for (const onOwnBranch of bools)
+              for (const rebaseSucceeded of bools)
+                for (const abortLeftMidRebase of bools) {
+                  const input = { dryRun, autoRebase, parentTrackedDirty, targetIsAncestor, onOwnBranch, rebaseSucceeded, abortLeftMidRebase };
+                  const got = decideDaemonMergeAutoRebase(input);
+                  const eligible = !dryRun && autoRebase && !parentTrackedDirty;
+                  const want = !eligible
+                    ? "SkipNotEligible"
+                    : targetIsAncestor
+                      ? "SkipAlreadyAncestor"
+                      : !onOwnBranch
+                        ? "SkipNotEligible"
+                        : rebaseSucceeded
+                          ? "RebaseSucceeded"
+                          : abortLeftMidRebase
+                            ? "AbortFailedError"
+                            : "RebaseAbortedParkDiverged";
+                  expect(got.action, JSON.stringify(input)).toBe(want);
+                  expect(got.attemptsRebase).toBe(["RebaseSucceeded", "RebaseAbortedParkDiverged", "AbortFailedError"].includes(want));
+                  if (targetIsAncestor) expect(got.attemptsRebase).toBe(false);
+                }
+    // Optional rebase outcomes default to a failed rebase with a clean abort.
+    expect(
+      decideDaemonMergeAutoRebase({ dryRun: false, autoRebase: true, parentTrackedDirty: false, targetIsAncestor: false, onOwnBranch: true })
+        .action,
+    ).toBe("RebaseAbortedParkDiverged");
+  });
+
+  it("enforces circuit breaker statechart: cooldown denial, probe, threshold, half-open outcomes, reset", () => {
+    const closed = { phase: "Closed", consecutiveFailures: 0 } as const;
+    const open = { phase: "Open", consecutiveFailures: 3 } as const;
+    const half = { phase: "HalfOpen", consecutiveFailures: 3 } as const;
+    const healthy = { windowSpendExceeded: false, rateLimitReached: false };
+
+    for (const state of [open, half]) {
+      const denied = stepDaemonCircuitBreaker(3, state, { type: "Trigger", cooldownElapsed: false, ...healthy });
+      expect(denied).toMatchObject({ action: "DenyOpen", dispatches: false, next: state });
+    }
+    expect(stepDaemonCircuitBreaker(3, open, { type: "Trigger", cooldownElapsed: true, ...healthy })).toMatchObject({
+      action: "AllowHalfOpenProbe",
+      dispatches: true,
+      next: { phase: "HalfOpen" },
+    });
+    expect(stepDaemonCircuitBreaker(3, open, { type: "Trigger", cooldownElapsed: true, ...healthy, rateLimitReached: true }).action).toBe(
+      "TripRateLimit",
+    );
+    expect(stepDaemonCircuitBreaker(3, closed, { type: "Trigger", cooldownElapsed: false, ...healthy })).toMatchObject({
+      action: "Allow",
+      dispatches: true,
+      next: closed,
+    });
+    expect(stepDaemonCircuitBreaker(3, { phase: "Closed", consecutiveFailures: 3 }, { type: "Trigger", cooldownElapsed: false, ...healthy })).toMatchObject({
+      action: "TripFailureLimit",
+      dispatches: false,
+      next: { phase: "Open" },
+    });
+    // Threshold 0 disables the consecutive-failure trip.
+    expect(stepDaemonCircuitBreaker(0, { phase: "Closed", consecutiveFailures: 99 }, { type: "Failure", windowSpendExceeded: false }).next).toEqual({
+      phase: "Closed",
+      consecutiveFailures: 100,
+    });
+    // Failure outcomes count up to the threshold, then open.
+    expect(stepDaemonCircuitBreaker(3, { phase: "Closed", consecutiveFailures: 1 }, { type: "Failure", windowSpendExceeded: false })).toMatchObject({
+      action: "Noop",
+      next: { phase: "Closed", consecutiveFailures: 2 },
+    });
+    expect(stepDaemonCircuitBreaker(3, { phase: "Closed", consecutiveFailures: 2 }, { type: "Failure", windowSpendExceeded: false })).toMatchObject({
+      action: "TripFailureLimit",
+      next: { phase: "Open", consecutiveFailures: 3 },
+    });
+    // Half-open probe: success closes, failure reopens.
+    expect(stepDaemonCircuitBreaker(3, half, { type: "Success", windowSpendExceeded: false })).toMatchObject({
+      action: "Close",
+      next: { phase: "Closed", consecutiveFailures: 0 },
+    });
+    expect(stepDaemonCircuitBreaker(3, half, { type: "Failure", windowSpendExceeded: false })).toMatchObject({
+      action: "TripFailureLimit",
+      next: { phase: "Open" },
+    });
+    // Spend limit dominates outcomes and admissions (when not cooling down).
+    expect(stepDaemonCircuitBreaker(3, half, { type: "Success", windowSpendExceeded: true })).toMatchObject({
+      action: "TripSpendLimit",
+      next: { phase: "Open", consecutiveFailures: 0 },
+    });
+    expect(stepDaemonCircuitBreaker(3, closed, { type: "Trigger", cooldownElapsed: false, windowSpendExceeded: true, rateLimitReached: false }).action).toBe(
+      "TripSpendLimit",
+    );
+    for (const state of [closed, open, half]) {
+      expect(stepDaemonCircuitBreaker(3, state, { type: "Reset" })).toMatchObject({
+        action: "Close",
+        next: { phase: "Closed", consecutiveFailures: 0 },
+      });
+    }
+    expect(() => stepDaemonCircuitBreaker(-1, closed, { type: "Reset" })).toThrow(RangeError);
+
+    // Exhaustive laws: trips always open; only Success/Reset close a non-closed breaker; Allow needs a closed breaker.
+    const phases = ["Closed", "HalfOpen", "Open"] as const;
+    for (const phase of phases)
+      for (const consecutiveFailures of [0, 1, 2, 3])
+        for (const max of [0, 3])
+          for (const cooldownElapsed of [false, true])
+            for (const windowSpendExceeded of [false, true])
+              for (const rateLimitReached of [false, true]) {
+                const state = { phase, consecutiveFailures };
+                const events = [
+                  { type: "Trigger", cooldownElapsed, windowSpendExceeded, rateLimitReached },
+                  { type: "Success", windowSpendExceeded },
+                  { type: "Failure", windowSpendExceeded },
+                  { type: "Reset" },
+                ] as const;
+                for (const event of events) {
+                  const out = stepDaemonCircuitBreaker(max, state, event);
+                  if (out.action.startsWith("Trip")) expect(out.next.phase).toBe("Open");
+                  if (phase !== "Closed" && out.next.phase === "Closed") expect(["Success", "Reset"]).toContain(event.type);
+                  if (out.action === "Allow") expect(phase === "Closed" && out.next.phase === "Closed").toBe(true);
+                  if (event.type === "Trigger" && phase !== "Closed" && !cooldownElapsed) expect(out.dispatches).toBe(false);
+                }
+              }
+  });
+
+  it("enforces RSS backpressure hysteresis: high engages, low releases, band holds", () => {
+    const max = 1000;
+    const low = defaultRssLowWatermark(max);
+    expect(low).toBe(800);
+    for (const active of [false, true]) {
+      for (const measuredBytes of [0, 500, 800, 801, 900, 999, 1000, 1001, 5000]) {
+        const got = stepDaemonRssBackpressure({ active, measuredBytes, maxBytes: max });
+        const want = measuredBytes >= max ? true : measuredBytes <= low ? false : active;
+        expect(got, JSON.stringify({ active, measuredBytes })).toEqual({ active: want, changed: want !== active });
+      }
+    }
+    // No flapping: repeated in-band samples never change state, from either side.
+    let state = false;
+    for (const sample of [900, 950, 999, 900, 850]) {
+      const out = stepDaemonRssBackpressure({ active: state, measuredBytes: sample, maxBytes: max });
+      expect(out.changed).toBe(false);
+      state = out.active;
+    }
+    state = stepDaemonRssBackpressure({ active: state, measuredBytes: 1000, maxBytes: max }).active;
+    expect(state).toBe(true);
+    for (const sample of [999, 900, 801]) {
+      const out = stepDaemonRssBackpressure({ active: state, measuredBytes: sample, maxBytes: max });
+      expect(out).toEqual({ active: true, changed: false });
+    }
+    expect(stepDaemonRssBackpressure({ active: true, measuredBytes: 800, maxBytes: max })).toEqual({ active: false, changed: true });
+    // Disabled when maxBytes is zero, and a degenerate band falls back to a single threshold.
+    expect(stepDaemonRssBackpressure({ active: true, measuredBytes: 10 ** 9, maxBytes: 0 })).toEqual({ active: false, changed: true });
+    expect(stepDaemonRssBackpressure({ active: true, measuredBytes: 50, maxBytes: 100, lowBytes: 100 }).active).toBe(false);
+    expect(defaultRssLowWatermark(1)).toBe(0);
+    expect(() => stepDaemonRssBackpressure({ active: false, measuredBytes: -1, maxBytes: 10 })).toThrow(RangeError);
   });
 
   it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {

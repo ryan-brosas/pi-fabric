@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "36e78fc0a3608f8d0cd23984aca3d5ccff667ed02f1b0482ca0445a099867d10",
+    "proofs/daemon.ts": "ca698c172592fa74323e9e7bb4614b53291e8182cd768231aea8dad29e63f0b7",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "d8dee27db20168b67d1d5d20ad28ce56d5ea2ae348c587a99697bbb904b4939a",
     "src/verified/generated/prompt-guidance.js": "f5765ca10ccd313937478ddaa53bf9a3e02d67c1d3324f1e7d8ad638500f8965",
     "src/verified/generated/prompt-guidance.d.ts": "892f1ab25e27538c688759b3c3f8fce2f11c9aa7c707824a678a48f7b57083c3",
-    "src/verified/generated/daemon.js": "daba66643e70dd7a34bfd481a2824f79e1922fa47503f6fd34966a2036f1b588",
-    "src/verified/generated/daemon.d.ts": "efdcfd857b27f0703be38b2442153eecc455d349638b9550a7a4150d8e2b74f1"
+    "src/verified/generated/daemon.js": "257a4a0e308c28be884305d7b62e7af3ffb070b1c50cfb5c9992f1ec6c69314a",
+    "src/verified/generated/daemon.d.ts": "8a74d7c7421a8ff4b1537f94a1222e1b1bf3c2d91e1a18d31e0de0ba8def5220"
   },
   "claims": {
     "policy": [
@@ -232,7 +232,31 @@
       "daemonCircuitBreakerDecision: cb_closed_healthy_allows: closed breaker within spend, failure, and rate limits yields Allow",
       "daemonCircuitBreakerDecision: cb_allow_requires_closed_and_healthy: Allow requires closed breaker and all limits healthy or disabled",
       "daemonCircuitBreakerDecision: cb_probe_requires_open_cooldown_and_healthy: AllowHalfOpenProbe requires open breaker after cooldown with spend and rate limits healthy",
-      "daemonFactoryDagStep: dag_evaluate_waiting_when_pending: Evaluate keeps WaitingDeps when pendingDeps > 0 and no blocking failure exists; dag_evaluate_promotes_when_ready: Evaluate promotes WaitingDeps to Ready with PromoteQueued when pendingDeps == 0 and no blocking failure exists; dag_dep_completed_advances_or_promotes: DependencyCompleted without blocking failure decrements pendingDeps or promotes to Ready at <= 1; dag_dep_failed_cascades_on_fail_or_block: DependencyFailed with fail or block policy transitions WaitingDeps to Blocked with CascadeFail; dag_blocking_failure_never_promotes: non-Cancel events with a blocking failure transition WaitingDeps to Blocked and never Ready; dag_dep_failed_skip_decrements_and_promotes: DependencyFailed with skip policy decrements pendingDeps and promotes to Ready when <= 1; dag_cancel_moves_waiting_to_cancelled: Cancel transitions WaitingDeps to Cancelled with Cancel action; dag_terminal_final: once Ready, Blocked, or Cancelled, no event changes phase or pendingDeps"
+      "daemonFactoryDagStep: dag_evaluate_waiting_when_pending: Evaluate keeps WaitingDeps when pendingDeps > 0 and no blocking failure exists; dag_evaluate_promotes_when_ready: Evaluate promotes WaitingDeps to Ready with PromoteQueued when pendingDeps == 0 and no blocking failure exists; dag_dep_completed_advances_or_promotes: DependencyCompleted without blocking failure decrements pendingDeps or promotes to Ready at <= 1; dag_dep_failed_cascades_on_fail_or_block: DependencyFailed with fail or block policy transitions WaitingDeps to Blocked with CascadeFail; dag_blocking_failure_never_promotes: non-Cancel events with a blocking failure transition WaitingDeps to Blocked and never Ready; dag_dep_failed_skip_decrements_and_promotes: DependencyFailed with skip policy decrements pendingDeps and promotes to Ready when <= 1; dag_cancel_moves_waiting_to_cancelled: Cancel transitions WaitingDeps to Cancelled with Cancel action; dag_terminal_final: once Ready, Blocked, or Cancelled, no event changes phase or pendingDeps",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_off_never_requeues: a retry without cascade never requeues any descendant",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_never_requeues_succeeded_or_active: Completed and still-active descendants are never requeued",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_failed_dep_blocks: a descendant whose other dependency is still failed under fail or block policy is never requeued",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_requeues_queued_when_deps_done: a retriable descendant with no pending or blocking dependency is requeued as Queued",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_requeues_waiting_when_pending: a retriable descendant with pending dependencies and none blocking is requeued as WaitingDeps",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_requeue_requires_all: any requeue implies cascade, a failed-by-dependency status, and no blocking failed dependency",
+      "daemonFactoryCascadeRetryDecision: cascade_retry_queued_only_without_pending: RequeueQueued implies zero pending dependencies",
+      "daemonMergeAutoRebaseDecision: rebase_already_ancestor_never_rebases: when the target tip is already an ancestor of the branch, no rebase is attempted",
+      "daemonMergeAutoRebaseDecision: rebase_ancestor_never_attempts: an ancestor target never attempts a rebase under any input",
+      "daemonMergeAutoRebaseDecision: rebase_ineligible_skips: dry-run, autoRebase off, or a dirty parent always skips without rebasing",
+      "daemonMergeAutoRebaseDecision: rebase_foreign_branch_skips: a worktree not on its own branch is never rebased",
+      "daemonMergeAutoRebaseDecision: rebase_success_reported: a clean rebase on an eligible diverged own branch reports RebaseSucceeded",
+      "daemonMergeAutoRebaseDecision: rebase_conflict_aborts_and_parks: a conflicting rebase that aborts cleanly parks as diverged",
+      "daemonMergeAutoRebaseDecision: rebase_abort_failure_errors: a failed abort that leaves the worktree mid-rebase always surfaces as an error",
+      "daemonMergeAutoRebaseDecision: rebase_success_requires_clean_rebase: RebaseSucceeded implies the rebase itself succeeded",
+      "daemonMergeAutoRebaseDecision: rebase_attempt_requires_eligibility: any rebase attempt implies eligible, diverged, and on its own branch",
+      "daemonCircuitBreakerStep: cb_open_denies_before_cooldown: a Trigger on an Open or HalfOpen breaker before cooldown keeps the phase and yields DenyOpen; cb_open_never_dispatches_before_cooldown: a Trigger before cooldown never yields Allow or AllowHalfOpenProbe from a non-closed breaker; cb_probe_after_cooldown: a healthy Trigger on an Open or HalfOpen breaker after cooldown moves to HalfOpen with AllowHalfOpenProbe; cb_threshold_trips_closed_to_open: a Trigger on a Closed breaker within spend limit at or above a positive failure threshold opens with TripFailureLimit; cb_closed_healthy_allows: a healthy Trigger on a Closed breaker stays Closed with Allow; cb_failure_outcome_threshold_trips: a Failure outcome on a Closed breaker reaching a positive threshold within spend limit opens with TripFailureLimit; cb_failure_below_threshold_keeps_phase: a Failure outcome below threshold within spend limit keeps a non-probing phase and counts the failure; cb_half_open_success_closes: a Success outcome on a HalfOpen probe within spend limit closes the breaker and resets failures; cb_half_open_failure_reopens: a Failure outcome on a HalfOpen probe always reopens the breaker with a trip action; cb_spend_limit_trips_open: exceeded rolling spend opens the breaker with TripSpendLimit on Success, Failure, and any admission that is not denied by cooldown; cb_reset_closes: Reset closes the breaker from every phase and clears consecutive failures; cb_trip_action_always_opens: every trip action leaves the breaker Open; cb_closes_only_on_success_or_reset: a non-closed breaker becomes Closed only through a Success outcome or a Reset; cb_allow_requires_closed: Allow is only yielded by a Closed breaker that stays Closed",
+      "daemonRssBackpressureStep: rss_disabled_when_unbounded: a zero maxBytes never engages backpressure",
+      "daemonRssBackpressureStep: rss_engages_at_high_watermark: measured at or above a positive maxBytes always engages backpressure",
+      "daemonRssBackpressureStep: rss_releases_at_low_watermark: an active backpressure with a valid band releases only when measured is at or below the low watermark",
+      "daemonRssBackpressureStep: rss_holds_active_inside_band: active backpressure stays active while measured is strictly between the watermarks",
+      "daemonRssBackpressureStep: rss_holds_inactive_inside_band: inactive backpressure stays inactive while measured is strictly below the high watermark",
+      "daemonRssBackpressureStep: rss_never_flaps_inside_band: inside the band the decision never changes the current state",
+      "daemonRssBackpressureStep: rss_changed_reports_transition: changed is exactly nextActive differing from active"
     ]
   }
 }

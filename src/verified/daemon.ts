@@ -5,32 +5,36 @@ import {
   daemonCircuitBreakerDecision as circuitBreakerMachine,
   daemonEligibility as eligibilityMachine,
   daemonExtensionBridge as extensionBridgeMachine,
+  daemonFactoryCascadeRetryDecision as cascadeRetryMachine,
   daemonFactoryDagStep as factoryDagMachine,
   daemonFactoryJobStep as factoryJobMachine,
+  daemonCircuitBreakerStep as circuitBreakerStepMachine,
   daemonIdleStep as idleMachine,
+  daemonMergeAutoRebaseDecision as mergeAutoRebaseMachine,
   daemonMergeQueueDecision as mergeQueueMachine,
+  daemonRssBackpressureStep as rssBackpressureMachine,
   daemonShardRouting as shardRoutingMachine,
   daemonUiPromptStep as uiPromptMachine,
   daemonVerifyGateStep as verifyGateMachine,
 } from "./generated/daemon.js";
 
-export const VERIFIED_DAEMON_MODES = ["auto", "always", "off"] as const;
-export const VERIFIED_DAEMON_ENV_OVERRIDES = ["none", "auto", "always", "off"] as const;
-export const VERIFIED_EXTENSION_BRIDGE_DISPOSITIONS = [
+const VERIFIED_DAEMON_MODES = ["auto", "always", "off"] as const;
+const VERIFIED_DAEMON_ENV_OVERRIDES = ["none", "auto", "always", "off"] as const;
+const VERIFIED_EXTENSION_BRIDGE_DISPOSITIONS = [
   "NativeDurable",
   "BridgeProviderOnly",
   "BridgeScoped",
   "SkipUiOnly",
   "RequireIsolatedWorker",
 ] as const;
-export const VERIFIED_APPROVAL_PHASES = ["None", "Pending", "Approved", "Denied", "Expired"] as const;
-export const VERIFIED_APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const;
-export const VERIFIED_APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
-export const VERIFIED_IDLE_PHASES = ["Running", "IdleArmed", "Closing"] as const;
-export const VERIFIED_IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "SetFactoryPins", "Tick", "Shutdown"] as const;
-export const VERIFIED_UI_PROMPT_PHASES = ["None", "Pending", "Resolved", "Cancelled"] as const;
-export const VERIFIED_UI_PROMPT_EVENTS = ["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"] as const;
-export const VERIFIED_UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as const;
+const VERIFIED_APPROVAL_PHASES = ["None", "Pending", "Approved", "Denied", "Expired"] as const;
+const VERIFIED_APPROVAL_EVENTS = ["Request", "Approve", "Deny", "Expire"] as const;
+const VERIFIED_APPROVAL_ACTIONS = ["Noop", "Park", "Allow", "Block"] as const;
+const VERIFIED_IDLE_PHASES = ["Running", "IdleArmed", "Closing"] as const;
+const VERIFIED_IDLE_EVENTS = ["ClientConnect", "ClientDisconnect", "RunStart", "RunEnd", "SetFactoryPins", "Tick", "Shutdown"] as const;
+const VERIFIED_UI_PROMPT_PHASES = ["None", "Pending", "Resolved", "Cancelled"] as const;
+const VERIFIED_UI_PROMPT_EVENTS = ["Request", "Answer", "Cancel", "ClientDisconnect", "Timeout"] as const;
+const VERIFIED_UI_PROMPT_ACTIONS = ["Noop", "Dispatch", "Complete", "Abort"] as const;
 const VERIFIED_FACTORY_JOB_PHASES = ["Queued", "Claimed", "Running", "Completed", "RetryWait", "DeadLetter", "Cancelled"] as const;
 const VERIFIED_FACTORY_JOB_EVENTS = ["Claim", "Start", "Complete", "Fail", "RequeueDue", "Cancel", "Recover"] as const;
 const VERIFIED_FACTORY_JOB_ACTIONS = ["Noop", "Dispatch", "RecordComplete", "ScheduleRetry", "DeadLetter", "Cancel"] as const;
@@ -60,15 +64,36 @@ const VERIFIED_FACTORY_DAG_PHASES = ["WaitingDeps", "Ready", "Blocked", "Cancell
 const VERIFIED_FACTORY_DAG_EVENTS = ["Evaluate", "DependencyCompleted", "DependencyFailed", "Cancel"] as const;
 const VERIFIED_FACTORY_DAG_POLICIES = ["fail", "block", "skip"] as const;
 const VERIFIED_FACTORY_DAG_ACTIONS = ["Noop", "PromoteQueued", "CascadeFail", "Cancel"] as const;
+const VERIFIED_CASCADE_RETRY_CHILD_STATUSES = ["Completed", "Active", "DeadLetter", "Cancelled"] as const;
+const VERIFIED_CASCADE_RETRY_ACTIONS = ["Skip", "RequeueQueued", "RequeueWaiting"] as const;
+const VERIFIED_MERGE_AUTO_REBASE_ACTIONS = [
+  "SkipAlreadyAncestor",
+  "SkipNotEligible",
+  "RebaseSucceeded",
+  "RebaseAbortedParkDiverged",
+  "AbortFailedError",
+] as const;
+const VERIFIED_BREAKER_PHASES = ["Closed", "HalfOpen", "Open"] as const;
+const VERIFIED_BREAKER_EVENTS = ["Trigger", "Success", "Failure", "Reset"] as const;
+const VERIFIED_BREAKER_STEP_ACTIONS = [
+  "Noop",
+  "Allow",
+  "DenyOpen",
+  "TripFailureLimit",
+  "TripSpendLimit",
+  "TripRateLimit",
+  "AllowHalfOpenProbe",
+  "Close",
+] as const;
 
-export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
+type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
 export type VerifiedExtensionBridgeDisposition = (typeof VERIFIED_EXTENSION_BRIDGE_DISPOSITIONS)[number];
 export type VerifiedApprovalPhase = (typeof VERIFIED_APPROVAL_PHASES)[number];
-export type VerifiedApprovalAction = (typeof VERIFIED_APPROVAL_ACTIONS)[number];
-export type VerifiedIdlePhase = (typeof VERIFIED_IDLE_PHASES)[number];
+type VerifiedApprovalAction = (typeof VERIFIED_APPROVAL_ACTIONS)[number];
+type VerifiedIdlePhase = (typeof VERIFIED_IDLE_PHASES)[number];
 export type VerifiedUiPromptPhase = (typeof VERIFIED_UI_PROMPT_PHASES)[number];
-export type VerifiedUiPromptAction = (typeof VERIFIED_UI_PROMPT_ACTIONS)[number];
+type VerifiedUiPromptAction = (typeof VERIFIED_UI_PROMPT_ACTIONS)[number];
 type VerifiedFactoryJobPhase = (typeof VERIFIED_FACTORY_JOB_PHASES)[number];
 type VerifiedFactoryJobAction = (typeof VERIFIED_FACTORY_JOB_ACTIONS)[number];
 export type VerifiedVerifyGatePhase = (typeof VERIFIED_VERIFY_GATE_PHASES)[number];
@@ -79,6 +104,11 @@ type VerifiedFactoryDagPhase = (typeof VERIFIED_FACTORY_DAG_PHASES)[number];
 type VerifiedFactoryDagEvent = (typeof VERIFIED_FACTORY_DAG_EVENTS)[number];
 type VerifiedFactoryDagPolicy = (typeof VERIFIED_FACTORY_DAG_POLICIES)[number];
 type VerifiedFactoryDagAction = (typeof VERIFIED_FACTORY_DAG_ACTIONS)[number];
+export type VerifiedCascadeRetryChildStatus = (typeof VERIFIED_CASCADE_RETRY_CHILD_STATUSES)[number];
+export type VerifiedCascadeRetryAction = (typeof VERIFIED_CASCADE_RETRY_ACTIONS)[number];
+export type VerifiedMergeAutoRebaseAction = (typeof VERIFIED_MERGE_AUTO_REBASE_ACTIONS)[number];
+export type VerifiedBreakerPhase = (typeof VERIFIED_BREAKER_PHASES)[number];
+export type VerifiedBreakerStepAction = (typeof VERIFIED_BREAKER_STEP_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -571,5 +601,155 @@ export function decideDaemonFactoryDag(input: VerifiedFactoryDagInput): Verified
     phase: nameOf(VERIFIED_FACTORY_DAG_PHASES, out.phase, "factory dag phase"),
     pendingDeps: out.pendingDeps!,
     action: nameOf(VERIFIED_FACTORY_DAG_ACTIONS, out.action, "factory dag action"),
+  };
+}
+
+export interface VerifiedCascadeRetryInput {
+  /** True when the retry was requested with `cascade: true`. */
+  cascade: boolean;
+  /** Descendant status: Completed, still-active, or failed/blocked by dependency (DeadLetter/Cancelled). */
+  childStatus: VerifiedCascadeRetryChildStatus;
+  /** Number of the descendant's dependencies that are neither completed nor failed. */
+  pendingDeps: number;
+  /** True when one of the descendant's dependencies is still failed, cancelled, or missing. */
+  hasFailedDep: boolean;
+  onFailure?: VerifiedFactoryDagPolicy;
+}
+
+export interface VerifiedCascadeRetryDecision {
+  action: VerifiedCascadeRetryAction;
+  requeue: boolean;
+}
+
+/** Authoritative compiled decision for which dependents a cascading factory retry re-queues. */
+export function decideDaemonFactoryCascadeRetry(input: VerifiedCascadeRetryInput): VerifiedCascadeRetryDecision {
+  const out = cascadeRetryMachine.step({}, cascadeRetryMachine.init({}), {
+    cascade: bit(input.cascade),
+    childStatus: indexOf(VERIFIED_CASCADE_RETRY_CHILD_STATUSES, input.childStatus, "cascade retry child status"),
+    pendingDeps: safeNat(input.pendingDeps, "pendingDeps"),
+    hasFailedDep: bit(input.hasFailedDep),
+    onFailure: indexOf(VERIFIED_FACTORY_DAG_POLICIES, input.onFailure ?? "fail", "factory dag policy"),
+  }).scalars;
+  const action = nameOf(VERIFIED_CASCADE_RETRY_ACTIONS, out["out.action"], "cascade retry action");
+  return { action, requeue: action !== "Skip" };
+}
+
+export interface VerifiedMergeAutoRebaseInput {
+  dryRun: boolean;
+  autoRebase: boolean;
+  parentTrackedDirty: boolean;
+  /** True when the target tip is already an ancestor of the lease branch. */
+  targetIsAncestor: boolean;
+  /** True when the worktree has its own lease branch checked out. */
+  onOwnBranch: boolean;
+  /** Outcome of `git rebase` when attempted; ignored otherwise. */
+  rebaseSucceeded?: boolean;
+  /** True when `git rebase --abort` left the worktree mid-rebase; ignored unless a rebase failed. */
+  abortLeftMidRebase?: boolean;
+}
+
+export interface VerifiedMergeAutoRebaseDecision {
+  action: VerifiedMergeAutoRebaseAction;
+  attemptsRebase: boolean;
+}
+
+/** Authoritative compiled auto-rebase pre-step decision that precedes the merge queue decision. */
+export function decideDaemonMergeAutoRebase(input: VerifiedMergeAutoRebaseInput): VerifiedMergeAutoRebaseDecision {
+  const out = mergeAutoRebaseMachine.step({}, mergeAutoRebaseMachine.init({}), {
+    dryRun: bit(input.dryRun),
+    autoRebase: bit(input.autoRebase),
+    parentTrackedDirty: bit(input.parentTrackedDirty),
+    targetIsAncestor: bit(input.targetIsAncestor),
+    onOwnBranch: bit(input.onOwnBranch),
+    rebaseSucceeded: bit(Boolean(input.rebaseSucceeded)),
+    abortLeftMidRebase: bit(Boolean(input.abortLeftMidRebase)),
+  }).scalars;
+  return {
+    action: nameOf(VERIFIED_MERGE_AUTO_REBASE_ACTIONS, out["out.action"], "merge auto rebase action"),
+    attemptsRebase: flag(out["out.attemptsRebase"], "attemptsRebase"),
+  };
+}
+
+export interface VerifiedBreakerState {
+  phase: VerifiedBreakerPhase;
+  consecutiveFailures: number;
+}
+
+export type VerifiedBreakerEvent =
+  | { type: "Trigger"; cooldownElapsed: boolean; windowSpendExceeded: boolean; rateLimitReached: boolean }
+  | { type: "Success" | "Failure"; windowSpendExceeded: boolean }
+  | { type: "Reset" };
+
+export interface VerifiedBreakerOutcome {
+  next: VerifiedBreakerState;
+  action: VerifiedBreakerStepAction;
+  /** True when the triggering admission may dispatch a job (Allow or AllowHalfOpenProbe). */
+  dispatches: boolean;
+}
+
+/** Authoritative compiled Closed/HalfOpen/Open factory circuit breaker statechart step. */
+export function stepDaemonCircuitBreaker(
+  maxConsecutiveFailures: number,
+  state: VerifiedBreakerState,
+  event: VerifiedBreakerEvent,
+): VerifiedBreakerOutcome {
+  const params = { maxConsecutiveFailures: safeNat(maxConsecutiveFailures, "maxConsecutiveFailures") };
+  const encoded = {
+    scalars: {
+      phase: indexOf(VERIFIED_BREAKER_PHASES, state.phase, "breaker phase"),
+      consecutiveFailures: safeNat(state.consecutiveFailures, "consecutiveFailures"),
+      action: 0,
+    },
+    maps: {},
+  };
+  const out = circuitBreakerStepMachine.step(params, encoded, {
+    event: indexOf(VERIFIED_BREAKER_EVENTS, event.type, "breaker event"),
+    cooldownElapsed: bit(event.type === "Trigger" && event.cooldownElapsed),
+    spendExceeded: bit(event.type !== "Reset" && event.windowSpendExceeded),
+    rateExceeded: bit(event.type === "Trigger" && event.rateLimitReached),
+  }).scalars;
+  const action = nameOf(VERIFIED_BREAKER_STEP_ACTIONS, out.action, "breaker action");
+  return {
+    next: {
+      phase: nameOf(VERIFIED_BREAKER_PHASES, out.phase, "breaker phase"),
+      consecutiveFailures: out.consecutiveFailures!,
+    },
+    action,
+    dispatches: action === "Allow" || action === "AllowHalfOpenProbe",
+  };
+}
+
+export interface VerifiedRssBackpressureInput {
+  /** Whether backpressure is currently engaged. */
+  active: boolean;
+  /** Measured resident set size in bytes. */
+  measuredBytes: number;
+  /** High watermark: backpressure engages at or above this. Zero disables backpressure. */
+  maxBytes: number;
+  /** Low watermark: backpressure releases at or below this. Defaults to 80% of `maxBytes`. */
+  lowBytes?: number;
+}
+
+export interface VerifiedRssBackpressureOutcome {
+  active: boolean;
+  changed: boolean;
+}
+
+/** Default release watermark: 80% of the high watermark, always strictly below it when positive. */
+export const defaultRssLowWatermark = (maxBytes: number): number =>
+  maxBytes > 0 ? Math.min(Math.floor(maxBytes * 0.8), maxBytes - 1) : 0;
+
+/** Authoritative compiled RSS backpressure hysteresis step (engage at high, release at low). */
+export function stepDaemonRssBackpressure(input: VerifiedRssBackpressureInput): VerifiedRssBackpressureOutcome {
+  const maxBytes = safeNat(input.maxBytes, "maxBytes");
+  const out = rssBackpressureMachine.step({}, rssBackpressureMachine.init({}), {
+    active: bit(input.active),
+    measured: safeNat(input.measuredBytes, "measuredBytes"),
+    maxBytes,
+    lowBytes: safeNat(input.lowBytes ?? defaultRssLowWatermark(maxBytes), "lowBytes"),
+  }).scalars;
+  return {
+    active: flag(out["out.nextActive"], "nextActive"),
+    changed: flag(out["out.changed"], "changed"),
   };
 }

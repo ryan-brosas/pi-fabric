@@ -6,6 +6,10 @@
 //   - daemonApprovalStep: durable per-tool-call approval statechart
 //   - daemonIdleStep: coordinator idle-exit and client/run lifecycle statechart
 //   - daemonUiPromptStep: daemon <-> interactive TUI UI prompt lifecycle statechart
+//   - daemonFactoryCascadeRetryDecision: which dependents a cascading factory retry re-queues
+//   - daemonMergeAutoRebaseDecision: worktree auto-rebase pre-step before the merge queue
+//   - daemonCircuitBreakerStep: Closed/HalfOpen/Open factory breaker statechart
+//   - daemonRssBackpressureStep: RSS backpressure hysteresis (high/low watermark)
 //
 // Each law restates its requirement apart from the rule body. Broken variants
 // must be refuted with a concrete counterexample (stuck: 'sat').
@@ -58,6 +62,27 @@ export const FACTORY_DAG_PHASES = ["WaitingDeps", "Ready", "Blocked", "Cancelled
 export const FACTORY_DAG_EVENTS = ["Evaluate", "DependencyCompleted", "DependencyFailed", "Cancel"] as const;
 export const FACTORY_DAG_POLICIES = ["fail", "block", "skip"] as const;
 export const FACTORY_DAG_ACTIONS = ["Noop", "PromoteQueued", "CascadeFail", "Cancel"] as const;
+export const CASCADE_RETRY_CHILD_STATUSES = ["Completed", "Active", "DeadLetter", "Cancelled"] as const;
+export const CASCADE_RETRY_ACTIONS = ["Skip", "RequeueQueued", "RequeueWaiting"] as const;
+export const MERGE_AUTO_REBASE_ACTIONS = [
+  "SkipAlreadyAncestor",
+  "SkipNotEligible",
+  "RebaseSucceeded",
+  "RebaseAbortedParkDiverged",
+  "AbortFailedError",
+] as const;
+export const BREAKER_PHASES = ["Closed", "HalfOpen", "Open"] as const;
+export const BREAKER_EVENTS = ["Trigger", "Success", "Failure", "Reset"] as const;
+export const BREAKER_STEP_ACTIONS = [
+  "Noop",
+  "Allow",
+  "DenyOpen",
+  "TripFailureLimit",
+  "TripSpendLimit",
+  "TripRateLimit",
+  "AllowHalfOpenProbe",
+  "Close",
+] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -92,6 +117,19 @@ const [
 ] = [0, 1, 2, 3, 4, 5];
 const [DAG_WAITING_DEPS, DAG_READY, DAG_BLOCKED, DAG_CANCELLED] = [0, 1, 2, 3];
 const [DA_NOOP, DA_PROMOTE_QUEUED, DA_CASCADE_FAIL, DA_CANCEL] = [0, 1, 2, 3];
+const [CR_SKIP, CR_REQUEUE_QUEUED, CR_REQUEUE_WAITING] = [0, 1, 2];
+const [AR_SKIP_ANCESTOR, AR_SKIP_NOT_ELIGIBLE, AR_REBASE_SUCCEEDED, AR_ABORTED_PARK_DIVERGED, AR_ABORT_FAILED_ERROR] = [0, 1, 2, 3, 4];
+const [CBP_CLOSED, CBP_HALF_OPEN, CBP_OPEN] = [0, 1, 2];
+const [
+  CBS_NOOP,
+  CBS_ALLOW,
+  CBS_DENY_OPEN,
+  CBS_TRIP_FAILURE_LIMIT,
+  CBS_TRIP_SPEND_LIMIT,
+  CBS_TRIP_RATE_LIMIT,
+  CBS_ALLOW_HALF_OPEN_PROBE,
+  CBS_CLOSE,
+] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 export type DaemonBug =
   // Eligibility
@@ -171,7 +209,29 @@ export type DaemonBug =
   | "dag failure wedges waiting"
   | "dag skip ignores pending decrement"
   | "dag cancel reopens ready"
-  | "dag blocks on skip policy";
+  | "dag blocks on skip policy"
+  // Factory cascade retry decision
+  | "cascade retry requeues completed child"
+  | "cascade retry ignores failed upstream dep"
+  | "cascade retry promotes with pending deps"
+  | "cascade retry ignores cascade flag"
+  // Merge auto-rebase decision
+  | "rebase runs when already ancestor"
+  | "rebase ignores dryRun"
+  | "rebase conflict reports success"
+  | "rebase abort failure swallowed"
+  | "rebase rewrites foreign branch"
+  // Circuit breaker statechart
+  | "breaker step dispatches open before cooldown"
+  | "breaker step half-open success stays half-open"
+  | "breaker step half-open failure stays half-open"
+  | "breaker step threshold trip stays closed"
+  | "breaker step reset ignores open"
+  | "breaker step success closes over spend limit"
+  // RSS backpressure hysteresis
+  | "rss flaps inside band"
+  | "rss never releases"
+  | "rss ignores high watermark";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -708,6 +768,142 @@ export const factoryDagChart = (bug?: DaemonBug) => {
     });
 };
 
+export const circuitBreakerChart = (bug?: DaemonBug) => {
+  const failureTrip = ({ maxConsecutiveFailures, consecutiveFailures }: any) =>
+    maxConsecutiveFailures.gt(0).and(consecutiveFailures.atLeast(maxConsecutiveFailures));
+  const failureOutcomeTrip = ({ maxConsecutiveFailures, consecutiveFailures }: any) =>
+    maxConsecutiveFailures.gt(0).and(consecutiveFailures.plus(1).atLeast(maxConsecutiveFailures));
+  const resetFrom = bug === "breaker step reset ignores open" ? (["Closed", "HalfOpen"] as const) : (["Closed", "HalfOpen", "Open"] as const);
+
+  const c = chart("daemon circuit breaker lifecycle")
+    .params({ maxConsecutiveFailures: nat })
+    .events(...BREAKER_EVENTS)
+    .inputs({ cooldownElapsed: bool, spendExceeded: bool, rateExceeded: bool })
+    .context({ consecutiveFailures: 0 })
+    .outputs({ action: oneOf(...BREAKER_STEP_ACTIONS).from("Noop") })
+    .states({ Closed: {}, HalfOpen: {}, Open: {} }, { field: "phase" });
+
+  return (
+    c
+      // Trigger admission while open or half-open: deny before cooldown.
+      .on("Trigger", {
+        from: "Open",
+        to: "Open",
+        when: ({ cooldownElapsed }) => cooldownElapsed.not(),
+        set: () => ({
+          action: bug === "breaker step dispatches open before cooldown" ? ("AllowHalfOpenProbe" as const) : ("DenyOpen" as const),
+        }),
+      })
+      .on("Trigger", {
+        from: "HalfOpen",
+        to: "HalfOpen",
+        when: ({ cooldownElapsed }) => cooldownElapsed.not(),
+        set: () => ({
+          action: bug === "breaker step dispatches open before cooldown" ? ("AllowHalfOpenProbe" as const) : ("DenyOpen" as const),
+        }),
+      })
+      .on("Trigger", {
+        from: ["Open", "HalfOpen"],
+        to: "Open",
+        when: ({ cooldownElapsed, spendExceeded }) => cooldownElapsed.and(spendExceeded),
+        set: () => ({ action: "TripSpendLimit" as const }),
+      })
+      .on("Trigger", {
+        from: ["Open", "HalfOpen"],
+        to: "Open",
+        when: ({ cooldownElapsed, spendExceeded, rateExceeded }) => all(cooldownElapsed, spendExceeded.not(), rateExceeded),
+        set: () => ({ action: "TripRateLimit" as const }),
+      })
+      .on("Trigger", {
+        from: ["Open", "HalfOpen"],
+        to: "HalfOpen",
+        when: ({ cooldownElapsed, spendExceeded, rateExceeded }) => all(cooldownElapsed, spendExceeded.not(), rateExceeded.not()),
+        set: () => ({ action: "AllowHalfOpenProbe" as const }),
+      })
+      // Trigger admission while closed.
+      .on("Trigger", {
+        from: "Closed",
+        to: "Open",
+        when: ({ spendExceeded }) => spendExceeded,
+        set: () => ({ action: "TripSpendLimit" as const }),
+      })
+      .on("Trigger", {
+        from: "Closed",
+        to: bug === "breaker step threshold trip stays closed" ? "Closed" : "Open",
+        when: (v: any) => v.spendExceeded.not().and(failureTrip(v)),
+        set: () => ({ action: "TripFailureLimit" as const }),
+      })
+      .on("Trigger", {
+        from: "Closed",
+        to: "Open",
+        when: (v: any) => all(v.spendExceeded.not(), failureTrip(v).not(), v.rateExceeded),
+        set: () => ({ action: "TripRateLimit" as const }),
+      })
+      .on("Trigger", {
+        from: "Closed",
+        to: "Closed",
+        when: (v: any) => all(v.spendExceeded.not(), failureTrip(v).not(), v.rateExceeded.not()),
+        set: () => ({ action: "Allow" as const }),
+      })
+      // Completed outcome: spend limit trips, otherwise the breaker closes and failures reset.
+      .on("Success", {
+        from: ["Closed", "HalfOpen", "Open"],
+        to: "Open",
+        when: ({ spendExceeded }) => (bug === "breaker step success closes over spend limit" ? spendExceeded.and(spendExceeded.not()) : spendExceeded),
+        set: () => ({ consecutiveFailures: 0, action: "TripSpendLimit" as const }),
+      })
+      .on("Success", {
+        from: ["Closed", "Open"],
+        to: "Closed",
+        when: ({ spendExceeded }) => (bug === "breaker step success closes over spend limit" ? spendExceeded.or(spendExceeded.not()) : spendExceeded.not()),
+        set: () => ({ consecutiveFailures: 0, action: "Close" as const }),
+      })
+      .on("Success", {
+        from: "HalfOpen",
+        to: bug === "breaker step half-open success stays half-open" ? "HalfOpen" : "Closed",
+        when: ({ spendExceeded }) => (bug === "breaker step success closes over spend limit" ? spendExceeded.or(spendExceeded.not()) : spendExceeded.not()),
+        set: () => ({ consecutiveFailures: 0, action: "Close" as const }),
+      })
+      // Failed outcome: spend limit and failed half-open probe reopen, then the consecutive failure threshold.
+      .on("Failure", {
+        from: ["Closed", "HalfOpen", "Open"],
+        to: "Open",
+        when: ({ spendExceeded }) => spendExceeded,
+        set: ({ consecutiveFailures }) => ({ consecutiveFailures: consecutiveFailures.plus(1), action: "TripSpendLimit" as const }),
+      })
+      .on("Failure", {
+        from: "HalfOpen",
+        to: bug === "breaker step half-open failure stays half-open" ? "HalfOpen" : "Open",
+        when: ({ spendExceeded }) => spendExceeded.not(),
+        set: ({ consecutiveFailures }) => ({ consecutiveFailures: consecutiveFailures.plus(1), action: "TripFailureLimit" as const }),
+      })
+      .on("Failure", {
+        from: ["Closed", "Open"],
+        to: "Open",
+        when: (v: any) => v.spendExceeded.not().and(failureOutcomeTrip(v)),
+        set: ({ consecutiveFailures }) => ({ consecutiveFailures: consecutiveFailures.plus(1), action: "TripFailureLimit" as const }),
+      })
+      .on("Failure", {
+        from: "Closed",
+        to: "Closed",
+        when: (v: any) => v.spendExceeded.not().and(failureOutcomeTrip(v).not()),
+        set: ({ consecutiveFailures }) => ({ consecutiveFailures: consecutiveFailures.plus(1), action: "Noop" as const }),
+      })
+      .on("Failure", {
+        from: "Open",
+        to: "Open",
+        when: (v: any) => v.spendExceeded.not().and(failureOutcomeTrip(v).not()),
+        set: ({ consecutiveFailures }) => ({ consecutiveFailures: consecutiveFailures.plus(1), action: "Noop" as const }),
+      })
+      // Operator reset closes from every phase.
+      .on("Reset", {
+        from: [...resetFrom],
+        to: "Closed",
+        set: () => ({ consecutiveFailures: 0, action: "Close" as const }),
+      })
+  );
+};
+
 export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   // 1. Tier-1 vs Tier-2 routing eligibility decision.
   const eligibility = fun("shared daemon eligibility")
@@ -1069,6 +1265,94 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         bug === "bridge drops fallback flag" ? disposition.eq(EXT_ISOLATED).and(disposition.ne(EXT_ISOLATED)) : disposition.eq(EXT_ISOLATED);
       return { disposition, requiresFallback };
     });
+
+  // 13. Factory cascading-retry decision for one dependent of the retried root.
+  const cascadeRetry = fun("daemon factory cascade retry")
+    .inputs({
+      cascade: bool,
+      childStatus: oneOf(...CASCADE_RETRY_CHILD_STATUSES),
+      pendingDeps: nat,
+      hasFailedDep: bool,
+      onFailure: oneOf(...FACTORY_DAG_POLICIES),
+    })
+    .returns((e) => {
+      const retriable =
+        bug === "cascade retry requeues completed child"
+          ? e.childStatus.is("DeadLetter").or(e.childStatus.is("Cancelled"), e.childStatus.is("Completed"))
+          : e.childStatus.is("DeadLetter").or(e.childStatus.is("Cancelled"));
+      const blocked =
+        bug === "cascade retry ignores failed upstream dep"
+          ? e.hasFailedDep.and(e.hasFailedDep.not())
+          : e.hasFailedDep.and(e.onFailure.is("skip").not());
+      const enabled = bug === "cascade retry ignores cascade flag" ? e.cascade.or(e.cascade.not()) : e.cascade;
+      const noPending = bug === "cascade retry promotes with pending deps" ? e.pendingDeps.atLeast(0) : e.pendingDeps.eq(0);
+      const action = when(
+        all(enabled, retriable, blocked.not()),
+        when(noPending, CR_REQUEUE_QUEUED, CR_REQUEUE_WAITING),
+        CR_SKIP,
+      );
+      return { action };
+    });
+
+  // 14. Worktree auto-rebase pre-step preceding the merge queue decision.
+  const mergeAutoRebase = fun("daemon merge auto rebase")
+    .inputs({
+      dryRun: bool,
+      autoRebase: bool,
+      parentTrackedDirty: bool,
+      targetIsAncestor: bool,
+      onOwnBranch: bool,
+      rebaseSucceeded: bool,
+      abortLeftMidRebase: bool,
+    })
+    .returns((e) => {
+      const eligible =
+        bug === "rebase ignores dryRun"
+          ? e.autoRebase.and(e.parentTrackedDirty.not())
+          : all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not());
+      const ancestorSkips = bug === "rebase runs when already ancestor" ? e.targetIsAncestor.and(e.targetIsAncestor.not()) : e.targetIsAncestor;
+      const ownBranch = bug === "rebase rewrites foreign branch" ? e.onOwnBranch.or(e.onOwnBranch.not()) : e.onOwnBranch;
+      const succeeded = bug === "rebase conflict reports success" ? e.rebaseSucceeded.or(e.rebaseSucceeded.not()) : e.rebaseSucceeded;
+      const abortFailed = bug === "rebase abort failure swallowed" ? e.abortLeftMidRebase.and(e.abortLeftMidRebase.not()) : e.abortLeftMidRebase;
+      const action = when(
+        eligible.not(),
+        AR_SKIP_NOT_ELIGIBLE,
+        when(
+          ancestorSkips,
+          AR_SKIP_ANCESTOR,
+          when(
+            ownBranch.not(),
+            AR_SKIP_NOT_ELIGIBLE,
+            when(succeeded, AR_REBASE_SUCCEEDED, when(abortFailed, AR_ABORT_FAILED_ERROR, AR_ABORTED_PARK_DIVERGED)),
+          ),
+        ),
+      );
+      const attemptsRebase = action.eq(AR_REBASE_SUCCEEDED).or(action.eq(AR_ABORTED_PARK_DIVERGED), action.eq(AR_ABORT_FAILED_ERROR));
+      return { action, attemptsRebase };
+    });
+
+  // 15. RSS backpressure hysteresis: engage at the high watermark, release only at the low watermark.
+  const rssBackpressure = fun("daemon rss backpressure")
+    .inputs({ active: bool, measured: nat, maxBytes: nat, lowBytes: nat })
+    .returns((e) => {
+      const bandSafe = e.lowBytes.lt(e.maxBytes);
+      const reachedHigh = bug === "rss ignores high watermark" ? e.measured.gt(e.maxBytes) : e.measured.atLeast(e.maxBytes);
+      const reachedLow = e.measured.atMost(e.lowBytes);
+      const held =
+        bug === "rss never releases"
+          ? e.active.or(reachedHigh)
+          : bug === "rss flaps inside band"
+            ? reachedHigh
+            : when(e.active, reachedLow.not(), reachedHigh);
+      const nextActive = e.maxBytes.gt(0).and(when(bandSafe, held, reachedHigh));
+      const changed = nextActive.and(e.active.not()).or(nextActive.not().and(e.active));
+      return { nextActive, changed };
+    });
+
+  // 16. Factory circuit breaker lifecycle statechart.
+  const breakerC = circuitBreakerChart(bug);
+  const breakerRule = breakerC.rule;
+  const onBreaker = (name: (typeof BREAKER_EVENTS)[number]) => ({ event }: any) => event.is(name);
 
   const hardGuardsSpec = (e: any) =>
     all(e.runnerIsDurable, e.transportEligible, e.hasLaunchWrapper.not(), e.hasCustomWorkerPath.not(), e.hasExternalRunner.not());
@@ -2103,6 +2387,269 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonFactoryCascadeRetryDecision",
+      fun: cascadeRetry,
+      decisions: [
+        cascadeRetry.law(
+          "cascade_retry_off_never_requeues: a retry without cascade never requeues any descendant",
+          (e) => e.cascade.not(),
+          (o) => o.action.eq(CR_SKIP),
+        ),
+        cascadeRetry.law(
+          "cascade_retry_never_requeues_succeeded_or_active: Completed and still-active descendants are never requeued",
+          (e) => e.childStatus.is("Completed").or(e.childStatus.is("Active")),
+          (o) => o.action.eq(CR_SKIP),
+        ),
+        cascadeRetry.law(
+          "cascade_retry_failed_dep_blocks: a descendant whose other dependency is still failed under fail or block policy is never requeued",
+          (e) => all(e.hasFailedDep, e.onFailure.is("skip").not()),
+          (o) => o.action.eq(CR_SKIP),
+        ),
+        cascadeRetry.law(
+          "cascade_retry_requeues_queued_when_deps_done: a retriable descendant with no pending or blocking dependency is requeued as Queued",
+          (e) =>
+            all(e.cascade, e.childStatus.is("DeadLetter").or(e.childStatus.is("Cancelled")), e.hasFailedDep.not().or(e.onFailure.is("skip")), e.pendingDeps.eq(0)),
+          (o) => o.action.eq(CR_REQUEUE_QUEUED),
+        ),
+        cascadeRetry.law(
+          "cascade_retry_requeues_waiting_when_pending: a retriable descendant with pending dependencies and none blocking is requeued as WaitingDeps",
+          (e) =>
+            all(e.cascade, e.childStatus.is("DeadLetter").or(e.childStatus.is("Cancelled")), e.hasFailedDep.not().or(e.onFailure.is("skip")), e.pendingDeps.gt(0)),
+          (o) => o.action.eq(CR_REQUEUE_WAITING),
+        ),
+        cascadeRetry.law(
+          "cascade_retry_requeue_requires_all: any requeue implies cascade, a failed-by-dependency status, and no blocking failed dependency",
+          () => [],
+          (o, e) =>
+            o.action
+              .ne(CR_SKIP)
+              .implies(
+                all(
+                  e.cascade,
+                  e.childStatus.is("DeadLetter").or(e.childStatus.is("Cancelled")),
+                  e.hasFailedDep.not().or(e.onFailure.is("skip")),
+                ),
+              ),
+        ),
+        cascadeRetry.law(
+          "cascade_retry_queued_only_without_pending: RequeueQueued implies zero pending dependencies",
+          () => [],
+          (o, e) => o.action.eq(CR_REQUEUE_QUEUED).implies(e.pendingDeps.eq(0)),
+        ),
+      ],
+    },
+    {
+      id: "daemonMergeAutoRebaseDecision",
+      fun: mergeAutoRebase,
+      decisions: [
+        mergeAutoRebase.law(
+          "rebase_already_ancestor_never_rebases: when the target tip is already an ancestor of the branch, no rebase is attempted",
+          (e) => all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not(), e.targetIsAncestor),
+          (o) => o.action.eq(AR_SKIP_ANCESTOR).and(o.attemptsRebase.not()),
+        ),
+        mergeAutoRebase.law(
+          "rebase_ancestor_never_attempts: an ancestor target never attempts a rebase under any input",
+          (e) => e.targetIsAncestor,
+          (o) => o.attemptsRebase.not(),
+        ),
+        mergeAutoRebase.law(
+          "rebase_ineligible_skips: dry-run, autoRebase off, or a dirty parent always skips without rebasing",
+          (e) => e.dryRun.or(e.autoRebase.not(), e.parentTrackedDirty),
+          (o) => o.action.eq(AR_SKIP_NOT_ELIGIBLE).and(o.attemptsRebase.not()),
+        ),
+        mergeAutoRebase.law(
+          "rebase_foreign_branch_skips: a worktree not on its own branch is never rebased",
+          (e) => all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not(), e.targetIsAncestor.not(), e.onOwnBranch.not()),
+          (o) => o.action.eq(AR_SKIP_NOT_ELIGIBLE).and(o.attemptsRebase.not()),
+        ),
+        mergeAutoRebase.law(
+          "rebase_success_reported: a clean rebase on an eligible diverged own branch reports RebaseSucceeded",
+          (e) => all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not(), e.targetIsAncestor.not(), e.onOwnBranch, e.rebaseSucceeded),
+          (o) => o.action.eq(AR_REBASE_SUCCEEDED),
+        ),
+        mergeAutoRebase.law(
+          "rebase_conflict_aborts_and_parks: a conflicting rebase that aborts cleanly parks as diverged",
+          (e) =>
+            all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not(), e.targetIsAncestor.not(), e.onOwnBranch, e.rebaseSucceeded.not(), e.abortLeftMidRebase.not()),
+          (o) => o.action.eq(AR_ABORTED_PARK_DIVERGED),
+        ),
+        mergeAutoRebase.law(
+          "rebase_abort_failure_errors: a failed abort that leaves the worktree mid-rebase always surfaces as an error",
+          (e) =>
+            all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not(), e.targetIsAncestor.not(), e.onOwnBranch, e.rebaseSucceeded.not(), e.abortLeftMidRebase),
+          (o) => o.action.eq(AR_ABORT_FAILED_ERROR),
+        ),
+        mergeAutoRebase.law(
+          "rebase_success_requires_clean_rebase: RebaseSucceeded implies the rebase itself succeeded",
+          () => [],
+          (o, e) => o.action.eq(AR_REBASE_SUCCEEDED).implies(e.rebaseSucceeded),
+        ),
+        mergeAutoRebase.law(
+          "rebase_attempt_requires_eligibility: any rebase attempt implies eligible, diverged, and on its own branch",
+          () => [],
+          (o, e) =>
+            o.attemptsRebase.implies(
+              all(e.dryRun.not(), e.autoRebase, e.parentTrackedDirty.not(), e.targetIsAncestor.not(), e.onOwnBranch),
+            ),
+        ),
+      ],
+    },
+    {
+      id: "daemonCircuitBreakerStep",
+      rule: breakerRule,
+      chart: breakerC,
+      stepLaws: [
+        breakerRule.stepLaw(
+          "cb_open_denies_before_cooldown: a Trigger on an Open or HalfOpen breaker before cooldown keeps the phase and yields DenyOpen",
+          (b, a) =>
+            all(b.phase.ne(CBP_CLOSED), b.cooldownElapsed.not()).implies(
+              all(a.phase.eq(b.phase), a.action.eq(CBS_DENY_OPEN), a.consecutiveFailures.eq(b.consecutiveFailures)),
+            ),
+          onBreaker("Trigger"),
+        ),
+        breakerRule.stepLaw(
+          "cb_open_never_dispatches_before_cooldown: a Trigger before cooldown never yields Allow or AllowHalfOpenProbe from a non-closed breaker",
+          (b, a) =>
+            all(b.phase.ne(CBP_CLOSED), b.cooldownElapsed.not()).implies(
+              a.action.ne(CBS_ALLOW).and(a.action.ne(CBS_ALLOW_HALF_OPEN_PROBE)),
+            ),
+          onBreaker("Trigger"),
+        ),
+        breakerRule.stepLaw(
+          "cb_probe_after_cooldown: a healthy Trigger on an Open or HalfOpen breaker after cooldown moves to HalfOpen with AllowHalfOpenProbe",
+          (b, a) =>
+            all(b.phase.ne(CBP_CLOSED), b.cooldownElapsed, b.spendExceeded.not(), b.rateExceeded.not()).implies(
+              all(a.phase.eq(CBP_HALF_OPEN), a.action.eq(CBS_ALLOW_HALF_OPEN_PROBE)),
+            ),
+          onBreaker("Trigger"),
+        ),
+        breakerRule.stepLaw(
+          "cb_threshold_trips_closed_to_open: a Trigger on a Closed breaker within spend limit at or above a positive failure threshold opens with TripFailureLimit",
+          (b, a) =>
+            all(b.phase.eq(CBP_CLOSED), b.spendExceeded.not(), b.maxConsecutiveFailures.gt(0), b.consecutiveFailures.atLeast(b.maxConsecutiveFailures)).implies(
+              all(a.phase.eq(CBP_OPEN), a.action.eq(CBS_TRIP_FAILURE_LIMIT)),
+            ),
+          onBreaker("Trigger"),
+        ),
+        breakerRule.stepLaw(
+          "cb_closed_healthy_allows: a healthy Trigger on a Closed breaker stays Closed with Allow",
+          (b, a) =>
+            all(
+              b.phase.eq(CBP_CLOSED),
+              b.spendExceeded.not(),
+              b.rateExceeded.not(),
+              b.maxConsecutiveFailures.eq(0).or(b.consecutiveFailures.lt(b.maxConsecutiveFailures)),
+            ).implies(all(a.phase.eq(CBP_CLOSED), a.action.eq(CBS_ALLOW))),
+          onBreaker("Trigger"),
+        ),
+        breakerRule.stepLaw(
+          "cb_failure_outcome_threshold_trips: a Failure outcome on a Closed breaker reaching a positive threshold within spend limit opens with TripFailureLimit",
+          (b, a) =>
+            all(b.phase.eq(CBP_CLOSED), b.spendExceeded.not(), b.maxConsecutiveFailures.gt(0), b.consecutiveFailures.plus(1).atLeast(b.maxConsecutiveFailures)).implies(
+              all(a.phase.eq(CBP_OPEN), a.action.eq(CBS_TRIP_FAILURE_LIMIT), a.consecutiveFailures.eq(b.consecutiveFailures.plus(1))),
+            ),
+          onBreaker("Failure"),
+        ),
+        breakerRule.stepLaw(
+          "cb_failure_below_threshold_keeps_phase: a Failure outcome below threshold within spend limit keeps a non-probing phase and counts the failure",
+          (b, a) =>
+            all(
+              b.phase.ne(CBP_HALF_OPEN),
+              b.spendExceeded.not(),
+              b.maxConsecutiveFailures.eq(0).or(b.consecutiveFailures.plus(1).lt(b.maxConsecutiveFailures)),
+            ).implies(all(a.phase.eq(b.phase), a.action.eq(CBS_NOOP), a.consecutiveFailures.eq(b.consecutiveFailures.plus(1)))),
+          onBreaker("Failure"),
+        ),
+        breakerRule.stepLaw(
+          "cb_half_open_success_closes: a Success outcome on a HalfOpen probe within spend limit closes the breaker and resets failures",
+          (b, a) =>
+            all(b.phase.eq(CBP_HALF_OPEN), b.spendExceeded.not()).implies(
+              all(a.phase.eq(CBP_CLOSED), a.consecutiveFailures.eq(0), a.action.eq(CBS_CLOSE)),
+            ),
+          onBreaker("Success"),
+        ),
+        breakerRule.stepLaw(
+          "cb_half_open_failure_reopens: a Failure outcome on a HalfOpen probe always reopens the breaker with a trip action",
+          (b, a) =>
+            b.phase.eq(CBP_HALF_OPEN).implies(
+              all(a.phase.eq(CBP_OPEN), a.action.eq(CBS_TRIP_FAILURE_LIMIT).or(a.action.eq(CBS_TRIP_SPEND_LIMIT))),
+            ),
+          onBreaker("Failure"),
+        ),
+        breakerRule.stepLaw(
+          "cb_spend_limit_trips_open: exceeded rolling spend opens the breaker with TripSpendLimit on Success, Failure, and any admission that is not denied by cooldown",
+          (b, a) =>
+            all(
+              b.spendExceeded,
+              b.event.is("Reset").not(),
+              b.event.is("Trigger").not().or(b.phase.eq(CBP_CLOSED), b.cooldownElapsed),
+            ).implies(all(a.phase.eq(CBP_OPEN), a.action.eq(CBS_TRIP_SPEND_LIMIT))),
+        ),
+        breakerRule.stepLaw(
+          "cb_reset_closes: Reset closes the breaker from every phase and clears consecutive failures",
+          (_b, a) => all(a.phase.eq(CBP_CLOSED), a.consecutiveFailures.eq(0), a.action.eq(CBS_CLOSE)),
+          onBreaker("Reset"),
+        ),
+        breakerRule.stepLaw(
+          "cb_trip_action_always_opens: every trip action leaves the breaker Open",
+          (_b, a) =>
+            a.action
+              .eq(CBS_TRIP_FAILURE_LIMIT)
+              .or(a.action.eq(CBS_TRIP_SPEND_LIMIT), a.action.eq(CBS_TRIP_RATE_LIMIT))
+              .implies(a.phase.eq(CBP_OPEN)),
+        ),
+        breakerRule.stepLaw(
+          "cb_closes_only_on_success_or_reset: a non-closed breaker becomes Closed only through a Success outcome or a Reset",
+          (b, a) => b.phase.ne(CBP_CLOSED).and(a.phase.eq(CBP_CLOSED)).implies(b.event.is("Success").or(b.event.is("Reset"))),
+        ),
+        breakerRule.stepLaw(
+          "cb_allow_requires_closed: Allow is only yielded by a Closed breaker that stays Closed",
+          (b, a) => a.action.eq(CBS_ALLOW).implies(b.phase.eq(CBP_CLOSED).and(a.phase.eq(CBP_CLOSED))),
+        ),
+      ],
+    },
+    {
+      id: "daemonRssBackpressureStep",
+      fun: rssBackpressure,
+      decisions: [
+        rssBackpressure.law(
+          "rss_disabled_when_unbounded: a zero maxBytes never engages backpressure",
+          (e) => e.maxBytes.eq(0),
+          (o) => o.nextActive.not(),
+        ),
+        rssBackpressure.law(
+          "rss_engages_at_high_watermark: measured at or above a positive maxBytes always engages backpressure",
+          (e) => all(e.maxBytes.gt(0), e.measured.atLeast(e.maxBytes)),
+          (o) => o.nextActive,
+        ),
+        rssBackpressure.law(
+          "rss_releases_at_low_watermark: an active backpressure with a valid band releases only when measured is at or below the low watermark",
+          (e) => all(e.maxBytes.gt(0), e.lowBytes.lt(e.maxBytes), e.active, e.measured.atMost(e.lowBytes)),
+          (o) => o.nextActive.not(),
+        ),
+        rssBackpressure.law(
+          "rss_holds_active_inside_band: active backpressure stays active while measured is strictly between the watermarks",
+          (e) => all(e.maxBytes.gt(0), e.lowBytes.lt(e.maxBytes), e.active, e.measured.gt(e.lowBytes), e.measured.lt(e.maxBytes)),
+          (o) => o.nextActive,
+        ),
+        rssBackpressure.law(
+          "rss_holds_inactive_inside_band: inactive backpressure stays inactive while measured is strictly below the high watermark",
+          (e) => all(e.maxBytes.gt(0), e.lowBytes.lt(e.maxBytes), e.active.not(), e.measured.lt(e.maxBytes)),
+          (o) => o.nextActive.not(),
+        ),
+        rssBackpressure.law(
+          "rss_never_flaps_inside_band: inside the band the decision never changes the current state",
+          (e) => all(e.maxBytes.gt(0), e.lowBytes.lt(e.maxBytes), e.measured.gt(e.lowBytes), e.measured.lt(e.maxBytes)),
+          (o) => o.changed.not(),
+        ),
+        rssBackpressure.law(
+          "rss_changed_reports_transition: changed is exactly nextActive differing from active",
+          () => [],
+          (o, e) => condEq(o.changed, condEq(o.nextActive, e.active).not()),
+        ),
+      ],
+    },
   ];
 };
 
@@ -2173,4 +2720,22 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "dag skip ignores pending decrement",
   "dag cancel reopens ready",
   "dag blocks on skip policy",
+  "cascade retry requeues completed child",
+  "cascade retry ignores failed upstream dep",
+  "cascade retry promotes with pending deps",
+  "cascade retry ignores cascade flag",
+  "rebase runs when already ancestor",
+  "rebase ignores dryRun",
+  "rebase conflict reports success",
+  "rebase abort failure swallowed",
+  "rebase rewrites foreign branch",
+  "breaker step dispatches open before cooldown",
+  "breaker step half-open success stays half-open",
+  "breaker step half-open failure stays half-open",
+  "breaker step threshold trip stays closed",
+  "breaker step reset ignores open",
+  "breaker step success closes over spend limit",
+  "rss flaps inside band",
+  "rss never releases",
+  "rss ignores high watermark",
 ];
