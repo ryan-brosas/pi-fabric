@@ -654,6 +654,7 @@ describe("pi-fabric CLI regressions", () => {
     expect(gcDry.code, gcDry.stderr).toBe(0);
     expect(JSON.parse(gcDry.stdout)).toMatchObject({
       dryRun: true,
+      prunedConversations: 1,
       prunedParkedWorktrees: 1,
       prunedClosedBreakers: 1,
     });
@@ -672,6 +673,7 @@ describe("pi-fabric CLI regressions", () => {
     expect(gcRun.code, gcRun.stderr).toBe(0);
     expect(JSON.parse(gcRun.stdout)).toMatchObject({
       dryRun: false,
+      prunedConversations: 1,
       prunedParkedWorktrees: 1,
       prunedClosedBreakers: 1,
     });

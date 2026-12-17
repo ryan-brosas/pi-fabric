@@ -2284,13 +2284,13 @@ export class FabricDaemonServer {
             this.#worktrees.rehydrateLease(summary.id, summary.worktree);
             const cleaned = await this.#worktrees.cleanup(summary.id, true).catch(() => false);
             if (cleaned) {
-              this.#indexDb.setWorktree(summary.id, null);
+              this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
               prunedParkedWorktrees += 1;
               freedBytes += wtBytes;
             }
           }
         } else if (!dryRun) {
-          this.#indexDb.setWorktree(summary.id, null);
+          this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
         }
       }
     }

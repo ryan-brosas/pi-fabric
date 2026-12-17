@@ -215,10 +215,21 @@ export class DaemonIndexDb {
     );
   }
 
-  setWorktree(id: string, worktree: DaemonConversationWorktreeMeta | null): void {
+  setWorktree(
+    id: string,
+    worktree: DaemonConversationWorktreeMeta | null,
+    options: { preserveUpdatedAt?: boolean } = {},
+  ): void {
+    const serialized = worktree ? JSON.stringify(worktree) : null;
+    if (options.preserveUpdatedAt) {
+      this.#db
+        .prepare("UPDATE conversations SET worktree_json = ? WHERE id = ?")
+        .run(serialized, id);
+      return;
+    }
     this.#db
       .prepare("UPDATE conversations SET worktree_json = ?, updated_at = ? WHERE id = ?")
-      .run(worktree ? JSON.stringify(worktree) : null, Date.now(), id);
+      .run(serialized, Date.now(), id);
   }
 
   patch(
