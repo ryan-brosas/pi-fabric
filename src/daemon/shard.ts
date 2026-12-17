@@ -32,7 +32,7 @@ import type {
   AgentWorktreeMergeStrategy,
 } from "../agents/worktree-manager.js";
 import { validateAgentResult } from "../agents/result.js";
-import { DecisionStore } from "../decisions/store.js";
+import { DecisionStore, onLocalDecisionChange, type DecisionChange, type DecisionRecord } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
 import { MeshStore } from "../mesh/store.js";
 import { StateStore } from "../state/store.js";
@@ -145,10 +145,26 @@ export interface DaemonShardCoordinatorBridge {
     worktree?: DaemonConversationWorktreeMeta;
   }): void;
   factoryStatus?(): Promise<DaemonFactoryStatusSnapshot>;
-  factoryEnqueueJob?(params: DaemonFactoryEnqueueParams): Promise<DaemonFactoryJob>;
+  factoryEnqueueJob?(
+    params: DaemonFactoryEnqueueParams & {
+      callerConversationId?: string;
+      callerActorId?: string;
+      originActorId?: string;
+      hopDepth?: number;
+    },
+  ): Promise<DaemonFactoryJob>;
   factoryGetJob?(id: string): Promise<DaemonFactoryJob | null>;
   factoryListJobs?(filter?: DaemonFactoryJobsFilter): Promise<DaemonFactoryJob[]>;
-  factoryRetryJob?(id: string, options?: { cascade?: boolean }): Promise<DaemonFactoryRetryResult>;
+  factoryRetryJob?(
+    id: string,
+    options?: {
+      cascade?: boolean;
+      callerConversationId?: string;
+      callerActorId?: string;
+      originActorId?: string;
+      hopDepth?: number;
+    },
+  ): Promise<DaemonFactoryRetryResult>;
   factoryCancelJob?(id: string): Promise<DaemonFactoryJob>;
   factoryDiffJob?(id: string, options?: { maxChars?: number; files?: readonly string[] }): Promise<AgentWorktreeDiffResult>;
   factoryMergeJob?(
@@ -172,9 +188,33 @@ export interface DaemonShardCoordinatorBridge {
   factoryUpsertActor?(params: DaemonFactoryActorUpsertParams): Promise<DaemonFactoryActor>;
   factoryListActors?(cwd?: string): Promise<DaemonFactoryActor[]>;
   factoryDeleteActor?(idOrName: string, cwd?: string): Promise<{ deleted: boolean }>;
-  factoryAskActor?(idOrName: string, message: string, data?: unknown, timeoutMs?: number, cwd?: string): Promise<unknown>;
-  factoryTellActor?(idOrName: string, message: string, data?: unknown, cwd?: string): Promise<unknown>;
+  factoryAskActor?(
+    idOrName: string,
+    message: string,
+    data?: unknown,
+    timeoutMs?: number,
+    cwd?: string,
+    originContext?: {
+      callerConversationId?: string;
+      callerActorId?: string;
+      originActorId?: string;
+      hopDepth?: number;
+    },
+  ): Promise<unknown>;
+  factoryTellActor?(
+    idOrName: string,
+    message: string,
+    data?: unknown,
+    cwd?: string,
+    originContext?: {
+      callerConversationId?: string;
+      callerActorId?: string;
+      originActorId?: string;
+      hopDepth?: number;
+    },
+  ): Promise<unknown>;
   factoryListEvents?(filter?: DaemonFactoryEventsFilter): Promise<DaemonFactoryEvent[]>;
+  onDecisionChanged?(info: { change: DecisionChange; record: DecisionRecord; cwd: string; meshRoot: string }): void;
 }
 
 export interface DaemonShardOptions {
@@ -359,6 +399,128 @@ async function loadDefaultModelRuntime(agentDir: string): Promise<{
   };
 }
 
+const MAX_SHARD_DECISION_WATCHERS = 32;
+
+function resolveCallerActorId(meta: DaemonConversationMeta | undefined): string | undefined {
+  if (!meta) return undefined;
+  for (const candidate of [meta.externalId, meta.rootId, meta.parentId]) {
+    if (typeof candidate === "string" && candidate.startsWith("actor:")) {
+      const actorId = candidate.slice("actor:".length).trim();
+      if (actorId) return actorId;
+    }
+  }
+  return undefined;
+}
+
+function buildShardOriginContext(
+  args: Record<string, unknown>,
+  meta: DaemonConversationMeta | undefined,
+): {
+  callerConversationId?: string;
+  callerActorId?: string;
+  originActorId?: string;
+  hopDepth?: number;
+} | undefined {
+  const callerConversationId = meta?.externalId;
+  const callerActorId = resolveCallerActorId(meta);
+  const requestedOrigin =
+    typeof args.originActorId === "string" && args.originActorId.trim() ? args.originActorId.trim() : undefined;
+  const requestedHop =
+    typeof args.hopDepth === "number" && Number.isFinite(args.hopDepth) ? Math.trunc(args.hopDepth) : undefined;
+  if (callerActorId) {
+    return {
+      ...(callerConversationId ? { callerConversationId } : {}),
+      callerActorId,
+      originActorId: callerActorId,
+      ...(requestedHop !== undefined ? { hopDepth: requestedHop } : {}),
+    };
+  }
+  if (callerConversationId || requestedOrigin !== undefined || requestedHop !== undefined) {
+    return {
+      ...(callerConversationId ? { callerConversationId } : {}),
+      ...(requestedOrigin ? { originActorId: requestedOrigin } : {}),
+      ...(requestedHop !== undefined ? { hopDepth: requestedHop } : {}),
+    };
+  }
+  return undefined;
+}
+
+function buildShardEnqueueParams(
+  args: Record<string, unknown>,
+  meta: DaemonConversationMeta | undefined,
+): DaemonFactoryEnqueueParams & {
+  callerConversationId?: string;
+  callerActorId?: string;
+  originActorId?: string;
+  hopDepth?: number;
+} {
+  const callerConversationId = meta?.externalId;
+  const callerActorId = resolveCallerActorId(meta);
+  const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
+  const rootId = meta?.rootId ?? meta?.externalId;
+  const basePayload =
+    args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)
+      ? { ...(args.payload as Record<string, unknown>) }
+      : undefined;
+  const requestedOrigin =
+    typeof args.originActorId === "string" && args.originActorId.trim()
+      ? args.originActorId.trim()
+      : typeof basePayload?.originActorId === "string" && basePayload.originActorId.trim()
+        ? basePayload.originActorId.trim()
+        : undefined;
+  const requestedHop =
+    typeof args.hopDepth === "number" && Number.isFinite(args.hopDepth)
+      ? Math.trunc(args.hopDepth)
+      : typeof basePayload?.hopDepth === "number" && Number.isFinite(basePayload.hopDepth)
+        ? Math.trunc(basePayload.hopDepth)
+        : undefined;
+  const {
+    originActorId: _topOrigin,
+    hopDepth: _topHop,
+    callerActorId: _ignoredCaller,
+    callerConversationId: _ignoredConv,
+    payload: _rawPayload,
+    ...restArgs
+  } = args;
+
+  if (callerActorId) {
+    const sanitizedPayload: Record<string, unknown> = { ...(basePayload ?? {}), originActorId: callerActorId };
+    if (requestedHop !== undefined && requestedHop > 0) {
+      sanitizedPayload.hopDepth = requestedHop;
+    } else {
+      delete sanitizedPayload.hopDepth;
+    }
+    return {
+      ...(restArgs as DaemonFactoryEnqueueParams),
+      ...(cwd ? { cwd } : {}),
+      ...(rootId ? { rootId } : {}),
+      ...(callerConversationId ? { callerConversationId } : {}),
+      callerActorId,
+      originActorId: callerActorId,
+      ...(requestedHop !== undefined ? { hopDepth: requestedHop } : {}),
+      payload: sanitizedPayload,
+    };
+  }
+
+  return {
+    ...(restArgs as DaemonFactoryEnqueueParams),
+    ...(cwd ? { cwd } : {}),
+    ...(rootId ? { rootId } : {}),
+    ...(callerConversationId ? { callerConversationId } : {}),
+    ...(requestedOrigin ? { originActorId: requestedOrigin } : {}),
+    ...(requestedHop !== undefined ? { hopDepth: requestedHop } : {}),
+    ...(basePayload || requestedOrigin || requestedHop !== undefined
+      ? {
+          payload: {
+            ...(basePayload ?? {}),
+            ...(requestedOrigin ? { originActorId: requestedOrigin } : {}),
+            ...(requestedHop !== undefined ? { hopDepth: requestedHop } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 /**
  * One sharded pi-durable Harness runtime holding up to hundreds of conversations
  * in a single SQLite WAL database with shared ModelRuntime, QuickJS WASM, and
@@ -381,7 +543,9 @@ export class DaemonShard {
   readonly #interactiveUiConversations: Set<string>;
   readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
   readonly #activeRuns = new Set<string>();
-  readonly #meshStores = new Map<string, MeshStore>();
+  readonly #meshStores: Map<string, MeshStore>;
+  readonly #decisionStores: Map<string, DecisionStore>;
+  readonly #decisionListeners: Map<string, () => void>;
   readonly #workspaceCache: DaemonWorkspaceCache;
   #closed = false;
   readonly #modelAliases: FabricModelAliases;
@@ -403,6 +567,9 @@ export class DaemonShard {
     interactiveUiConversations: Set<string>,
     workspaceCache: DaemonWorkspaceCache,
     runtime: { modelAliases: FabricModelAliases; bashSandbox: DaemonBashSandboxMode },
+    meshStores: Map<string, MeshStore>,
+    decisionStores: Map<string, DecisionStore>,
+    decisionListeners: Map<string, () => void>,
   ) {
     this.#modelAliases = runtime.modelAliases;
     this.#bashSandbox = runtime.bashSandbox;
@@ -420,6 +587,9 @@ export class DaemonShard {
     this.#interactiveUiConversations = interactiveUiConversations;
     this.#bridgedCustomTools = piBridge?.customToolNames ?? [];
     this.#workspaceCache = workspaceCache;
+    this.#meshStores = meshStores;
+    this.#decisionStores = decisionStores;
+    this.#decisionListeners = decisionListeners;
     for (const [name, tool] of toolsByName) this.#toolsByName.set(name, tool);
   }
 
@@ -456,12 +626,21 @@ export class DaemonShard {
 
     const meshStores = new Map<string, MeshStore>();
     const decisionStores = new Map<string, DecisionStore>();
+    const decisionListeners = new Map<string, () => void>();
+    let shardClosed = false;
     const getMeshForRoot = (root: string): MeshStore => {
       let store = meshStores.get(root);
-      if (!store) {
-        store = new MeshStore(root, 256 * 1024, 1_000);
+      if (store) {
+        meshStores.delete(root);
         meshStores.set(root, store);
+        return store;
       }
+      if (meshStores.size >= MAX_SHARD_DECISION_WATCHERS) {
+        const oldest = meshStores.keys().next().value;
+        if (oldest !== undefined) meshStores.delete(oldest);
+      }
+      store = new MeshStore(root, 256 * 1024, 1_000);
+      meshStores.set(root, store);
       return store;
     };
     const getMesh = (meta: DaemonConversationMeta): MeshStore => {
@@ -469,12 +648,38 @@ export class DaemonShard {
       return getMeshForRoot(root);
     };
     const resolveDecisionStore = (cwd: string, projectRoot?: string): DecisionStore => {
-      const root = path.join(projectRoot ?? cwd, ".pi", "fabric", "mesh");
-      let store = decisionStores.get(root);
-      if (!store) {
-        store = new DecisionStore(getMeshForRoot(root), { id: "daemon", name: "daemon", kind: "main" });
-        decisionStores.set(root, store);
+      const resolvedCwd = path.resolve(projectRoot ?? cwd);
+      const root = path.join(resolvedCwd, ".pi", "fabric", "mesh");
+      const existingListener = decisionListeners.get(root);
+      if (existingListener) {
+        decisionListeners.delete(root);
+        decisionListeners.set(root, existingListener);
+      } else {
+        if (decisionListeners.size >= MAX_SHARD_DECISION_WATCHERS) {
+          const oldest = decisionListeners.keys().next().value;
+          if (oldest !== undefined) {
+            decisionListeners.get(oldest)?.();
+            decisionListeners.delete(oldest);
+          }
+        }
+        const unsub = onLocalDecisionChange(root, (change, record) => {
+          if (shardClosed) return;
+          options.bridge.onDecisionChanged?.({ change, record, cwd: resolvedCwd, meshRoot: root });
+        });
+        decisionListeners.set(root, unsub);
       }
+      let store = decisionStores.get(root);
+      if (store) {
+        decisionStores.delete(root);
+        decisionStores.set(root, store);
+        return store;
+      }
+      if (decisionStores.size >= MAX_SHARD_DECISION_WATCHERS) {
+        const oldest = decisionStores.keys().next().value;
+        if (oldest !== undefined) decisionStores.delete(oldest);
+      }
+      store = new DecisionStore(getMeshForRoot(root), { id: "daemon", name: "daemon", kind: "main" });
+      decisionStores.set(root, store);
       return store;
     };
 
@@ -782,13 +987,7 @@ export class DaemonShard {
             throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
           }
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
-          const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
-          const rootId = meta?.rootId ?? meta?.externalId;
-          return options.bridge.factoryEnqueueJob({
-            ...(args as DaemonFactoryEnqueueParams),
-            ...(cwd ? { cwd } : {}),
-            ...(rootId ? { rootId } : {}),
-          });
+          return options.bridge.factoryEnqueueJob(buildShardEnqueueParams(args, meta));
         },
         jobs: {
           repeatable: true,
@@ -808,15 +1007,21 @@ export class DaemonShard {
             return (await options.bridge.factoryGetJob(id)) ?? null;
           },
         },
-        retryJob: async (args) => {
+        retryJob: async (args, { api, context }) => {
           if (!options.bridge.factoryRetryJob) {
             throw new FabricDurableRefusal("Daemon factory is unavailable on this shard");
           }
           const id = typeof args.id === "string" ? args.id : "";
           if (!id) throw new FabricDurableRefusal("agents.retryJob requires id");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const originCtx = buildShardOriginContext(args, meta);
+          const retryOpts = {
+            ...(args.cascade === true ? { cascade: true } : {}),
+            ...(originCtx ?? {}),
+          };
           return options.bridge.factoryRetryJob(
             id,
-            args.cascade === true ? { cascade: true } : undefined,
+            Object.keys(retryOpts).length > 0 ? retryOpts : undefined,
           );
         },
         cancelJob: async (args) => {
@@ -875,6 +1080,7 @@ export class DaemonShard {
             args.data,
             typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
             meta?.cwd,
+            buildShardOriginContext(args, meta),
           );
         },
         tell: async (args, { api, context }) => {
@@ -885,7 +1091,13 @@ export class DaemonShard {
           const message = typeof args.message === "string" ? args.message : "";
           if (!id || !message) throw new FabricDurableRefusal("agents.tell requires id and message");
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
-          return options.bridge.factoryTellActor(id, message, args.data, meta?.cwd);
+          return options.bridge.factoryTellActor(
+            id,
+            message,
+            args.data,
+            meta?.cwd,
+            buildShardOriginContext(args, meta),
+          );
         },
       },
     };
@@ -907,42 +1119,7 @@ export class DaemonShard {
         },
         enqueue: async (args, { api, context }) => {
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
-          const cwd = typeof args.cwd === "string" ? path.resolve(meta?.cwd ?? process.cwd(), args.cwd) : meta?.cwd;
-          const rootId = meta?.rootId ?? meta?.externalId;
-          const actorId =
-            meta?.kind === "actor" && meta.externalId.startsWith("actor:")
-              ? meta.externalId.slice("actor:".length)
-              : undefined;
-          const basePayload =
-            args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)
-              ? (args.payload as Record<string, unknown>)
-              : undefined;
-          const originActorId =
-            typeof args.originActorId === "string"
-              ? args.originActorId
-              : typeof basePayload?.originActorId === "string"
-                ? basePayload.originActorId
-                : actorId;
-          const hopDepth =
-            typeof args.hopDepth === "number"
-              ? args.hopDepth
-              : typeof basePayload?.hopDepth === "number"
-                ? basePayload.hopDepth
-                : undefined;
-          return requireFactoryBridge("factoryEnqueueJob")({
-            ...(args as DaemonFactoryEnqueueParams),
-            ...(cwd ? { cwd } : {}),
-            ...(rootId ? { rootId } : {}),
-            ...(originActorId || hopDepth !== undefined
-              ? {
-                  payload: {
-                    ...(basePayload ?? {}),
-                    ...(originActorId ? { originActorId } : {}),
-                    ...(hopDepth !== undefined ? { hopDepth } : {}),
-                  },
-                }
-              : {}),
-          });
+          return requireFactoryBridge("factoryEnqueueJob")(buildShardEnqueueParams(args, meta));
         },
         jobs: {
           repeatable: true,
@@ -956,12 +1133,18 @@ export class DaemonShard {
             return requireFactoryBridge("factoryGetJob")(id);
           },
         },
-        retryJob: async (args) => {
+        retryJob: async (args, { api, context }) => {
           const id = typeof args.id === "string" ? args.id : "";
           if (!id) throw new FabricDurableRefusal("factory.retryJob requires id");
+          const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
+          const originCtx = buildShardOriginContext(args, meta);
+          const retryOpts = {
+            ...(args.cascade === true ? { cascade: true } : {}),
+            ...(originCtx ?? {}),
+          };
           return requireFactoryBridge("factoryRetryJob")(
             id,
-            args.cascade === true ? { cascade: true } : undefined,
+            Object.keys(retryOpts).length > 0 ? retryOpts : undefined,
           );
         },
         cancelJob: async (args) => {
@@ -1054,6 +1237,7 @@ export class DaemonShard {
             args.data,
             typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
             meta?.cwd,
+            buildShardOriginContext(args, meta),
           );
         },
         tellActor: async (args, { api, context }) => {
@@ -1061,7 +1245,13 @@ export class DaemonShard {
           const message = typeof args.message === "string" ? args.message : "";
           if (!id || !message) throw new FabricDurableRefusal("factory.tellActor requires id and message");
           const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
-          return requireFactoryBridge("factoryTellActor")(id, message, args.data, meta?.cwd);
+          return requireFactoryBridge("factoryTellActor")(
+            id,
+            message,
+            args.data,
+            meta?.cwd,
+            buildShardOriginContext(args, meta),
+          );
         },
         events: {
           repeatable: true,
@@ -1325,8 +1515,15 @@ export class DaemonShard {
         modelAliases: options.modelAliases ?? {},
         bashSandbox: options.bashSandbox ?? "off",
       },
+      meshStores,
+      decisionStores,
+      decisionListeners,
     );
-    for (const [k, v] of meshStores) shard.#meshStores.set(k, v);
+    const origClose = shard.close.bind(shard);
+    shard.close = async () => {
+      shardClosed = true;
+      await origClose();
+    };
     await shard.#rehydrateIndex();
     harness.resume();
     return shard;
@@ -2327,6 +2524,10 @@ export class DaemonShard {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    for (const unsub of this.#decisionListeners.values()) unsub();
+    this.#decisionListeners.clear();
+    this.#decisionStores.clear();
+    this.#meshStores.clear();
     this.#workspaceCache.dispose();
     await Promise.all([...this.#watches.values()].map((w) => w.watch.stop().catch(() => undefined)));
     this.#watches.clear();

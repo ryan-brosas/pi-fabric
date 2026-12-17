@@ -41,11 +41,12 @@ afterEach(async () => {
 
 function runCliProcess(
   args: string[],
-  options: { stdin?: string; env?: Record<string, string> } = {},
+  options: { stdin?: string; env?: Record<string, string>; cwd?: string } = {},
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [distCliEntry, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
+      ...(options.cwd ? { cwd: options.cwd } : {}),
       env: { ...process.env, ...options.env },
     });
     let stdout = "";
@@ -1782,5 +1783,66 @@ describe("Wave 6 daemon CLI events, decisions, and actors enable/disable", () =>
       .split("\n")
       .map((line) => JSON.parse(line) as { topic: string });
     expect(ndjsonLines.some((e) => e.topic === "factory.decision.answered")).toBe(true);
+  });
+
+  it("defaults daemon decisions list/answer/cancel cwd to process.cwd() when --cwd is omitted", async () => {
+    const root = makeTempDir("pf-cli-decisions-cwd-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "cli-test@example.com"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "CLI Test"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "hi\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "test-cli-decisions-cwd",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+    });
+    cleanups.push(() => server.close());
+
+    const mesh = new MeshStore(path.join(repoDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000);
+    const dStore = new DecisionStore(mesh, { id: "agent-cwd", name: "agent-cwd", kind: "agent" });
+    const d1 = await dStore.raise({
+      kind: "question",
+      title: "Pick target without --cwd",
+      options: [{ id: "alpha", label: "Alpha" }],
+    });
+    const d2 = await dStore.raise({
+      kind: "question",
+      title: "Cancel without --cwd",
+      input: "text",
+    });
+
+    const pathFlags = ["--agent-dir", agentDir, "--runtime-dir", runtimeDir, "--state-dir", stateDir];
+
+    const listRes = await runCliProcess(["daemon", "decisions", "--json", ...pathFlags], { cwd: repoDir });
+    expect(listRes.code, listRes.stderr).toBe(0);
+    expect((JSON.parse(listRes.stdout) as Array<{ id: string }>).map((d) => d.id)).toEqual(
+      expect.arrayContaining([d1.id, d2.id]),
+    );
+
+    const ansRes = await runCliProcess(
+      ["daemon", "decisions", "answer", d1.id, "--answer", "alpha", "--json", ...pathFlags],
+      { cwd: repoDir },
+    );
+    expect(ansRes.code, ansRes.stderr).toBe(0);
+    expect(JSON.parse(ansRes.stdout)).toMatchObject({ id: d1.id, status: "answered" });
+
+    const cancelRes = await runCliProcess(
+      ["daemon", "decisions", "cancel", d2.id, "--reason", "not needed", "--json", ...pathFlags],
+      { cwd: repoDir },
+    );
+    expect(cancelRes.code, cancelRes.stderr).toBe(0);
+    expect(JSON.parse(cancelRes.stdout)).toMatchObject({ id: d2.id, status: "cancelled" });
   });
 });

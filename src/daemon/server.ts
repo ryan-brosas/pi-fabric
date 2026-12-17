@@ -22,7 +22,11 @@ import type {
   CodingPipelineSettlement,
   CodingPipelineVerifyInput,
 } from "../agents/types.js";
-import type { VerifyOraclePolicy, VerifySandboxMode } from "../core/verify-types.js";
+import type {
+  CodingPipelineVerifyAttempt,
+  VerifyOraclePolicy,
+  VerifySandboxMode,
+} from "../core/verify-types.js";
 import { contextPackFromDaemonEntries } from "../agents/fork-seed.js";
 import {
   captureOracleBaseline,
@@ -51,6 +55,7 @@ import {
   stepDaemonUiPrompt,
   type VerifiedIdleState,
   type VerifiedUiPromptPhase,
+  type VerifiedVerifyGatePhase,
 } from "../verified/daemon.js";
 import { budgetAdmits } from "../verified/budget.js";
 import { DEFAULT_FABRIC_CONFIG, loadFabricConfigForScope, type FabricAgentConfig } from "../config.js";
@@ -60,9 +65,15 @@ import { removeWorktree } from "../agents/clone-first-worktree.js";
 import type { FabricModelAliases } from "../core/model-aliases.js";
 import { buildUpstreamDagHandoff, resolveUpstreamWorktreeStartPoint, type DaemonDagUpstreamEntry } from "./dag-handoff.js";
 import { pickAttemptModel, resolveDaemonChildSkills, resolveDaemonModelSelection } from "./model-failover.js";
-import { DecisionStore, onLocalDecisionChange, type DecisionRecord, type DecisionStatus } from "../decisions/store.js";
+import {
+  DecisionStore,
+  onLocalDecisionChange,
+  type DecisionChange,
+  type DecisionRecord,
+  type DecisionStatus,
+} from "../decisions/store.js";
 import { MeshStore } from "../mesh/store.js";
-import { matchFactoryTopic } from "./factory-events.js";
+import { matchFactoryTopic, MAX_STORED_FACTORY_EVENTS } from "./factory-events.js";
 import {
   buildCheckpoint,
   canResumeCheckpoint,
@@ -602,13 +613,31 @@ async function spawnRemoteShard(options: {
           case "factoryStatus":
             return options.bridge.factoryStatus?.();
           case "factoryEnqueueJob":
-            return options.bridge.factoryEnqueueJob?.(p as unknown as DaemonFactoryEnqueueParams);
+            return options.bridge.factoryEnqueueJob?.(
+              p as unknown as DaemonFactoryEnqueueParams & {
+                callerConversationId?: string;
+                callerActorId?: string;
+                originActorId?: string;
+                hopDepth?: number;
+              },
+            );
           case "factoryGetJob":
             return options.bridge.factoryGetJob?.(String(p.id));
           case "factoryListJobs":
             return options.bridge.factoryListJobs?.(p as DaemonFactoryJobsFilter);
-          case "factoryRetryJob":
-            return options.bridge.factoryRetryJob?.(String(p.id), p.cascade === true ? { cascade: true } : undefined);
+          case "factoryRetryJob": {
+            const retryOpts = {
+              ...(p.cascade === true ? { cascade: true } : {}),
+              ...(typeof p.callerConversationId === "string" ? { callerConversationId: p.callerConversationId } : {}),
+              ...(typeof p.callerActorId === "string" ? { callerActorId: p.callerActorId } : {}),
+              ...(typeof p.originActorId === "string" ? { originActorId: p.originActorId } : {}),
+              ...(typeof p.hopDepth === "number" && Number.isFinite(p.hopDepth) ? { hopDepth: p.hopDepth } : {}),
+            };
+            return options.bridge.factoryRetryJob?.(
+              String(p.id),
+              Object.keys(retryOpts).length > 0 ? retryOpts : undefined,
+            );
+          }
           case "factoryCancelJob":
             return options.bridge.factoryCancelJob?.(String(p.id));
           case "factoryDiffJob":
@@ -640,6 +669,14 @@ async function spawnRemoteShard(options: {
               p.data,
               typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
               typeof p.cwd === "string" ? p.cwd : undefined,
+              p.originContext && typeof p.originContext === "object"
+                ? (p.originContext as {
+                    callerConversationId?: string;
+                    callerActorId?: string;
+                    originActorId?: string;
+                    hopDepth?: number;
+                  })
+                : undefined,
             );
           case "factoryTellActor":
             return options.bridge.factoryTellActor?.(
@@ -647,6 +684,14 @@ async function spawnRemoteShard(options: {
               String(p.message),
               p.data,
               typeof p.cwd === "string" ? p.cwd : undefined,
+              p.originContext && typeof p.originContext === "object"
+                ? (p.originContext as {
+                    callerConversationId?: string;
+                    callerActorId?: string;
+                    originActorId?: string;
+                    hopDepth?: number;
+                  })
+                : undefined,
             );
           case "factoryListEvents":
             return options.bridge.factoryListEvents?.(p as DaemonFactoryEventsFilter);
@@ -685,6 +730,11 @@ async function spawnRemoteShard(options: {
           break;
         case "watch_delta":
           watchCallbacks.get(String(ev.subscriptionId))?.onDelta(ev.ops as unknown[], ev.retired === true);
+          break;
+        case "decision_changed":
+          options.bridge.onDecisionChanged?.(
+            ev as unknown as { change: DecisionChange; record: DecisionRecord; cwd: string; meshRoot: string },
+          );
           break;
         case "watch_end": {
           const subId = String(ev.subscriptionId);
@@ -882,6 +932,8 @@ export class FabricDaemonServer {
   readonly #decisionStores = new Map<string, DecisionStore>();
   readonly #decisionListeners = new Map<string, () => void>();
   readonly #activeActorTurnByConv = new Map<string, { actorId: string; hopDepth: number }>();
+  readonly #childActorHopByConv = new Map<string, { actorId: string; hopDepth: number }>();
+  readonly #emittedCreatedDecisionIds = new Set<string>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
@@ -973,6 +1025,7 @@ export class FabricDaemonServer {
       countParkedWorktrees: () => this.#countParkedWorktrees(),
       maxRssBytes: maxRssMb > 0 ? maxRssMb * 1024 * 1024 : 0,
       measureRssBytes: () => this.#measureTotalRssBytes(),
+      isClosing: () => this.#closing,
       onRssBackpressureChanged: (event) => {
         const rssMb = (event.rssBytes / (1024 * 1024)).toFixed(1);
         const limitMb = (event.limitBytes / (1024 * 1024)).toFixed(1);
@@ -1366,6 +1419,12 @@ export class FabricDaemonServer {
             ...(childWritePolicy ? { writePolicy: childWritePolicy } : {}),
             ...(worktreeMeta ? { worktree: worktreeMeta } : {}),
           });
+          const inheritedActorCtx =
+            this.#activeActorTurnByConv.get(parentMeta.externalId) ??
+            this.#childActorHopByConv.get(parentMeta.externalId);
+          if (inheritedActorCtx) {
+            this.#recordChildActorHop(childId, inheritedActorCtx);
+          }
           if (verifyCfg || (worktreeMeta && (autoCommit || autoMergeCfg))) {
             await this.#startConversationWithPipeline({
               conversationId: created.id,
@@ -1384,6 +1443,7 @@ export class FabricDaemonServer {
             await this.#submitRaw({ conversationId: created.id, content: effectiveTask, requestId: created.id });
           }
         } catch (error) {
+          this.#childActorHopByConv.delete(childId);
           if (worktreeMeta) {
             await this.#worktrees.cleanup(childId, true).catch(() => undefined);
           }
@@ -1420,7 +1480,17 @@ export class FabricDaemonServer {
       factoryEnqueueJob: async (params) => this.#enqueueFactoryJobWithOrigin(params),
       factoryGetJob: async (id) => this.#factoryEngine.getJob(id) ?? null,
       factoryListJobs: async (filter) => this.#factoryEngine.listJobs(filter),
-      factoryRetryJob: async (id, options) => this.#factoryEngine.retryJob(id, options),
+      factoryRetryJob: async (id, options) => {
+        const callerCtx = this.#resolveActorCallerContext(options ?? {});
+        const mergedOptions = {
+          ...(options?.cascade ? { cascade: true } : {}),
+          ...callerCtx,
+        };
+        return this.#factoryEngine.retryJob(
+          id,
+          Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined,
+        );
+      },
       factoryCancelJob: async (id) => this.#factoryEngine.cancelJob(id),
       factoryDiffJob: async (id, options) => this.factoryDiffJob(id, options),
       factoryMergeJob: async (id, options) => this.factoryMergeJob(id, options),
@@ -1430,11 +1500,32 @@ export class FabricDaemonServer {
       factoryUpsertActor: async (params) => this.#factoryEngine.upsertActor(params),
       factoryListActors: async (cwd) => this.#factoryEngine.listActors(cwd),
       factoryDeleteActor: async (idOrName, cwd) => ({ deleted: await this.#factoryEngine.deleteActor(idOrName, cwd) }),
-      factoryAskActor: async (idOrName, message, data, timeoutMs, cwd) =>
-        this.#factoryEngine.askActor(idOrName, message, data, timeoutMs, cwd),
-      factoryTellActor: async (idOrName, message, data, cwd) =>
-        this.#factoryEngine.tellActor(idOrName, message, data, cwd),
+      factoryAskActor: async (idOrName, message, data, timeoutMs, cwd, originContext) => {
+        const callerCtx = this.#resolveActorCallerContext(originContext ?? {});
+        return this.#factoryEngine.askActor(
+          idOrName,
+          message,
+          data,
+          timeoutMs,
+          cwd,
+          Object.keys(callerCtx).length > 0 ? callerCtx : undefined,
+        );
+      },
+      factoryTellActor: async (idOrName, message, data, cwd, originContext) => {
+        const callerCtx = this.#resolveActorCallerContext(originContext ?? {});
+        return this.#factoryEngine.tellActor(
+          idOrName,
+          message,
+          data,
+          cwd,
+          Object.keys(callerCtx).length > 0 ? callerCtx : undefined,
+        );
+      },
       factoryListEvents: async (filter) => this.#factoryEngine.listEvents(filter),
+      onDecisionChanged: (info) => {
+        if (info.change !== "raised" || this.#closing) return;
+        this.#emitDecisionCreated(info.meshRoot, info.cwd, info.record);
+      },
       onConversationUpdated: (summary) => {
         this.#indexDb.upsert(summary);
       },
@@ -1453,6 +1544,14 @@ export class FabricDaemonServer {
         if (this.#pipelineActive.has(settled.conversationId)) {
           if (!this.#wakeTurnWaiter(settled.conversationId, settled.submissionId, settled)) {
             this.#earlyTurnSettlements.get(settled.conversationId)?.set(settled.submissionId, settled);
+          }
+          return;
+        }
+        if (this.#closing) {
+          const waiters = this.#waiters.get(settled.conversationId);
+          if (waiters) {
+            this.#waiters.delete(settled.conversationId);
+            for (const resolve of waiters) resolve(settled);
           }
           return;
         }
@@ -1926,6 +2025,14 @@ export class FabricDaemonServer {
     this.#pipelineAborts.delete(conversationId);
     this.#turnWaiters.delete(conversationId);
     this.#earlyTurnSettlements.delete(conversationId);
+    if (this.#closing) {
+      const waiters = this.#waiters.get(conversationId);
+      if (waiters) {
+        this.#waiters.delete(conversationId);
+        for (const resolve of waiters) resolve(settled);
+      }
+      return;
+    }
     const row = this.#indexDb.get(conversationId);
     if (row && (row.status === "running" || row.status === "waiting" || row.status === "sleeping")) {
       const nextStatus =
@@ -1995,7 +2102,15 @@ export class FabricDaemonServer {
     let oracleBaseline: OracleBaselineSnapshot | undefined = deserializeOracleBaseline(
       currentCheckpoint?.oracleBaseline,
     );
-    if (!oracleBaseline && opts.verifyCfg && (opts.verifyCfg.protectTests ?? "existing") !== false) {
+    const pastInitialTurn = Boolean(
+      currentCheckpoint && stageAtLeast(currentCheckpoint.stage, "initial_turn_done"),
+    );
+    if (
+      !oracleBaseline &&
+      !pastInitialTurn &&
+      opts.verifyCfg &&
+      (opts.verifyCfg.protectTests ?? "existing") !== false
+    ) {
       oracleBaseline = await captureOracleBaseline(opts.cwd, {
         ...(opts.verifyCfg.protectedTestPatterns
           ? { extraPatterns: opts.verifyCfg.protectedTestPatterns }
@@ -2136,16 +2251,43 @@ export class FabricDaemonServer {
         });
       }
 
-      if (opts.verifyCfg) {
-        const verifyBaseline = deserializeOracleBaseline(cp?.oracleBaseline) ?? opts.oracleBaseline;
-        const verifyResume =
-          cp?.verify && stageAtLeast(cp.stage, "verify_repair")
-            ? {
-                ...cp.verify,
-                ...(verifyBaseline ? { baseline: verifyBaseline } : {}),
-              }
-            : undefined;
-        const verifyResult = await runVerifyFixLoop({
+      const alreadyMerged = Boolean(cp && stageAtLeast(cp.stage, "merged") && cp.merge);
+      let activeWorktree = opts.worktreeMeta;
+      if (alreadyMerged && cp?.merge) {
+        if (opts.verifyCfg && cp.verify) {
+          pipeline.verify = {
+            command: opts.verifyCfg.command,
+            passed: cp.verify.phase === "Passed",
+            attempts: [...(cp.verify.attempts as CodingPipelineVerifyAttempt[])],
+            fixRoundsUsed: cp.verify.fixRounds,
+            maxFixRounds: opts.verifyCfg.maxFixRounds,
+            finalPhase: cp.verify.phase as VerifiedVerifyGatePhase,
+            ...(cp.verify.oracleTampered ? { oracleTampered: true } : {}),
+            ...(cp.verify.tamperedFiles ? { tamperedFiles: [...cp.verify.tamperedFiles] } : {}),
+          };
+        }
+        if (opts.hasWorktree && opts.autoCommit && cp.commit) {
+          pipeline.commit = cp.commit;
+        }
+        pipeline.merge = cp.merge;
+      } else {
+        if (opts.verifyCfg) {
+          const verifyBaseline = deserializeOracleBaseline(cp?.oracleBaseline) ?? opts.oracleBaseline;
+          const verifyResume =
+            cp && stageAtLeast(cp.stage, "initial_turn_done")
+              ? cp.verify && stageAtLeast(cp.stage, "verify_repair")
+                ? {
+                    ...cp.verify,
+                    ...(verifyBaseline ? { baseline: verifyBaseline } : {}),
+                  }
+                : {
+                    phase: "Idle" as const,
+                    fixRounds: 0,
+                    attempts: [],
+                    ...(verifyBaseline ? { baseline: verifyBaseline } : {}),
+                  }
+              : undefined;
+          const verifyResult = await runVerifyFixLoop({
           cwd,
           config: opts.verifyCfg,
           ...(opts.worktreeMeta?.baseRef ? { baseRef: opts.worktreeMeta.baseRef } : {}),
@@ -2318,9 +2460,10 @@ export class FabricDaemonServer {
           }
         }
       }
+      }
 
       const hasPipelineData = Boolean(pipeline.verify || pipeline.commit || pipeline.merge);
-      if (hasPipelineData) {
+      if (hasPipelineData && !this.#closing && !abortCtrl.signal.aborted) {
         await recordPipelineObservations({
           cwd: opts.worktreeMeta?.gitRoot ?? opts.observationCwd ?? cwd,
           agentDir: this.paths.agentDir,
@@ -2368,6 +2511,7 @@ export class FabricDaemonServer {
     this.#indexDb.remove(summary.id);
     this.#lastSettlement.delete(summary.id);
     this.#uiStateByConversation.delete(summary.id);
+    this.#childActorHopByConv.delete(summary.id);
     for (const [key, approval] of [...this.#pendingApprovals]) {
       if (approval.conversationId === summary.id) this.#pendingApprovals.delete(key);
     }
@@ -2413,6 +2557,15 @@ export class FabricDaemonServer {
         ...(summary.lastError ? { error: summary.lastError } : {}),
         usage: summary.usage,
         ...(summary.worktree ? { worktree: summary.worktree } : {}),
+      });
+    }
+    if (this.#closing) {
+      return Promise.resolve({
+        conversationId: targetId,
+        submissionId: 0,
+        status: "unanswered",
+        reason: "shutdown",
+        error: "Fabric daemon is shutting down",
       });
     }
     return new Promise<SettlementResult>((resolve, reject) => {
@@ -2511,15 +2664,21 @@ export class FabricDaemonServer {
     }
 
     const conversationId = resumable && existingCp ? existingCp.conversationId : `job:${job.id}`;
+    const alreadyMergedCleanedUp = Boolean(
+      resumedWorktree && existingCp?.stage === "merged" && existingCp.merge?.cleanedUp === true,
+    );
     const shouldWorktree =
-      payload.worktree === true
-        ? true
-        : payload.worktree === false
-          ? false
-          : await isGitRepository(job.cwd);
+      alreadyMergedCleanedUp
+        ? false
+        : payload.worktree === true
+          ? true
+          : payload.worktree === false
+            ? false
+            : await isGitRepository(job.cwd);
 
     let effectiveCwd = job.cwd;
-    let worktreeMeta: DaemonConversationWorktreeMeta | undefined;
+    let worktreeMeta: DaemonConversationWorktreeMeta | undefined =
+      alreadyMergedCleanedUp ? existingCp?.worktree : undefined;
     if (shouldWorktree) {
       let existingLease = this.#resolveWorktreeLease(conversationId);
       if (!existingLease && resumedWorktree && existingCp?.worktree) {
@@ -3842,16 +4001,24 @@ export class FabricDaemonServer {
           };
           replyOk({ subscriptionId });
           if (afterSeq !== undefined) {
-            const replay = this.#factoryEngine.listEvents({ afterSeq, limit: 1_000 });
-            for (const event of replay) {
-              if (event.seq <= watcher.lastSentSeq) continue;
-              if (!matchesFactoryTopics(watcher.topics, event.topic)) continue;
-              watcher.lastSentSeq = event.seq;
-              this.#send(client, {
-                type: "event",
-                subscriptionId,
-                event: { kind: "factory_event", event },
-              });
+            let cursor = afterSeq;
+            const maxBatches = Math.ceil(MAX_STORED_FACTORY_EVENTS / 1_000) + 1;
+            for (let batchIdx = 0; batchIdx < maxBatches; batchIdx += 1) {
+              const replay = this.#factoryEngine.listEvents({ afterSeq: cursor, limit: 1_000 });
+              if (replay.length === 0) break;
+              for (const event of replay) {
+                if (event.seq <= watcher.lastSentSeq) continue;
+                if (!matchesFactoryTopics(watcher.topics, event.topic)) continue;
+                watcher.lastSentSeq = event.seq;
+                this.#send(client, {
+                  type: "event",
+                  subscriptionId,
+                  event: { kind: "factory_event", event },
+                });
+              }
+              const lastSeq = replay[replay.length - 1]!.seq;
+              if (replay.length < 1_000 || lastSeq <= cursor) break;
+              cursor = lastSeq;
             }
           }
           this.#factoryWatchers.set(subscriptionId, watcher);
@@ -3880,25 +4047,107 @@ export class FabricDaemonServer {
     }
   }
 
+  #recordChildActorHop(conversationId: string, ctx: { actorId: string; hopDepth: number }): void {
+    this.#childActorHopByConv.delete(conversationId);
+    if (this.#childActorHopByConv.size >= 512) {
+      const oldestKey = this.#childActorHopByConv.keys().next().value;
+      if (oldestKey !== undefined) this.#childActorHopByConv.delete(oldestKey);
+    }
+    this.#childActorHopByConv.set(conversationId, ctx);
+  }
+
+  #resolveActorCallerContext(opts: {
+    callerConversationId?: unknown;
+    callerActorId?: unknown;
+    originActorId?: unknown;
+    hopDepth?: unknown;
+  }): { originActorId?: string; hopDepth?: number } {
+    const callerConvId =
+      typeof opts.callerConversationId === "string" && opts.callerConversationId.trim()
+        ? opts.callerConversationId.trim()
+        : undefined;
+    const callerActorId =
+      typeof opts.callerActorId === "string" && opts.callerActorId.trim()
+        ? opts.callerActorId.trim()
+        : undefined;
+    const requestedOrigin =
+      typeof opts.originActorId === "string" && opts.originActorId.trim()
+        ? opts.originActorId.trim()
+        : undefined;
+    const rawHop =
+      typeof opts.hopDepth === "number" && Number.isFinite(opts.hopDepth)
+        ? Math.trunc(opts.hopDepth)
+        : undefined;
+    const childCtx = callerConvId ? this.#childActorHopByConv.get(callerConvId) : undefined;
+    if (childCtx && callerConvId) {
+      this.#childActorHopByConv.delete(callerConvId);
+      this.#childActorHopByConv.set(callerConvId, childCtx);
+    }
+    const activeCtx =
+      childCtx ??
+      (callerConvId ? this.#activeActorTurnByConv.get(callerConvId) : undefined) ??
+      (callerActorId ? this.#activeActorTurnByConv.get(`actor:${callerActorId}`) : undefined);
+    const effectiveOrigin = callerActorId ?? activeCtx?.actorId ?? requestedOrigin;
+    let effectiveHop = rawHop !== undefined && rawHop >= 0 ? rawHop : undefined;
+    if (activeCtx !== undefined) {
+      effectiveHop = Math.max(effectiveHop ?? 0, activeCtx.hopDepth);
+    }
+    return {
+      ...(effectiveOrigin ? { originActorId: effectiveOrigin } : {}),
+      ...(effectiveHop !== undefined && (effectiveHop > 0 || activeCtx !== undefined || callerActorId !== undefined)
+        ? { hopDepth: effectiveHop }
+        : {}),
+    };
+  }
+
+  #emitDecisionCreated(meshRoot: string, cwd: string, record: DecisionRecord): void {
+    const resolvedRoot = path.resolve(meshRoot);
+    this.#watchDecisionMeshRoot(resolvedRoot, cwd);
+    if (this.#closing || this.#emittedCreatedDecisionIds.has(record.id)) return;
+    if (this.#emittedCreatedDecisionIds.size >= 512) {
+      const oldest = this.#emittedCreatedDecisionIds.values().next().value;
+      if (oldest !== undefined) this.#emittedCreatedDecisionIds.delete(oldest);
+    }
+    this.#emittedCreatedDecisionIds.add(record.id);
+    this.#factoryEngine.emitExternalEvent({
+      topic: "factory.decision.created",
+      source: "server",
+      cwd,
+      payload: {
+        id: record.id,
+        title: record.title,
+        kind: record.kind,
+        status: record.status,
+        holder: record.holder,
+        cwd,
+      },
+    });
+  }
+
   #watchDecisionMeshRoot(meshRoot: string, cwd: string): void {
     const resolvedRoot = path.resolve(meshRoot);
-    if (this.#decisionListeners.has(resolvedRoot)) return;
-    // In-process DecisionStore writes emit `raised` once here without dupes; answer/cancel emit directly on RPC.
+    const existing = this.#decisionListeners.get(resolvedRoot);
+    if (existing) {
+      this.#decisionListeners.delete(resolvedRoot);
+      this.#decisionListeners.set(resolvedRoot, existing);
+      return;
+    }
+    if (this.#decisionListeners.size >= 32) {
+      const oldestKey = this.#decisionListeners.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldestUnsub = this.#decisionListeners.get(oldestKey);
+        this.#decisionListeners.delete(oldestKey);
+        try {
+          oldestUnsub?.();
+        } catch {
+          // Ignore watcher unsubscribe failure on LRU eviction.
+        }
+      }
+    }
+    // Deduplicate local raises with remote shard bridge notifications via #emitDecisionCreated.
     const unsub = onLocalDecisionChange(resolvedRoot, (change, record) => {
       if (change !== "raised" || this.#closing) return;
-      this.#factoryEngine.emitExternalEvent({
-        topic: "factory.decision.created",
-        source: "server",
-        cwd,
-        payload: {
-          id: record.id,
-          title: record.title,
-          kind: record.kind,
-          status: record.status,
-          holder: record.holder,
-          cwd,
-        },
-      });
+      this.#emitDecisionCreated(resolvedRoot, cwd, record);
     });
     this.#decisionListeners.set(resolvedRoot, unsub);
   }
@@ -3908,7 +4157,14 @@ export class FabricDaemonServer {
     const meshRoot = path.join(cwd, ".pi", "fabric", "mesh");
     this.#watchDecisionMeshRoot(meshRoot, cwd);
     let store = this.#decisionStores.get(meshRoot);
-    if (!store) {
+    if (store) {
+      this.#decisionStores.delete(meshRoot);
+      this.#decisionStores.set(meshRoot, store);
+    } else {
+      if (this.#decisionStores.size >= 32) {
+        const oldestKey = this.#decisionStores.keys().next().value;
+        if (oldestKey !== undefined) this.#decisionStores.delete(oldestKey);
+      }
       store = new DecisionStore(
         new MeshStore(meshRoot, 256 * 1024, 1_000),
         { id: "daemon", name: "daemon", kind: "main" },
@@ -3919,9 +4175,20 @@ export class FabricDaemonServer {
   }
 
   #enqueueFactoryJobWithOrigin(
-    rawParams: DaemonFactoryEnqueueParams & { originActorId?: unknown; hopDepth?: unknown },
+    rawParams: DaemonFactoryEnqueueParams & {
+      callerConversationId?: unknown;
+      callerActorId?: unknown;
+      originActorId?: unknown;
+      hopDepth?: unknown;
+    },
   ): DaemonFactoryJob {
-    const { originActorId: topOrigin, hopDepth: topHop, ...params } = rawParams;
+    const {
+      originActorId: topOrigin,
+      hopDepth: topHop,
+      callerActorId,
+      callerConversationId,
+      ...params
+    } = rawParams;
     if (params.cwd) {
       const resolvedCwd = path.resolve(params.cwd);
       this.#watchDecisionMeshRoot(path.join(resolvedCwd, ".pi", "fabric", "mesh"), resolvedCwd);
@@ -3930,31 +4197,24 @@ export class FabricDaemonServer {
       params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
         ? { ...params.payload }
         : undefined;
-    const originActorId =
-      typeof topOrigin === "string" && topOrigin.trim()
-        ? topOrigin.trim()
-        : typeof basePayload?.originActorId === "string" && basePayload.originActorId.trim()
-          ? basePayload.originActorId.trim()
-          : undefined;
-    const activeCtx = originActorId ? this.#activeActorTurnByConv.get(`actor:${originActorId}`) : undefined;
-    const rawHop =
-      typeof topHop === "number" && Number.isFinite(topHop)
-        ? Math.trunc(topHop)
-        : typeof basePayload?.hopDepth === "number" && Number.isFinite(basePayload.hopDepth)
-          ? Math.trunc(basePayload.hopDepth)
-          : activeCtx?.hopDepth;
-    const hopDepth = typeof rawHop === "number" && Number.isFinite(rawHop) && rawHop > 0 ? Math.trunc(rawHop) : undefined;
-    const enrichedParams: DaemonFactoryEnqueueParams =
-      originActorId || hopDepth !== undefined
+    const { originActorId, hopDepth } = this.#resolveActorCallerContext({
+      callerConversationId,
+      callerActorId,
+      originActorId: topOrigin ?? basePayload?.originActorId,
+      hopDepth: topHop ?? basePayload?.hopDepth,
+    });
+    const nextPayload: Record<string, unknown> | undefined =
+      basePayload || originActorId || hopDepth !== undefined
         ? {
-            ...params,
-            payload: {
-              ...(basePayload ?? {}),
-              ...(originActorId ? { originActorId } : {}),
-              ...(hopDepth !== undefined ? { hopDepth } : {}),
-            },
+            ...(basePayload ?? {}),
+            ...(originActorId ? { originActorId } : {}),
+            ...(hopDepth !== undefined && hopDepth > 0 ? { hopDepth } : {}),
           }
-        : params;
+        : undefined;
+    if (nextPayload && hopDepth === 0) delete nextPayload.hopDepth;
+    const enrichedParams: DaemonFactoryEnqueueParams = nextPayload
+      ? { ...params, payload: nextPayload }
+      : params;
     return this.#factoryEngine.enqueueJob(enrichedParams);
   }
 
@@ -4222,17 +4482,21 @@ export class FabricDaemonServer {
 
   close(): Promise<void> {
     if (this.#closedPromise) return this.#closedPromise;
-    const interruptedJobs = [
-      ...this.#factoryStore.listJobs({ status: "Running", limit: 500 }),
-      ...this.#factoryStore.listJobs({ status: "Claimed", limit: 500 }),
-    ].filter((job) => job.checkpoint !== undefined);
     this.#closing = true;
     this.#unsubscribeFactoryEvents?.();
     this.#unsubscribeFactoryEvents = undefined;
     this.#factoryWatchers.clear();
-    for (const unsub of this.#decisionListeners.values()) unsub();
+    for (const unsub of this.#decisionListeners.values()) {
+      try {
+        unsub();
+      } catch {
+        // Ignore shutdown listener cleanup errors.
+      }
+    }
     this.#decisionListeners.clear();
     this.#decisionStores.clear();
+    this.#emittedCreatedDecisionIds.clear();
+    this.#childActorHopByConv.clear();
     this.#stepIdle({ type: "Shutdown" });
     this.#closedPromise = (async () => {
       if (this.#idleTimer) {
@@ -4261,6 +4525,17 @@ export class FabricDaemonServer {
           for (const resolve of waiters) resolve(shutdownSettled);
         }
       }
+      for (const [convId, waiters] of [...this.#waiters]) {
+        this.#waiters.delete(convId);
+        const shutdownSettled: SettlementResult = {
+          conversationId: convId,
+          submissionId: 0,
+          status: "unanswered",
+          reason: "shutdown",
+          error: "Fabric daemon is shutting down",
+        };
+        for (const resolve of waiters) resolve(shutdownSettled);
+      }
 
       for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
         if (entry.timer) clearTimeout(entry.timer);
@@ -4279,31 +4554,12 @@ export class FabricDaemonServer {
       });
 
       await this.#factoryEngine.stop().catch(() => undefined);
+      this.#factoryStore.requeueInflightForShutdown(Date.now());
       await Promise.allSettled([...this.#activeGcRuns]);
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));
       this.#shards.clear();
       this.#factoryStore.close();
       this.#indexDb.close();
-
-      if (interruptedJobs.length > 0) {
-        try {
-          const { DatabaseSync } = await import("node:sqlite");
-          const db = new DatabaseSync(path.join(this.paths.stateDir, "factory.sqlite"));
-          try {
-            const stmt = db.prepare(
-              "UPDATE factory_jobs SET status = ?, attempts = ?, error = NULL, finished_at = NULL, next_run_at = ?, checkpoint_json = ? WHERE id = ? AND status IN ('RetryWait', 'DeadLetter')",
-            );
-            for (const job of interruptedJobs) {
-              if (!job.checkpoint) continue;
-              stmt.run(job.status, job.attempts, job.nextRunAt, JSON.stringify(job.checkpoint), job.id);
-            }
-          } finally {
-            db.close();
-          }
-        } catch {
-          // Best-effort checkpoint preservation on shutdown.
-        }
-      }
 
       try {
         const current = readJson<DaemonOwnerRecord>(this.paths.ownerPath);

@@ -52,6 +52,7 @@ export interface DaemonFactoryEngineOptions {
   onRssBackpressureChanged?: (event: { active: boolean; rssBytes: number; limitBytes: number }) => void;
   autoGcIntervalMs?: number;
   runAutoGc?: () => Promise<void>;
+  isClosing?: () => boolean;
 }
 
 export type FactoryEventListener = (event: DaemonFactoryEvent) => void;
@@ -210,12 +211,16 @@ export class DaemonFactoryEngine {
     }
   }
 
+  #isShuttingDown(): boolean {
+    return this.#closed || Boolean(this.#options.isClosing?.());
+  }
+
   wake(): void {
-    if (this.#closed || this.#wakeQueued || this.#disableTimers) return;
+    if (this.#isShuttingDown() || this.#wakeQueued || this.#disableTimers) return;
     this.#wakeQueued = true;
     queueMicrotask(() => {
       this.#wakeQueued = false;
-      if (!this.#closed) void this.#tick();
+      if (!this.#isShuttingDown()) void this.#tick();
     });
   }
 
@@ -352,7 +357,10 @@ export class DaemonFactoryEngine {
     return this.#store.listJobs(filter);
   }
 
-  retryJob(id: string, options?: { cascade?: boolean }): DaemonFactoryRetryResult {
+  retryJob(
+    id: string,
+    options?: { cascade?: boolean; originActorId?: string; hopDepth?: number },
+  ): DaemonFactoryRetryResult {
     const { job, retriedDescendants } = this.#store.retryJobWithDag(id, options, this.#now());
     this.#emitJobEvent(job, "requeued");
     for (const descendant of retriedDescendants) this.#emitJobEvent(descendant, "requeued");
@@ -420,9 +428,18 @@ export class DaemonFactoryEngine {
     message: string,
     data?: unknown,
     cwd?: string,
+    originContext?: { originActorId?: string; hopDepth?: number },
   ): { actor: DaemonFactoryActor; job: DaemonFactoryJob } {
     const actor = this.#store.getActor(idOrName, cwd);
     if (!actor) throw new Error(`Unknown daemon factory actor: ${idOrName}`);
+    const originActorId =
+      typeof originContext?.originActorId === "string" && originContext.originActorId.trim()
+        ? originContext.originActorId.trim()
+        : undefined;
+    const hopDepth =
+      typeof originContext?.hopDepth === "number" && Number.isFinite(originContext.hopDepth) && originContext.hopDepth > 0
+        ? Math.trunc(originContext.hopDepth)
+        : undefined;
     const job = this.enqueueJob({
       kind: "actor_turn",
       actorId: actor.id,
@@ -430,6 +447,14 @@ export class DaemonFactoryEngine {
       cwd: actor.cwd,
       message,
       ...(data !== undefined ? { data } : {}),
+      ...(originActorId || hopDepth !== undefined
+        ? {
+            payload: {
+              ...(originActorId ? { originActorId } : {}),
+              ...(hopDepth !== undefined ? { hopDepth } : {}),
+            },
+          }
+        : {}),
     });
     return { actor, job };
   }
@@ -440,8 +465,9 @@ export class DaemonFactoryEngine {
     data?: unknown,
     timeoutMs?: number,
     cwd?: string,
+    originContext?: { originActorId?: string; hopDepth?: number },
   ): Promise<{ actor: DaemonFactoryActor; job: DaemonFactoryJob; result: unknown }> {
-    const { actor, job } = this.tellActor(idOrName, message, data, cwd);
+    const { actor, job } = this.tellActor(idOrName, message, data, cwd, originContext);
     const settled = await this.#waitForJob(job.id, timeoutMs ?? actor.definition.timeoutMs);
     if (settled.status !== "Completed") {
       throw new Error(settled.error ?? `Actor ${actor.name} turn ended with status ${settled.status}`);
@@ -530,7 +556,7 @@ export class DaemonFactoryEngine {
         : `factory.job.${kind}`;
       const actorId = typeof job.payload.actorId === "string" ? job.payload.actorId : undefined;
       const payloadOrigin = typeof job.payload.originActorId === "string" ? job.payload.originActorId : undefined;
-      const originActorId = payloadOrigin ?? (isActorTurn ? actorId : undefined);
+      const originActorId = isActorTurn ? (actorId ?? payloadOrigin) : payloadOrigin;
       const rawHop = job.payload.hopDepth;
       const hopDepth = typeof rawHop === "number" && Number.isFinite(rawHop) && rawHop > 0 ? Math.trunc(rawHop) : 0;
       this.emitFactoryEvent({
@@ -729,7 +755,7 @@ export class DaemonFactoryEngine {
   }
 
   async #tick(): Promise<void> {
-    if (this.#closed || this.#ticking) return;
+    if (this.#isShuttingDown() || this.#ticking) return;
     this.#ticking = true;
     try {
       const now = this.#now();
@@ -769,7 +795,7 @@ export class DaemonFactoryEngine {
       this.#maybeRunAutoGc(now, false);
 
       const rssThrottled = await this.#checkRssBackpressure(now);
-      if (this.#closed) return;
+      if (this.#isShuttingDown()) return;
       if (rssThrottled) {
         this.#maybeRunAutoGc(now, true);
       } else {
@@ -805,8 +831,12 @@ export class DaemonFactoryEngine {
             outcome = await this.#options.runActorTurn(actor, running);
             this.#store.updateActorStatus(actor.id, "idle", null, this.#now(), this.#now());
           } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
-            this.#store.updateActorStatus(actor.id, "error", msg, this.#now(), this.#now());
+            if (this.#isShuttingDown()) {
+              this.#store.updateActorStatus(actor.id, "idle", null, this.#now(), this.#now());
+            } else {
+              const msg = error instanceof Error ? error.message : String(error);
+              this.#store.updateActorStatus(actor.id, "error", msg, this.#now(), this.#now());
+            }
             throw error;
           }
         } else {
@@ -839,6 +869,9 @@ export class DaemonFactoryEngine {
           this.#notifyJobSettled(cascaded);
         }
       } catch (error) {
+        if (this.#isShuttingDown()) {
+          return;
+        }
         const msg = error instanceof Error ? error.message : String(error);
         const costUsd =
           error && typeof error === "object"
@@ -884,8 +917,10 @@ export class DaemonFactoryEngine {
       } finally {
         this.#activeJobs.delete(job.id);
         if (job.pool !== "default") this.#activePools.delete(job.pool);
-        this.#emitPins();
-        this.wake();
+        if (!this.#isShuttingDown()) {
+          this.#emitPins();
+          this.wake();
+        }
       }
     })();
     this.#activeJobs.set(job.id, task);

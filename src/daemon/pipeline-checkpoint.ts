@@ -37,7 +37,9 @@ export function canResumeCheckpoint(
   if (checkpoint.resumable !== true) return false;
   if (stageRank(checkpoint.stage) < 0) return false;
   if (!ctx.conversationId || checkpoint.conversationId !== ctx.conversationId) return false;
-  if (!ctx.worktreeExists) return false;
+  if (!ctx.worktreeExists && !(checkpoint.stage === "merged" && checkpoint.merge?.cleanedUp === true)) {
+    return false;
+  }
   return true;
 }
 

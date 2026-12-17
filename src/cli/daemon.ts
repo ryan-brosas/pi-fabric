@@ -1239,7 +1239,7 @@ async function runDecisionsAnswer(opts: DaemonSubOptions, pathOpts: DaemonPathOp
       id,
       answer,
       ...(opts.note !== undefined ? { note: opts.note } : {}),
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      cwd: opts.cwd ?? process.cwd(),
     });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
@@ -1266,7 +1266,7 @@ async function runDecisionsCancel(opts: DaemonSubOptions, pathOpts: DaemonPathOp
     const { decision } = await client.factoryDecisionsCancel({
       id,
       ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      cwd: opts.cwd ?? process.cwd(),
     });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
@@ -1303,7 +1303,7 @@ async function runDaemonDecisionsCli(
   if (!client) return 0;
   try {
     const { decisions } = await client.factoryDecisionsList({
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      cwd: opts.cwd ?? process.cwd(),
       ...(opts.status ? { status: opts.status } : {}),
       limit: opts.limit,
     });

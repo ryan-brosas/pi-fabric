@@ -20,7 +20,10 @@ import {
 } from "../src/daemon.js";
 import { DaemonIndexDb } from "../src/daemon/index-db.js";
 import { DAEMON_STATE_SCHEMA_VERSION } from "../src/daemon/protocol.js";
+import { DaemonShard } from "../src/daemon/shard.js";
+import { DecisionStore } from "../src/decisions/store.js";
 import { MeshStore } from "../src/mesh/store.js";
+import { FABRIC_DECISION_REQUEST_EVENT } from "../src/protocol.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -2179,8 +2182,10 @@ describe("DaemonFactoryEngine factory events", () => {
   async function setup(opts: {
     maxRssBytes?: number;
     measureRssBytes?: () => number;
-    runPromptJob?: () => Promise<{ result: unknown }>;
+    runPromptJob?: () => Promise<{ result: unknown; costUsd?: number }>;
+    runActorTurn?: () => Promise<{ result: unknown; costUsd?: number }>;
     breakerPolicy?: ConstructorParameters<typeof DaemonFactoryEngine>[0]["breakerPolicy"];
+    isClosing?: () => boolean;
   } = {}) {
     const dir = makeTempDir("pf-factory-engine-events-");
     const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
@@ -2193,8 +2198,9 @@ describe("DaemonFactoryEngine factory events", () => {
       disableTimers: true,
       ...(opts.breakerPolicy ? { breakerPolicy: opts.breakerPolicy } : {}),
       ...(opts.maxRssBytes ? { maxRssBytes: opts.maxRssBytes, measureRssBytes: opts.measureRssBytes! } : {}),
+      ...(opts.isClosing ? { isClosing: opts.isClosing } : {}),
       runPromptJob: opts.runPromptJob ?? (async () => ({ result: { ok: true } })),
-      runActorTurn: async () => ({ result: { ok: true } }),
+      runActorTurn: opts.runActorTurn ?? (async () => ({ result: { ok: true } })),
     });
     engine.start();
     cleanups.push(() => engine.stop());
@@ -2407,5 +2413,229 @@ describe("DaemonFactoryEngine factory events", () => {
     expect(engine.getJob(job.id)?.status).toBe("Completed");
     expect(engine.getJobCheckpoint(job.id)).toBeUndefined();
     expect(engine.emitExternalEvent({ topic: "factory.custom.x", payload: { big: 1n as unknown as number } })).toBeDefined();
+  });
+
+  it("attributes actor_turn events to executing actor, propagates tell/ask/retry origin & hops, and enforces max hop", async () => {
+    const { dir, store, engine } = await setup();
+    const sender = engine.upsertActor({
+      name: "sender",
+      cwd: dir,
+      definition: { instructions: "s", topics: [] },
+    });
+    const target = engine.upsertActor({
+      name: "target",
+      cwd: dir,
+      definition: { instructions: "t", topics: ["factory.actor_turn.*"] },
+    });
+
+    // Trigger target via tellActor with sender origin + hopDepth 1: completion must attribute origin to target,
+    // carry hopDepth 1, and NOT re-trigger target on its own actor_turn completion.
+    const { job: toldJob } = engine.tellActor(target.id, "ping", { n: 1 }, dir, {
+      originActorId: sender.id,
+      hopDepth: 1,
+    });
+    expect(toldJob.payload.originActorId).toBe(sender.id);
+    expect(toldJob.payload.hopDepth).toBe(1);
+    await engine.stepOnce();
+
+    const turnEvents = engine.listEvents({ topic: "factory.actor_turn.completed" });
+    expect(turnEvents).toHaveLength(1);
+    expect(turnEvents[0]?.originActorId).toBe(target.id);
+    expect(turnEvents[0]?.hopDepth).toBe(1);
+    expect(actorJobs(engine, target.id)).toHaveLength(1);
+
+    // askActor also propagates originActorId and hopDepth.
+    const asked = await (async () => {
+      const p = engine.askActor(sender.id, "ask-ping", undefined, 5_000, dir, {
+        originActorId: target.id,
+        hopDepth: 2,
+      });
+      await engine.stepOnce();
+      return p;
+    })();
+    expect(asked.job.payload.originActorId).toBe(target.id);
+    expect(asked.job.payload.hopDepth).toBe(2);
+
+    // Drain any pending actor_turn queued by askActor before seeding the DAG retry chain.
+    await engine.stepOnce();
+
+    // retryJobWithDag stamps originActorId and Math.max(prevHop, callerHop) onto root + cascaded descendants.
+    const root = engine.enqueueJob({ prompt: "root", cwd: dir, maxAttempts: 1, payload: { hopDepth: 1 } });
+    const child = engine.enqueueJob({ prompt: "child", cwd: dir, dependsOn: [root.id] });
+    const claimed1 = store.claimNextDueJobs(10, 1_700_000_000_050);
+    expect(claimed1.some((j) => j.id === root.id)).toBe(true);
+    store.markJobRunning(root.id, "job-root");
+    store.failJobWithDag(root.id, "boom", () => 0, 1_700_000_000_100);
+    expect(engine.getJob(child.id)?.status).toBe("DeadLetter");
+
+    const retried = engine.retryJob(root.id, { cascade: true, originActorId: sender.id, hopDepth: 2 });
+    expect(retried.payload.originActorId).toBe(sender.id);
+    expect(retried.payload.hopDepth).toBe(2);
+    expect(retried.retriedDescendants).toEqual([child.id]);
+    expect(engine.getJob(child.id)?.payload.originActorId).toBe(sender.id);
+    expect(engine.getJob(child.id)?.payload.hopDepth).toBe(2);
+
+    // Retrying with a lower hopDepth (0) never downgrades an existing higher hopDepth (2).
+    const claimed2 = store.claimNextDueJobs(10, 1_700_000_000_150);
+    expect(claimed2.some((j) => j.id === root.id)).toBe(true);
+    store.markJobRunning(root.id, "job-root-2");
+    store.failJobWithDag(root.id, "boom2", () => 0, 1_700_000_000_200);
+    const nonDowngraded = engine.retryJob(root.id, { cascade: true, originActorId: target.id, hopDepth: 0 });
+    expect(nonDowngraded.payload.originActorId).toBe(target.id);
+    expect(nonDowngraded.payload.hopDepth).toBe(2);
+    expect(engine.getJob(child.id)?.payload.hopDepth).toBe(2);
+  });
+
+  it("skips failure cascading, breaker mutation, and error status during closing shutdown and requeues cleanly", async () => {
+    let closing = false;
+    let releasePrompt: (() => void) | undefined;
+    const { dir, store, engine } = await setup({
+      isClosing: () => closing,
+      breakerPolicy: { maxConsecutiveFailures: 1, maxWindowSpendUsd: 0, maxTriggersPerWindow: 0, cooldownMs: 10_000 },
+      runPromptJob: () =>
+        new Promise((_resolve, reject) => {
+          releasePrompt = () => reject(Object.assign(new Error("shutdown"), { costUsd: 1.5 }));
+        }),
+    });
+    const actor = engine.upsertActor({
+      name: "shutdown-actor",
+      cwd: dir,
+      definition: { instructions: "x", topics: ["factory.job.*"] },
+    });
+    const j1 = engine.enqueueJob({ prompt: "inflight", cwd: dir, maxAttempts: 1 });
+    const j2 = engine.enqueueJob({ prompt: "dep", cwd: dir, dependsOn: [j1.id] });
+    const stepping = engine.stepOnce();
+    await vi.waitFor(() => expect(engine.getJob(j1.id)?.status).toBe("Running"));
+    store.updateJobCheckpoint(j1.id, {
+      version: 1,
+      resumable: false,
+      attempt: 0,
+      stage: "initial_turn_done",
+      conversationId: `job:${j1.id}`,
+      updatedAt: 10,
+    });
+
+    closing = true;
+    const stopping = engine.stop();
+    releasePrompt?.();
+    await Promise.all([stopping, stepping]);
+
+    expect(engine.getJob(j1.id)?.status).toBe("Running");
+    expect(engine.getJob(j2.id)?.status).toBe("WaitingDeps");
+    expect(engine.listBreakers()).toEqual([]);
+    expect(engine.listEvents({ topic: "factory.job.*" })).toEqual([]);
+    expect(engine.getActor(actor.id)?.status).toBe("idle");
+
+    const { requeued } = store.requeueInflightForShutdown(20);
+    expect(requeued).toBe(1);
+    const restored = store.getJob(j1.id);
+    expect(restored?.status).toBe("Queued");
+    expect(restored?.attempts).toBe(0);
+    expect(restored?.error).toBeUndefined();
+    expect(restored?.checkpoint?.resumable).toBe(true);
+    expect(restored?.checkpoint?.recoveredAt).toBe(20);
+  });
+
+  it("emits onDecisionChanged from DaemonShard once per raise and clears listeners on close", async () => {
+    const root = makeTempDir("pf-shard-decision-");
+    const repoDir = path.join(root, "repo");
+    const meshRoot = path.join(repoDir, ".pi", "fabric", "mesh");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: false, input: ["text"] }],
+      tokensPerSecond: 10_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      () => fauxAssistantMessage([fauxToolCall("raise_remote_decision", {})], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage("raised"),
+    ]);
+    const seen: Array<{ change: string; id: string; cwd: string; meshRoot: string }> = [];
+
+    const shard = await DaemonShard.open({
+      shardId: 0,
+      dbPath: path.join(root, "shard.sqlite"),
+      agentDir: path.join(root, "agent"),
+      defaultCwd: repoDir,
+      models,
+      listModels: () => [],
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+      loadPiExtensions: false,
+      piExtensionFactories: [
+        {
+          name: "inline-decision-factory",
+          factory: (pi) => {
+            pi.registerTool({
+              name: "raise_remote_decision",
+              label: "Raise Remote Decision",
+              description: "Raises a decision via pi.events",
+              parameters: { type: "object", properties: {} } as never,
+              execute: async (_id, _params, _signal, _onUpdate, ctx) => {
+                let raisedId = "";
+                const ac = new AbortController();
+                pi.events.emit(FABRIC_DECISION_REQUEST_EVENT, {
+                  context: ctx,
+                  question: { title: "Confirm remote", input: "text" },
+                  signal: ac.signal,
+                  onRaised: (id: string) => {
+                    raisedId = id;
+                    ac.abort();
+                  },
+                  respond: () => {},
+                });
+                await vi.waitFor(() => expect(raisedId).toBeTruthy());
+                return { content: [{ type: "text", text: raisedId }], details: {} };
+              },
+            });
+          },
+        },
+      ],
+      bridge: {
+        spawnAgent: async () => {
+          throw new Error("unused");
+        },
+        waitAgent: async () => {
+          throw new Error("unused");
+        },
+        listAgents: async () => [],
+        steerAgent: async () => {},
+        followUpAgent: async () => {},
+        stopAgent: async () => {},
+        onConversationUpdated: () => {},
+        onApprovalRequested: () => {},
+        onUiEffect: () => {},
+        requestUiPrompt: async () => ({ cancelled: true }),
+        onSubmissionSettled: () => {},
+        onDecisionChanged: (info) => {
+          seen.push({ change: info.change, id: info.record.id, cwd: info.cwd, meshRoot: info.meshRoot });
+        },
+      },
+    });
+    cleanups.push(() => shard.close());
+
+    await shard.createConversation({
+      id: "conv-decision",
+      kind: "session",
+      name: "conv-decision",
+      cwd: repoDir,
+      meshRoot,
+      fullCodeMode: false,
+      tools: ["raise_remote_decision"],
+    });
+    await shard.submit({ conversationId: "conv-decision", content: "raise decision" });
+    await vi.waitFor(() => expect(seen.some((e) => e.change === "raised")).toBe(true));
+    expect(seen[0]).toMatchObject({ change: "raised", cwd: repoDir, meshRoot });
+
+    const countBeforeClose = seen.length;
+    await shard.close();
+    const afterCloseStore = new DecisionStore(new MeshStore(meshRoot, 256 * 1024, 1_000), {
+      id: "agent-after",
+      name: "agent-after",
+      kind: "agent",
+    });
+    await afterCloseStore.raise({ kind: "question", title: "After close", input: "text" });
+    expect(seen.length).toBe(countBeforeClose);
   });
 });

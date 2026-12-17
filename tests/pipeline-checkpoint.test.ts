@@ -58,6 +58,24 @@ describe("pipeline checkpoint helpers", () => {
     ["conversation missing", base(), { worktreeExists: true, conversationId: undefined }, false],
     ["worktree missing", base(), { worktreeExists: false, conversationId: "conv-1" }, false],
     [
+      "merged with cleanedUp: true allows resume without worktree",
+      base({
+        stage: "merged",
+        merge: { merged: true, branch: "feat", targetBranch: "main", strategy: "merge", cleanedUp: true },
+      }),
+      { worktreeExists: false, conversationId: "conv-1" },
+      true,
+    ],
+    [
+      "merged without cleanedUp still requires worktree",
+      base({
+        stage: "merged",
+        merge: { merged: true, branch: "feat", targetBranch: "main", strategy: "merge", cleanedUp: false },
+      }),
+      { worktreeExists: false, conversationId: "conv-1" },
+      false,
+    ],
+    [
       "unknown stage",
       base({ stage: "nope" as CodingPipelineCheckpointStage }),
       { worktreeExists: true, conversationId: "conv-1" },

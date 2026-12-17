@@ -111,7 +111,15 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       factoryEnqueueJob: (params) => callBridge("factoryEnqueueJob", params),
       factoryGetJob: (id) => callBridge("factoryGetJob", { id }),
       factoryListJobs: (filter) => callBridge("factoryListJobs", filter),
-      factoryRetryJob: (id, options) => callBridge("factoryRetryJob", { id, ...(options?.cascade ? { cascade: true } : {}) }),
+      factoryRetryJob: (id, options) =>
+        callBridge("factoryRetryJob", {
+          id,
+          ...(options?.cascade ? { cascade: true } : {}),
+          ...(options?.callerConversationId ? { callerConversationId: options.callerConversationId } : {}),
+          ...(options?.callerActorId ? { callerActorId: options.callerActorId } : {}),
+          ...(options?.originActorId ? { originActorId: options.originActorId } : {}),
+          ...(options?.hopDepth !== undefined ? { hopDepth: options.hopDepth } : {}),
+        }),
       factoryCancelJob: (id) => callBridge("factoryCancelJob", { id }),
       factoryDiffJob: (id, options) => callBridge("factoryDiffJob", { id, ...(options ?? {}) }),
       factoryMergeJob: (id, options) => callBridge("factoryMergeJob", { id, ...(options ?? {}) }),
@@ -121,10 +129,24 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       factoryUpsertActor: (params) => callBridge("factoryUpsertActor", params),
       factoryListActors: (cwd) => callBridge("factoryListActors", { cwd }),
       factoryDeleteActor: (idOrName, cwd) => callBridge("factoryDeleteActor", { idOrName, cwd }),
-      factoryAskActor: (idOrName, message, data, timeoutMs, cwd) =>
-        callBridge("factoryAskActor", { idOrName, message, data, timeoutMs, cwd }),
-      factoryTellActor: (idOrName, message, data, cwd) =>
-        callBridge("factoryTellActor", { idOrName, message, data, cwd }),
+      factoryAskActor: (idOrName, message, data, timeoutMs, cwd, originContext) =>
+        callBridge("factoryAskActor", {
+          idOrName,
+          message,
+          data,
+          timeoutMs,
+          cwd,
+          ...(originContext ? { originContext } : {}),
+        }),
+      factoryTellActor: (idOrName, message, data, cwd, originContext) =>
+        callBridge("factoryTellActor", {
+          idOrName,
+          message,
+          data,
+          cwd,
+          ...(originContext ? { originContext } : {}),
+        }),
+      onDecisionChanged: (info) => send({ type: "event", event: { kind: "decision_changed", ...info } }),
       onConversationUpdated: (summary) => send({ type: "event", event: { kind: "conversation_updated", summary } }),
       onApprovalRequested: (approval) => send({ type: "event", event: { kind: "approval_requested", approval } }),
       onUiEffect: (conversationId, effect) => send({ type: "event", event: { kind: "ui_effect", conversationId, effect } }),

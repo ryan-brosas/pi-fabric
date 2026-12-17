@@ -1020,7 +1020,7 @@ export class DaemonFactoryStore {
 
   retryJobWithDag(
     id: string,
-    options: { cascade?: boolean } = {},
+    options: { cascade?: boolean; originActorId?: string; hopDepth?: number } = {},
     now = Date.now(),
   ): { job: DaemonFactoryJob; retriedDescendants: DaemonFactoryJob[] } {
     return this.#transaction(() => {
@@ -1047,10 +1047,33 @@ export class DaemonFactoryStore {
         }
         nextStatus = decision.action === "PromoteQueued" ? "Queued" : "WaitingDeps";
       }
+      const callerOrigin =
+        typeof options.originActorId === "string" && options.originActorId.trim()
+          ? options.originActorId.trim()
+          : undefined;
+      const hasCallerHop = typeof options.hopDepth === "number" && Number.isFinite(options.hopDepth);
+      const callerHop = hasCallerHop && options.hopDepth! > 0 ? Math.trunc(options.hopDepth!) : 0;
+      const hasRetryContext = callerOrigin !== undefined || hasCallerHop;
+      const stampRetryPayload = (target: DaemonFactoryJob): string | null => {
+        if (!hasRetryContext) return null;
+        const prevHop =
+          typeof target.payload.hopDepth === "number" &&
+          Number.isFinite(target.payload.hopDepth) &&
+          target.payload.hopDepth > 0
+            ? Math.trunc(target.payload.hopDepth)
+            : 0;
+        const nextHop = Math.max(prevHop, callerHop);
+        const nextPayload: Record<string, unknown> = {
+          ...target.payload,
+          ...(callerOrigin ? { originActorId: callerOrigin } : {}),
+          ...(nextHop > 0 || hasCallerHop ? { hopDepth: nextHop } : {}),
+        };
+        return JSON.stringify(nextPayload);
+      };
       const resetStmt = this.#db.prepare(
-        "UPDATE factory_jobs SET status = ?, attempts = 0, error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL, next_run_at = ?, updated_at = ?, checkpoint_json = NULL WHERE id = ?",
+        "UPDATE factory_jobs SET status = ?, attempts = 0, error = NULL, result_json = NULL, started_at = NULL, finished_at = NULL, next_run_at = ?, updated_at = ?, checkpoint_json = NULL, payload_json = COALESCE(?, payload_json) WHERE id = ?",
       );
-      resetStmt.run(nextStatus, now, now, id);
+      resetStmt.run(nextStatus, now, now, stampRetryPayload(job), id);
       const retriedRoot = this.getJob(id)!;
       const retriedDescendants: DaemonFactoryJob[] = [];
 
@@ -1073,7 +1096,7 @@ export class DaemonFactoryStore {
           if (!decision.requeue) continue;
           const childNextStatus: DaemonFactoryJobStatus =
             decision.action === "RequeueQueued" ? "Queued" : "WaitingDeps";
-          resetStmt.run(childNextStatus, now, now, childId);
+          resetStmt.run(childNextStatus, now, now, stampRetryPayload(child), childId);
           const updatedChild = this.getJob(childId);
           if (updatedChild) retriedDescendants.push(updatedChild);
         }
@@ -1148,6 +1171,31 @@ export class DaemonFactoryStore {
         .run(now, now, id);
       const dag = this.#resolveDagDependentsInTx(id, false, now);
       return { job: this.getJob(id)!, dag };
+    });
+  }
+
+  /**
+   * Requeues in-flight Claimed/Running jobs back to Queued on graceful daemon shutdown
+   * without advancing attempts (preserving maxAttempts: 1 jobs), cascading DAG dependents,
+   * touching circuit breakers, or counting partial cost_usd; marks any checkpoint resumable.
+   */
+  requeueInflightForShutdown(now = Date.now()): { requeued: number } {
+    return this.#transaction(() => {
+      const inflight = this.#db
+        .prepare("SELECT id, checkpoint_json FROM factory_jobs WHERE status IN ('Claimed', 'Running')")
+        .all() as unknown as Array<{ id: string; checkpoint_json: string | null }>;
+      let requeued = 0;
+      const updateJobStmt = this.#db.prepare(
+        "UPDATE factory_jobs SET status = 'Queued', started_at = NULL, error = NULL, next_run_at = ?, updated_at = ?, checkpoint_json = COALESCE(?, checkpoint_json) WHERE id = ? AND status IN ('Claimed', 'Running')",
+      );
+      for (const row of inflight) {
+        const checkpoint = row.checkpoint_json ? checkpointFromJson(row.checkpoint_json)?.checkpoint : undefined;
+        const nextCpJson = checkpoint
+          ? JSON.stringify({ ...checkpoint, resumable: true, recoveredAt: now })
+          : null;
+        requeued += Number(updateJobStmt.run(now, now, nextCpJson, row.id).changes ?? 0);
+      }
+      return { requeued };
     });
   }
 
