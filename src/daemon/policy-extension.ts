@@ -16,6 +16,7 @@ import {
 import { writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard.js";
 import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
+import { formatDaemonObservationsSection } from "./memory-bridge.js";
 import { stepDaemonApproval } from "../verified/daemon.js";
 import type { DaemonBashSandboxMode, DaemonConversationKind, DaemonPendingApproval } from "./protocol.js";
 import type { DaemonWorkspaceCache } from "./repo-index.js";
@@ -316,6 +317,8 @@ const readFabricMetaCoalesced = <CId>(
 export interface PolicyExtensionCallbacks {
   onApprovalRequested?: (approval: DaemonPendingApproval) => void;
   workspaceCache?: DaemonWorkspaceCache;
+  /** Agent directory holding global observations; enables the `observations` prompt section. */
+  agentDir?: string;
 }
 
 /**
@@ -365,6 +368,23 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
         const files = loadProjectContextFiles(cwd, meta.projectRoot);
         if (files.length === 0) return undefined;
         return files.map((file) => `## ${file.path}\n\n${file.content}`).join("\n\n");
+      }),
+      section("observations", async (input, context) => {
+        if (!callbacks.agentDir) return undefined;
+        const meta = await readFabricMetaCoalesced(
+          inFlightMetaSnapshots,
+          (doc, id, ctx) => input.read.snapshot(doc, id, ctx),
+          input.conversationId,
+          context as never,
+        );
+        if (!meta || meta.projectContext === false) return undefined;
+        const cwd = meta.projectRoot ?? meta.cwd;
+        if (!cwd) return undefined;
+        return formatDaemonObservationsSection({
+          agentDir: callbacks.agentDir,
+          cwd: meta.cwd,
+          ...(meta.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+        });
       }),
       section("skills", async (input, context) => {
         const meta = await readFabricMetaCoalesced(

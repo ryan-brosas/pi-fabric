@@ -73,6 +73,7 @@ export interface CodingPipelineDefaults {
   protectTests?: VerifyOraclePolicy;
   protectedTestPatterns?: string[];
   verifyAfterMerge?: boolean;
+  autoRebase?: boolean;
 }
 
 const verifySandboxRank = (mode: VerifySandboxMode | undefined): number => {
@@ -258,6 +259,7 @@ export function normalizeAutoMergeConfig(
       ...(defaults.strategy ? { strategy: defaults.strategy } : {}),
       parkOnDirtyParent: defaults.parkOnDirtyParent ?? true,
       verifyAfterMerge: defaults.verifyAfterMerge ?? true,
+      autoRebase: defaults.autoRebase ?? true,
     };
   }
   if (typeof input === "object" && input !== null) {
@@ -271,6 +273,7 @@ export function normalizeAutoMergeConfig(
       parkOnDirtyParent: input.parkOnDirtyParent ?? defaults.parkOnDirtyParent ?? true,
       ...(input.commitMessage !== undefined ? { commitMessage: input.commitMessage } : {}),
       verifyAfterMerge,
+      autoRebase: input.autoRebase ?? defaults.autoRebase ?? true,
     };
   }
   throw new Error("Invalid autoMerge configuration");
@@ -296,10 +299,158 @@ export async function runVerifyCommand(
   });
 }
 
+const MAX_DIAGNOSTIC_CHARS = 240;
+const DEFAULT_MAX_DIAGNOSTICS = 12;
+const MAX_DIAGNOSTICS_SECTION_CHARS = 1_400;
+const MAX_CHANGED_FILES_SECTION_CHARS = 360;
+const MAX_CHANGED_FILES_LISTED = 12;
+// eslint-disable-next-line no-control-regex
+const ANSI_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+const TSC_PAREN_RE = /^(\S[^()]*?)\((\d+),(\d+)\):\s*error\s+(.+)$/;
+const LOCATED_ERROR_RE =
+  /^([^\s:()][^\s:()]*\.[A-Za-z0-9]+):(\d+)(?::(\d+))?\s*[:-]\s*(?:fatal\s+)?error\b[:\s]*(.*)$/i;
+const GO_LINE_RE = /^(\.{0,2}\/?[^\s:()]+\.go):(\d+)(?::(\d+))?:\s+(\S.*)$/;
+const RUST_HEAD_RE = /^(error(?:\[E\d+\])?):\s+(\S.*)$/;
+const RUST_ARROW_RE = /^-->\s+(\S+?:\d+(?::\d+)?)\s*$/;
+const PYTEST_FAILED_RE = /^(FAILED|ERROR)\s+(\S+)(?:\s+-\s+(.*))?$/;
+const PYTEST_LINE_RE = /^(\S+\.py):(\d+):\s+(\S.*)$/;
+const JS_FAIL_RE = /^(?:FAIL|×|✗|✕)\s+(\S.*)$/;
+const JEST_BULLET_RE = /^●\s+(?!Console\b)(\S.*)$/;
+const JS_LOCATION_RE = /^❯\s+(\S+\.[A-Za-z0-9]+:\d+(?::\d+)?)\s*$/;
+const JS_ERROR_RE = /^((?:Assertion|Type|Reference|Syntax|Range)?Error):\s+(\S.*)$/;
+
+const capDiagnostic = (text: string): string => {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return collapsed.length > MAX_DIAGNOSTIC_CHARS
+    ? `${collapsed.slice(0, MAX_DIAGNOSTIC_CHARS - 1)}…`
+    : collapsed;
+};
+
+const diagnosticKey = (diagnostic: string): string =>
+  diagnostic.replace(/:\d+(?::\d+)?(?=[:\s]|$)/g, "").toLowerCase();
+
+/**
+ * Extract high-signal diagnostics (file:line errors and failing test names) from
+ * verify output of tsc, vitest/jest, rustc, go, pytest, or generic `path:line: error` tools.
+ * Located diagnostics rank before failing-test and bare error lines; each is length-capped
+ * and duplicates collapse.
+ */
+export function extractVerifyDiagnostics(
+  output: string,
+  maxItems = DEFAULT_MAX_DIAGNOSTICS,
+): string[] {
+  const limit = Number.isFinite(maxItems) ? Math.max(0, Math.floor(maxItems)) : DEFAULT_MAX_DIAGNOSTICS;
+  if (limit === 0 || !output) return [];
+  const located: string[] = [];
+  const summary: string[] = [];
+  const seen = new Set<string>();
+  const push = (bucket: string[], text: string): void => {
+    const capped = capDiagnostic(text);
+    if (!capped || seen.has(capped)) return;
+    seen.add(capped);
+    bucket.push(capped);
+  };
+
+  let pendingRust: string | undefined;
+  for (const rawLine of output.replace(ANSI_PATTERN, "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (pendingRust) {
+      const arrow = RUST_ARROW_RE.exec(line);
+      if (arrow) {
+        push(located, `${arrow[1]}: ${pendingRust}`);
+        pendingRust = undefined;
+        continue;
+      }
+    }
+    const rust = RUST_HEAD_RE.exec(line);
+    if (rust && !/^aborting due to|^could not compile/.test(rust[2]!)) {
+      pendingRust = `${rust[1]}: ${rust[2]}`;
+      continue;
+    }
+
+    const tscParen = TSC_PAREN_RE.exec(line);
+    if (tscParen) {
+      push(located, `${tscParen[1]}:${tscParen[2]}:${tscParen[3]}: error ${tscParen[4]}`);
+      continue;
+    }
+    const pyFailed = PYTEST_FAILED_RE.exec(line);
+    if (pyFailed) {
+      push(summary, `${pyFailed[1]} ${pyFailed[2]}${pyFailed[3] ? ` - ${pyFailed[3]}` : ""}`);
+      continue;
+    }
+    const pyLine = PYTEST_LINE_RE.exec(line);
+    if (pyLine && /(?:Error|Exception|Failed|Exit)\b/.test(pyLine[3]!)) {
+      push(located, `${pyLine[1]}:${pyLine[2]}: ${pyLine[3]}`);
+      continue;
+    }
+    const located1 = LOCATED_ERROR_RE.exec(line);
+    if (located1) {
+      const loc = `${located1[1]}:${located1[2]}${located1[3] ? `:${located1[3]}` : ""}`;
+      push(located, `${loc}: error${located1[4] ? ` ${located1[4]}` : ""}`);
+      continue;
+    }
+    const go = GO_LINE_RE.exec(line);
+    if (go) {
+      const loc = `${go[1]}:${go[2]}${go[3] ? `:${go[3]}` : ""}`;
+      push(located, `${loc}: ${go[4]}`);
+      continue;
+    }
+    const jsLoc = JS_LOCATION_RE.exec(line);
+    if (jsLoc) {
+      push(located, jsLoc[1]!);
+      continue;
+    }
+    if (/^--- FAIL:\s+\S+/.test(line)) {
+      push(summary, line);
+      continue;
+    }
+    const jsFail = JS_FAIL_RE.exec(line);
+    if (jsFail) {
+      push(summary, `FAIL ${jsFail[1]}`);
+      continue;
+    }
+    const jest = JEST_BULLET_RE.exec(line);
+    if (jest) {
+      push(summary, `FAIL ${jest[1]}`);
+      continue;
+    }
+    const jsErr = JS_ERROR_RE.exec(line);
+    if (jsErr) {
+      push(summary, `${jsErr[1]}: ${jsErr[2]}`);
+    }
+  }
+  return [...located, ...summary].slice(0, limit);
+}
+
+export interface VerifyRepairPromptOptions {
+  /** Diagnostics from the prior failed round; matches are flagged as repeated. */
+  previousDiagnostics?: readonly string[];
+  /** Files the agent has changed so far, to focus the repair. */
+  changedFiles?: readonly string[];
+}
+
+const boundedSection = (title: string, items: readonly string[], maxChars: number): string => {
+  const lines: string[] = [];
+  let used = title.length;
+  for (const item of items) {
+    if (used + item.length + 1 > maxChars) {
+      lines.push(`- (+${items.length - lines.length} more)`);
+      break;
+    }
+    lines.push(`- ${item}`);
+    used += item.length + 3;
+  }
+  return `${title}\n${lines.join("\n")}`;
+};
+
 export function formatVerifyRepairPrompt(
   attempt: CodingPipelineVerifyAttempt,
   round: number,
   maxFixRounds: number,
+  options: VerifyRepairPromptOptions = {},
 ): string {
   const tamperedList = attempt.tamperedFiles?.length
     ? attempt.tamperedFiles.join(", ")
@@ -312,13 +463,63 @@ export function formatVerifyRepairPrompt(
     `Command: ${attempt.command}`,
     `Exit code: ${attempt.exitCode}${attempt.timedOut ? " (timed out)" : ""}`,
   ].join("\n");
-  const tailBudget = Math.max(200, MAX_REPAIR_PROMPT_CHARS - header.length - 32);
+
+  const sections: string[] = [];
+  const diagnostics = attempt.diagnostics ?? extractVerifyDiagnostics(attempt.outputTail);
+  if (diagnostics.length > 0) {
+    const previous = new Set((options.previousDiagnostics ?? []).map(diagnosticKey));
+    let repeated = 0;
+    const items = diagnostics.map((diagnostic) => {
+      if (!previous.has(diagnosticKey(diagnostic))) return diagnostic;
+      repeated += 1;
+      return `${diagnostic} [REPEATED: still failing after the previous fix]`;
+    });
+    const title =
+      repeated > 0
+        ? `Diagnostics (${diagnostics.length}, ${repeated} repeated from the previous round - change your approach for those):`
+        : `Diagnostics (${diagnostics.length}):`;
+    sections.push(boundedSection(title, items, MAX_DIAGNOSTICS_SECTION_CHARS));
+  }
+  const changedFiles = [...new Set(options.changedFiles ?? [])].filter(Boolean);
+  if (changedFiles.length > 0) {
+    const listed = changedFiles.slice(0, MAX_CHANGED_FILES_LISTED);
+    let text = listed.join(", ");
+    if (text.length > MAX_CHANGED_FILES_SECTION_CHARS) {
+      text = `${text.slice(0, MAX_CHANGED_FILES_SECTION_CHARS - 1)}…`;
+    } else if (changedFiles.length > listed.length) {
+      text += `, (+${changedFiles.length - listed.length} more)`;
+    }
+    sections.push(`Files you changed so far: ${text}`);
+  }
+
+  const head = sections.length > 0 ? `${header}\n\n${sections.join("\n\n")}` : header;
+  const tailBudget = Math.max(200, MAX_REPAIR_PROMPT_CHARS - head.length - 32);
   const tail =
     attempt.outputTail.length <= tailBudget
       ? attempt.outputTail
       : `...\n${attempt.outputTail.slice(-(tailBudget - 4))}`;
-  const full = `${header}\n\nOutput tail:\n${tail || "(no output)"}`;
+  const full = `${head}\n\nOutput tail:\n${tail || "(no output)"}`;
   return full.length <= MAX_REPAIR_PROMPT_CHARS ? full : full.slice(0, MAX_REPAIR_PROMPT_CHARS);
+}
+
+/** Best-effort list of files modified in the working tree; empty outside git or on failure. */
+async function listChangedFiles(cwd: string): Promise<string[]> {
+  try {
+    const { stdout } = await execFileAsync("git", ["status", "--porcelain"], {
+      cwd,
+      encoding: "utf8",
+      timeout: 5_000,
+      maxBuffer: 1024 * 1024,
+    });
+    return stdout
+      .split(/\r?\n/)
+      .filter((line) => line.length > 3)
+      .map((line) => line.slice(3).split(" -> ").pop()!.trim().replace(/^"|"$/g, ""))
+      .filter(Boolean)
+      .slice(0, 50);
+  } catch {
+    return [];
+  }
 }
 
 export async function runVerifyFixLoop(params: {
@@ -395,6 +596,10 @@ export async function runVerifyFixLoop(params: {
       }
     }
 
+    if (!attempt.passed) {
+      const diagnostics = extractVerifyDiagnostics(attempt.outputTail);
+      if (diagnostics.length > 0) attempt.diagnostics = diagnostics;
+    }
     attempts.push(attempt);
     onAttempt?.(attempt);
 
@@ -418,7 +623,12 @@ export async function runVerifyFixLoop(params: {
         state = outcome.next;
         break;
       }
-      const prompt = formatVerifyRepairPrompt(attempt, state.fixRounds, maxFixRounds);
+      const previousDiagnostics = attempts.length > 1 ? attempts[attempts.length - 2]?.diagnostics : undefined;
+      const changedFiles = await listChangedFiles(cwd);
+      const prompt = formatVerifyRepairPrompt(attempt, state.fixRounds, maxFixRounds, {
+        ...(previousDiagnostics ? { previousDiagnostics } : {}),
+        ...(changedFiles.length > 0 ? { changedFiles } : {}),
+      });
       let fixed = false;
       try {
         fixed = await requestFix(prompt, attempt, state.fixRounds);
@@ -455,7 +665,7 @@ export async function recordPipelineObservations(params: {
   sessionId?: string;
 }): Promise<void> {
   try {
-    const { recordAutoObservation } = await import("../memory/observations.js");
+    const { MAX_OBSERVATION_CHARS, recordAutoObservation } = await import("../memory/observations.js");
     const agentDir = params.agentDir ?? resolveAgentDir();
     const verify = params.pipeline.verify;
     if (verify?.passed && verify.fixRoundsUsed > 0) {
@@ -488,6 +698,35 @@ export async function recordPipelineObservations(params: {
         scope: "project",
         content: `Oracle tamper guard rejected verification for "${verify.command}" due to protected test changes (${tamperedFiles.slice(0, 8).join(", ") || "protected test files"}). Fix source code instead of altering tests.`,
         tags: ["pipeline", "oracle-tamper"],
+        ...(params.sessionId ? { sourceSessionId: params.sessionId } : {}),
+      });
+    }
+    if (verify && !verify.passed && !oracleTampered && verify.attempts.length > 0) {
+      const lastFail = [...verify.attempts].reverse().find((attempt) => !attempt.passed);
+      const diagnostics =
+        lastFail?.diagnostics ?? extractVerifyDiagnostics(lastFail?.outputTail ?? "");
+      const lead = `Verify command "${verify.command}" failed (exit ${lastFail?.exitCode ?? 1}) after ${verify.fixRoundsUsed} repair round(s).`;
+      const parts: string[] = [];
+      let used = lead.length + " Top diagnostics: ".length;
+      for (const diagnostic of diagnostics) {
+        if (used + diagnostic.length + 2 > MAX_OBSERVATION_CHARS) break;
+        parts.push(diagnostic);
+        used += diagnostic.length + 2;
+      }
+      const snippet = lastFail?.outputTail.trim().slice(-240);
+      const detail =
+        parts.length > 0
+          ? ` Top diagnostics: ${parts.join("; ")}`
+          : snippet
+            ? ` Last output: ${snippet}`
+            : "";
+      recordAutoObservation({
+        agentDir,
+        cwd: params.cwd,
+        kind: "fact",
+        scope: "project",
+        content: `${lead}${detail}`.slice(0, MAX_OBSERVATION_CHARS),
+        tags: ["pipeline", "verify-failed"],
         ...(params.sessionId ? { sourceSessionId: params.sessionId } : {}),
       });
     }
