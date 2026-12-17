@@ -12,3 +12,4 @@ export declare const daemonFactoryJobStep: Machine;
 export declare const daemonVerifyGateStep: Machine;
 export declare const daemonMergeQueueDecision: Machine;
 export declare const daemonCircuitBreakerDecision: Machine;
+export declare const daemonFactoryDagStep: Machine;

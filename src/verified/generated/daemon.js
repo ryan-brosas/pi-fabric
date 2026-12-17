@@ -244,3 +244,38 @@ function step(params, state, input) {
 }
 return { init, step };
 })();
+
+export const daemonFactoryDagStep = /* @__PURE__ */ (() => {
+// Generated from the machine daemon factory dag dependency resolution. step consumes its state: keep the one it returns (fork to branch).
+function init(params) {
+  const env = {}, s = {};
+  return {scalars: {"phase": 0, "pendingDeps": 0, "action": 0}, maps: {}};
+}
+function step(params, state, input) {
+  const env = {"event": $n(input["event"], "input event"), "onFailure": $n(input["onFailure"], "input onFailure"), "hasFailedDep": $n(input["hasFailedDep"], "input hasFailedDep")}, s = state.scalars, dft = {...state.defaults}, maps = state.maps;
+  const flag0 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && ((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2))));
+  const flag1 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && ((!((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2)))) && (s["pendingDeps"] === 0)));
+  const flag2 = ((env["event"] === 0) && (0 <= 0) && (s["phase"] === 0) && ((!((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2)))) && (0 < s["pendingDeps"])));
+  const flag3 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 0) && ((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2))));
+  const flag4 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 0) && ((!((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2)))) && (1 < s["pendingDeps"])));
+  const flag5 = ((env["event"] === 1) && (0 <= 0) && (s["phase"] === 0) && ((!((env["hasFailedDep"] === 1) && (!(env["onFailure"] === 2)))) && (s["pendingDeps"] <= 1)));
+  const flag6 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 0) && (!(env["onFailure"] === 2)));
+  const flag7 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 0) && ((env["onFailure"] === 2) && (1 < s["pendingDeps"])));
+  const flag8 = ((env["event"] === 2) && (0 <= 0) && (s["phase"] === 0) && ((env["onFailure"] === 2) && (s["pendingDeps"] <= 1)));
+  const flag9 = ((env["event"] === 3) && (0 <= 0) && (s["phase"] === 0));
+  const flag10 = flag0;
+  const flag11 = (flag1 && (!flag0));
+  const flag12 = (flag2 && (!flag0) && (!flag1));
+  const flag13 = flag3;
+  const flag14 = (flag4 && (!flag3));
+  const flag15 = (flag5 && (!flag3) && (!flag4));
+  const flag16 = flag6;
+  const flag17 = (flag7 && (!flag6));
+  const flag18 = (flag8 && (!flag6) && (!flag7));
+  const flag19 = flag9;
+  if (!((env["event"] < 4) && (env["onFailure"] < 3) && (env["hasFailedDep"] <= 1))) throw new RangeError("daemon factory dag dependency resolution: the request fails the rule's assumption, so no proof covers the step it would take");
+  const scalars = {...s, "pendingDeps": ((flag10 || flag12 || flag19) ? s["pendingDeps"] : ((flag11 || flag15 || flag18) ? 0 : ((flag13 || flag16) ? ((0 < s["pendingDeps"]) ? Math.max(0, s["pendingDeps"] - 1) : 0) : ((flag14 || flag17) ? Math.max(0, s["pendingDeps"] - 1) : s["pendingDeps"])))), "phase": ((flag10 || flag13 || flag16) ? 2 : ((flag11 || flag15 || flag18) ? 1 : ((flag12 || flag14 || flag17) ? 0 : (flag19 ? 3 : s["phase"])))), "action": ((flag10 || flag13 || flag16) ? 2 : ((flag11 || flag15 || flag18) ? 1 : ((flag12 || flag14 || flag17) ? 0 : (flag19 ? 3 : 0))))};
+  return Object.keys(dft).length ? {scalars, maps: state.maps, defaults: dft} : {scalars, maps: state.maps};
+}
+return { init, step };
+})();

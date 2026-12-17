@@ -5,6 +5,7 @@ import {
   daemonCircuitBreakerDecision as circuitBreakerMachine,
   daemonEligibility as eligibilityMachine,
   daemonExtensionBridge as extensionBridgeMachine,
+  daemonFactoryDagStep as factoryDagMachine,
   daemonFactoryJobStep as factoryJobMachine,
   daemonIdleStep as idleMachine,
   daemonMergeQueueDecision as mergeQueueMachine,
@@ -55,6 +56,10 @@ const VERIFIED_CIRCUIT_BREAKER_ACTIONS = [
   "TripRateLimit",
   "AllowHalfOpenProbe",
 ] as const;
+const VERIFIED_FACTORY_DAG_PHASES = ["WaitingDeps", "Ready", "Blocked", "Cancelled"] as const;
+const VERIFIED_FACTORY_DAG_EVENTS = ["Evaluate", "DependencyCompleted", "DependencyFailed", "Cancel"] as const;
+const VERIFIED_FACTORY_DAG_POLICIES = ["fail", "block", "skip"] as const;
+const VERIFIED_FACTORY_DAG_ACTIONS = ["Noop", "PromoteQueued", "CascadeFail", "Cancel"] as const;
 
 export type VerifiedDaemonMode = (typeof VERIFIED_DAEMON_MODES)[number];
 export type VerifiedDaemonEnvOverride = (typeof VERIFIED_DAEMON_ENV_OVERRIDES)[number];
@@ -70,6 +75,10 @@ export type VerifiedVerifyGatePhase = (typeof VERIFIED_VERIFY_GATE_PHASES)[numbe
 type VerifiedVerifyGateAction = (typeof VERIFIED_VERIFY_GATE_ACTIONS)[number];
 type VerifiedMergeQueueAction = (typeof VERIFIED_MERGE_QUEUE_ACTIONS)[number];
 type VerifiedCircuitBreakerAction = (typeof VERIFIED_CIRCUIT_BREAKER_ACTIONS)[number];
+type VerifiedFactoryDagPhase = (typeof VERIFIED_FACTORY_DAG_PHASES)[number];
+type VerifiedFactoryDagEvent = (typeof VERIFIED_FACTORY_DAG_EVENTS)[number];
+type VerifiedFactoryDagPolicy = (typeof VERIFIED_FACTORY_DAG_POLICIES)[number];
+type VerifiedFactoryDagAction = (typeof VERIFIED_FACTORY_DAG_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);
@@ -526,5 +535,41 @@ export function decideDaemonCircuitBreaker(
       out["out.action"],
       "circuit breaker action",
     ),
+  };
+}
+
+export interface VerifiedFactoryDagInput {
+  phase: VerifiedFactoryDagPhase;
+  pendingDeps: number;
+  event: VerifiedFactoryDagEvent;
+  onFailure?: VerifiedFactoryDagPolicy;
+  hasFailedDep?: boolean;
+}
+
+export interface VerifiedFactoryDagDecision {
+  phase: VerifiedFactoryDagPhase;
+  pendingDeps: number;
+  action: VerifiedFactoryDagAction;
+}
+
+/** Authoritative compiled factory job dependency DAG resolution step. */
+export function decideDaemonFactoryDag(input: VerifiedFactoryDagInput): VerifiedFactoryDagDecision {
+  const state = {
+    scalars: {
+      phase: indexOf(VERIFIED_FACTORY_DAG_PHASES, input.phase, "factory dag phase"),
+      pendingDeps: safeNat(input.pendingDeps, "pendingDeps"),
+      action: 0,
+    },
+    maps: {},
+  };
+  const out = factoryDagMachine.step({}, state, {
+    event: indexOf(VERIFIED_FACTORY_DAG_EVENTS, input.event, "factory dag event"),
+    onFailure: indexOf(VERIFIED_FACTORY_DAG_POLICIES, input.onFailure ?? "fail", "factory dag policy"),
+    hasFailedDep: bit(Boolean(input.hasFailedDep)),
+  }).scalars;
+  return {
+    phase: nameOf(VERIFIED_FACTORY_DAG_PHASES, out.phase, "factory dag phase"),
+    pendingDeps: out.pendingDeps!,
+    action: nameOf(VERIFIED_FACTORY_DAG_ACTIONS, out.action, "factory dag action"),
   };
 }

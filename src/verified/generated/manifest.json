@@ -18,7 +18,7 @@
     "proofs/execution.ts": "cd8d6383501e0997a6a62d12ae131630ae345ad4c5e902427a70e78f8da979f3",
     "proofs/actor-name.ts": "777738fad15d31e9367d4290f6f4f8f3178a41adbedc4c889222ba317552d358",
     "proofs/prompt-guidance.ts": "dba83fcc37ae159fbd82187524142d87dc8bc99ad32505d7a5c1bc8fa0bb583c",
-    "proofs/daemon.ts": "fd549911841d471fca2a3c6d4a4d60113162eed518bce1e35fc5cb5d51d1d3e1",
+    "proofs/daemon.ts": "36e78fc0a3608f8d0cd23984aca3d5ccff667ed02f1b0482ca0445a099867d10",
     "scripts/verified-kernels.ts": "c87071e9b8096f76435393c57f813a8c4ff0fa89bc39b1f18b15068defc50e10",
     "scripts/verified-kernel-pool.ts": "7869f607e4ff87ac219fe2b14df06887fbc56a43c783118e64387f477e5ead42",
     "scripts/verified-kernel-worker.ts": "d9a9a4a6e80d92f515ee4f8018193418d6937255688cf2f7e52953813bc65a4f"
@@ -52,8 +52,8 @@
     "src/verified/generated/actor-name.d.ts": "d8dee27db20168b67d1d5d20ad28ce56d5ea2ae348c587a99697bbb904b4939a",
     "src/verified/generated/prompt-guidance.js": "f5765ca10ccd313937478ddaa53bf9a3e02d67c1d3324f1e7d8ad638500f8965",
     "src/verified/generated/prompt-guidance.d.ts": "892f1ab25e27538c688759b3c3f8fce2f11c9aa7c707824a678a48f7b57083c3",
-    "src/verified/generated/daemon.js": "72f148d4e652e8c78feec5f41e6e84a82fb5fd923cac582574f3764d0e659749",
-    "src/verified/generated/daemon.d.ts": "279ce45a78bfb1213cf32a0917a0e5ebc71132ea244a0e5146cc00d8fab2e525"
+    "src/verified/generated/daemon.js": "daba66643e70dd7a34bfd481a2824f79e1922fa47503f6fd34966a2036f1b588",
+    "src/verified/generated/daemon.d.ts": "efdcfd857b27f0703be38b2442153eecc455d349638b9550a7a4150d8e2b74f1"
   },
   "claims": {
     "policy": [
@@ -231,7 +231,8 @@
       "daemonCircuitBreakerDecision: cb_half_open_probes_when_healthy: open breaker after cooldown within spend and rate limits yields AllowHalfOpenProbe",
       "daemonCircuitBreakerDecision: cb_closed_healthy_allows: closed breaker within spend, failure, and rate limits yields Allow",
       "daemonCircuitBreakerDecision: cb_allow_requires_closed_and_healthy: Allow requires closed breaker and all limits healthy or disabled",
-      "daemonCircuitBreakerDecision: cb_probe_requires_open_cooldown_and_healthy: AllowHalfOpenProbe requires open breaker after cooldown with spend and rate limits healthy"
+      "daemonCircuitBreakerDecision: cb_probe_requires_open_cooldown_and_healthy: AllowHalfOpenProbe requires open breaker after cooldown with spend and rate limits healthy",
+      "daemonFactoryDagStep: dag_evaluate_waiting_when_pending: Evaluate keeps WaitingDeps when pendingDeps > 0 and no blocking failure exists; dag_evaluate_promotes_when_ready: Evaluate promotes WaitingDeps to Ready with PromoteQueued when pendingDeps == 0 and no blocking failure exists; dag_dep_completed_advances_or_promotes: DependencyCompleted without blocking failure decrements pendingDeps or promotes to Ready at <= 1; dag_dep_failed_cascades_on_fail_or_block: DependencyFailed with fail or block policy transitions WaitingDeps to Blocked with CascadeFail; dag_blocking_failure_never_promotes: non-Cancel events with a blocking failure transition WaitingDeps to Blocked and never Ready; dag_dep_failed_skip_decrements_and_promotes: DependencyFailed with skip policy decrements pendingDeps and promotes to Ready when <= 1; dag_cancel_moves_waiting_to_cancelled: Cancel transitions WaitingDeps to Cancelled with Cancel action; dag_terminal_final: once Ready, Blocked, or Cancelled, no event changes phase or pendingDeps"
     ]
   }
 }

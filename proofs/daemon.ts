@@ -54,6 +54,10 @@ export const CIRCUIT_BREAKER_ACTIONS = [
   "TripRateLimit",
   "AllowHalfOpenProbe",
 ] as const;
+export const FACTORY_DAG_PHASES = ["WaitingDeps", "Ready", "Blocked", "Cancelled"] as const;
+export const FACTORY_DAG_EVENTS = ["Evaluate", "DependencyCompleted", "DependencyFailed", "Cancel"] as const;
+export const FACTORY_DAG_POLICIES = ["fail", "block", "skip"] as const;
+export const FACTORY_DAG_ACTIONS = ["Noop", "PromoteQueued", "CascadeFail", "Cancel"] as const;
 
 const [MODE_AUTO, MODE_ALWAYS, MODE_OFF] = [0, 1, 2];
 const [ENV_NONE, ENV_AUTO, ENV_ALWAYS, ENV_OFF] = [0, 1, 2, 3];
@@ -86,6 +90,8 @@ const [
   CB_TRIP_RATE_LIMIT,
   CB_ALLOW_HALF_OPEN_PROBE,
 ] = [0, 1, 2, 3, 4, 5];
+const [DAG_WAITING_DEPS, DAG_READY, DAG_BLOCKED, DAG_CANCELLED] = [0, 1, 2, 3];
+const [DA_NOOP, DA_PROMOTE_QUEUED, DA_CASCADE_FAIL, DA_CANCEL] = [0, 1, 2, 3];
 
 export type DaemonBug =
   // Eligibility
@@ -159,7 +165,13 @@ export type DaemonBug =
   | "breaker allows trigger over rolling spend limit"
   | "breaker allows trigger while open before cooldown"
   | "breaker ignores consecutive failure threshold"
-  | "breaker ignores rate limit";
+  | "breaker ignores rate limit"
+  // Factory DAG dependency resolution statechart
+  | "dag promotes while deps remain"
+  | "dag failure wedges waiting"
+  | "dag skip ignores pending decrement"
+  | "dag cancel reopens ready"
+  | "dag blocks on skip policy";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -587,6 +599,115 @@ export const verifyGateChart = (bug?: DaemonBug) => {
     });
 };
 
+export const factoryDagChart = (bug?: DaemonBug) => {
+  const cancelFrom =
+    bug === "dag cancel reopens ready"
+      ? (["WaitingDeps", "Ready"] as const)
+      : (["WaitingDeps"] as const);
+  const blockedByFailure = (hasFailedDep: any, onFailure: any) =>
+    hasFailedDep.and(onFailure.is("skip").not());
+
+  return chart("daemon factory dag dependency resolution")
+    .events(...FACTORY_DAG_EVENTS)
+    .inputs({ onFailure: oneOf(...FACTORY_DAG_POLICIES), hasFailedDep: bool })
+    .context({ pendingDeps: 0 })
+    .outputs({ action: oneOf(...FACTORY_DAG_ACTIONS).from("Noop") })
+    .states(
+      {
+        WaitingDeps: {},
+        Ready: bug === "dag cancel reopens ready" ? {} : { final: true },
+        Blocked: { final: true },
+        Cancelled: { final: true },
+      },
+      { field: "phase" },
+    )
+    .on("Evaluate", {
+      from: "WaitingDeps",
+      to: "Blocked",
+      when: ({ hasFailedDep, onFailure }) => blockedByFailure(hasFailedDep, onFailure),
+      set: ({ pendingDeps }) => ({ pendingDeps, action: "CascadeFail" as const }),
+    })
+    .on("Evaluate", {
+      from: "WaitingDeps",
+      to: "Ready",
+      when: ({ hasFailedDep, onFailure, pendingDeps }) =>
+        bug === "dag promotes while deps remain"
+          ? blockedByFailure(hasFailedDep, onFailure).not()
+          : blockedByFailure(hasFailedDep, onFailure).not().and(pendingDeps.eq(0)),
+      set: () => ({ pendingDeps: 0, action: "PromoteQueued" as const }),
+    })
+    .on("Evaluate", {
+      from: "WaitingDeps",
+      to: "WaitingDeps",
+      when: ({ hasFailedDep, onFailure, pendingDeps }) =>
+        bug === "dag promotes while deps remain"
+          ? hasFailedDep.and(hasFailedDep.not())
+          : blockedByFailure(hasFailedDep, onFailure).not().and(pendingDeps.gt(0)),
+      set: ({ pendingDeps }) => ({ pendingDeps, action: "Noop" as const }),
+    })
+    .on("DependencyCompleted", {
+      from: "WaitingDeps",
+      to: "Blocked",
+      when: ({ hasFailedDep, onFailure }) => blockedByFailure(hasFailedDep, onFailure),
+      set: ({ pendingDeps }) => ({
+        pendingDeps: when(pendingDeps.gt(0), pendingDeps.minus(1), 0),
+        action: "CascadeFail" as const,
+      }),
+    })
+    .on("DependencyCompleted", {
+      from: "WaitingDeps",
+      to: "WaitingDeps",
+      when: ({ hasFailedDep, onFailure, pendingDeps }) =>
+        blockedByFailure(hasFailedDep, onFailure).not().and(pendingDeps.gt(1)),
+      set: ({ pendingDeps }) => ({ pendingDeps: pendingDeps.minus(1), action: "Noop" as const }),
+    })
+    .on("DependencyCompleted", {
+      from: "WaitingDeps",
+      to: "Ready",
+      when: ({ hasFailedDep, onFailure, pendingDeps }) =>
+        blockedByFailure(hasFailedDep, onFailure).not().and(pendingDeps.atMost(1)),
+      set: () => ({ pendingDeps: 0, action: "PromoteQueued" as const }),
+    })
+    .on("DependencyFailed", {
+      from: "WaitingDeps",
+      to: bug === "dag failure wedges waiting" ? "WaitingDeps" : "Blocked",
+      when: ({ onFailure }) =>
+        bug === "dag blocks on skip policy" ? onFailure.is("skip").or(onFailure.is("skip").not()) : onFailure.is("skip").not(),
+      set: ({ pendingDeps }) => ({
+        pendingDeps: when(pendingDeps.gt(0), pendingDeps.minus(1), 0),
+        action: bug === "dag failure wedges waiting" ? ("Noop" as const) : ("CascadeFail" as const),
+      }),
+    })
+    .on("DependencyFailed", {
+      from: "WaitingDeps",
+      to: "WaitingDeps",
+      when: ({ onFailure, pendingDeps }) =>
+        bug === "dag blocks on skip policy"
+          ? onFailure.is("skip").and(onFailure.is("skip").not())
+          : bug === "dag skip ignores pending decrement"
+            ? onFailure.is("skip")
+            : onFailure.is("skip").and(pendingDeps.gt(1)),
+      set: ({ pendingDeps }) => ({
+        pendingDeps: bug === "dag skip ignores pending decrement" ? pendingDeps : pendingDeps.minus(1),
+        action: "Noop" as const,
+      }),
+    })
+    .on("DependencyFailed", {
+      from: "WaitingDeps",
+      to: "Ready",
+      when: ({ onFailure, pendingDeps }) =>
+        bug === "dag blocks on skip policy" || bug === "dag skip ignores pending decrement"
+          ? onFailure.is("skip").and(onFailure.is("skip").not())
+          : onFailure.is("skip").and(pendingDeps.atMost(1)),
+      set: () => ({ pendingDeps: 0, action: "PromoteQueued" as const }),
+    })
+    .on("Cancel", {
+      from: [...cancelFrom],
+      to: "Cancelled",
+      set: ({ pendingDeps }) => ({ pendingDeps, action: "Cancel" as const }),
+    });
+};
+
 export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   // 1. Tier-1 vs Tier-2 routing eligibility decision.
   const eligibility = fun("shared daemon eligibility")
@@ -754,6 +875,11 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
   const verifyGateC = verifyGateChart(bug);
   const verifyGateRule = verifyGateC.rule;
   const onVerify = (name: (typeof VERIFY_GATE_EVENTS)[number]) => ({ event }: any) => event.is(name);
+
+  // 12. Factory job dependency DAG resolution statechart.
+  const factoryDagC = factoryDagChart(bug);
+  const factoryDagRule = factoryDagC.rule;
+  const onDag = (name: (typeof FACTORY_DAG_EVENTS)[number]) => ({ event }: any) => event.is(name);
 
   // 10. Worktree merge queue safety decision.
   const mergeQueue = fun("daemon merge queue")
@@ -1883,6 +2009,100 @@ export const daemonKernels = (bug?: DaemonBug): Kernel[] => {
         ),
       ],
     },
+    {
+      id: "daemonFactoryDagStep",
+      rule: factoryDagRule,
+      chart: factoryDagC,
+      stepLaws: [
+        factoryDagRule.stepLaw(
+          "dag_evaluate_waiting_when_pending: Evaluate keeps WaitingDeps when pendingDeps > 0 and no blocking failure exists",
+          (b, a) =>
+            all(
+              b.phase.eq(DAG_WAITING_DEPS),
+              b.hasFailedDep.not().or(b.onFailure.is("skip")),
+              b.pendingDeps.gt(0),
+            ).implies(all(a.phase.eq(DAG_WAITING_DEPS), a.pendingDeps.eq(b.pendingDeps), a.action.eq(DA_NOOP))),
+          onDag("Evaluate"),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_evaluate_promotes_when_ready: Evaluate promotes WaitingDeps to Ready with PromoteQueued when pendingDeps == 0 and no blocking failure exists",
+          (b, a) =>
+            all(
+              b.phase.eq(DAG_WAITING_DEPS),
+              b.hasFailedDep.not().or(b.onFailure.is("skip")),
+              b.pendingDeps.eq(0),
+            ).implies(all(a.phase.eq(DAG_READY), a.pendingDeps.eq(0), a.action.eq(DA_PROMOTE_QUEUED))),
+          onDag("Evaluate"),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_dep_completed_advances_or_promotes: DependencyCompleted without blocking failure decrements pendingDeps or promotes to Ready at <= 1",
+          (b, a) =>
+            all(
+              b.phase.eq(DAG_WAITING_DEPS),
+              b.hasFailedDep.not().or(b.onFailure.is("skip")),
+            ).implies(
+              b.pendingDeps
+                .gt(1)
+                .implies(all(a.phase.eq(DAG_WAITING_DEPS), a.pendingDeps.eq(b.pendingDeps.minus(1)), a.action.eq(DA_NOOP)))
+                .and(
+                  b.pendingDeps
+                    .atMost(1)
+                    .implies(all(a.phase.eq(DAG_READY), a.pendingDeps.eq(0), a.action.eq(DA_PROMOTE_QUEUED))),
+                ),
+            ),
+          onDag("DependencyCompleted"),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_dep_failed_cascades_on_fail_or_block: DependencyFailed with fail or block policy transitions WaitingDeps to Blocked with CascadeFail",
+          (b, a) =>
+            all(b.phase.eq(DAG_WAITING_DEPS), b.onFailure.is("skip").not()).implies(
+              all(a.phase.eq(DAG_BLOCKED), a.action.eq(DA_CASCADE_FAIL)),
+            ),
+          onDag("DependencyFailed"),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_blocking_failure_never_promotes: non-Cancel events with a blocking failure transition WaitingDeps to Blocked and never Ready",
+          (b, a) =>
+            all(
+              b.phase.eq(DAG_WAITING_DEPS),
+              b.event.is("Cancel").not(),
+              b.onFailure.is("skip").not(),
+              b.hasFailedDep.or(b.event.is("DependencyFailed")),
+            ).implies(all(a.phase.eq(DAG_BLOCKED), a.action.eq(DA_CASCADE_FAIL))),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_dep_failed_skip_decrements_and_promotes: DependencyFailed with skip policy decrements pendingDeps and promotes to Ready when <= 1",
+          (b, a) =>
+            all(b.phase.eq(DAG_WAITING_DEPS), b.onFailure.is("skip")).implies(
+              b.pendingDeps
+                .gt(1)
+                .implies(all(a.phase.eq(DAG_WAITING_DEPS), a.pendingDeps.eq(b.pendingDeps.minus(1)), a.action.eq(DA_NOOP)))
+                .and(
+                  b.pendingDeps
+                    .atMost(1)
+                    .implies(all(a.phase.eq(DAG_READY), a.pendingDeps.eq(0), a.action.eq(DA_PROMOTE_QUEUED))),
+                ),
+            ),
+          onDag("DependencyFailed"),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_cancel_moves_waiting_to_cancelled: Cancel transitions WaitingDeps to Cancelled with Cancel action",
+          (b, a) =>
+            b.phase
+              .eq(DAG_WAITING_DEPS)
+              .implies(all(a.phase.eq(DAG_CANCELLED), a.pendingDeps.eq(b.pendingDeps), a.action.eq(DA_CANCEL))),
+          onDag("Cancel"),
+        ),
+        factoryDagRule.stepLaw(
+          "dag_terminal_final: once Ready, Blocked, or Cancelled, no event changes phase or pendingDeps",
+          (b, a) =>
+            b.phase
+              .eq(DAG_READY)
+              .or(b.phase.eq(DAG_BLOCKED), b.phase.eq(DAG_CANCELLED))
+              .implies(all(a.phase.eq(b.phase), a.pendingDeps.eq(b.pendingDeps), a.action.eq(DA_NOOP))),
+        ),
+      ],
+    },
   ];
 };
 
@@ -1948,4 +2168,9 @@ export const DAEMON_BUGS: DaemonBug[] = [
   "breaker allows trigger while open before cooldown",
   "breaker ignores consecutive failure threshold",
   "breaker ignores rate limit",
+  "dag promotes while deps remain",
+  "dag failure wedges waiting",
+  "dag skip ignores pending decrement",
+  "dag cancel reopens ready",
+  "dag blocks on skip policy",
 ];
