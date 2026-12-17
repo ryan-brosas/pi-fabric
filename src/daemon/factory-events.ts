@@ -28,7 +28,7 @@ export const FACTORY_EVENT_TOPICS = [
   "factory.decision.cancelled",
 ] as const;
 
-export type FactoryEventTopic = (typeof FACTORY_EVENT_TOPICS)[number];
+type FactoryEventTopic = (typeof FACTORY_EVENT_TOPICS)[number];
 
 const ACTOR_TURN_PREFIX = "factory.actor_turn.";
 /** Patterns reaching actor_turn topics must name the actor namespace explicitly. */

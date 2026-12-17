@@ -114,7 +114,7 @@ const boundedInteger = (value: unknown, name: string, min: number, max: number):
   return value;
 };
 
-export const validateMeshKind = (kind: string): string => {
+const validateMeshKind = (kind: string): string => {
   if (!KIND_PATTERN.test(kind)) throw new Error(`Invalid Fabric mesh event kind: ${kind}`);
   return kind;
 };

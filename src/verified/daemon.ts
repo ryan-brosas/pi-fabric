@@ -104,11 +104,11 @@ type VerifiedFactoryDagPhase = (typeof VERIFIED_FACTORY_DAG_PHASES)[number];
 type VerifiedFactoryDagEvent = (typeof VERIFIED_FACTORY_DAG_EVENTS)[number];
 type VerifiedFactoryDagPolicy = (typeof VERIFIED_FACTORY_DAG_POLICIES)[number];
 type VerifiedFactoryDagAction = (typeof VERIFIED_FACTORY_DAG_ACTIONS)[number];
-export type VerifiedCascadeRetryChildStatus = (typeof VERIFIED_CASCADE_RETRY_CHILD_STATUSES)[number];
-export type VerifiedCascadeRetryAction = (typeof VERIFIED_CASCADE_RETRY_ACTIONS)[number];
-export type VerifiedMergeAutoRebaseAction = (typeof VERIFIED_MERGE_AUTO_REBASE_ACTIONS)[number];
-export type VerifiedBreakerPhase = (typeof VERIFIED_BREAKER_PHASES)[number];
-export type VerifiedBreakerStepAction = (typeof VERIFIED_BREAKER_STEP_ACTIONS)[number];
+type VerifiedCascadeRetryChildStatus = (typeof VERIFIED_CASCADE_RETRY_CHILD_STATUSES)[number];
+type VerifiedCascadeRetryAction = (typeof VERIFIED_CASCADE_RETRY_ACTIONS)[number];
+type VerifiedMergeAutoRebaseAction = (typeof VERIFIED_MERGE_AUTO_REBASE_ACTIONS)[number];
+type VerifiedBreakerPhase = (typeof VERIFIED_BREAKER_PHASES)[number];
+type VerifiedBreakerStepAction = (typeof VERIFIED_BREAKER_STEP_ACTIONS)[number];
 
 const indexOf = <T extends string>(values: readonly T[], value: T, label: string): number => {
   const idx = values.indexOf(value);

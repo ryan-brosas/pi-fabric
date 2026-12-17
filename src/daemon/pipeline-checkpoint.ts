@@ -5,7 +5,7 @@
 import type { OracleBaselineSnapshot } from "../agents/verify-security.js";
 import type { CodingPipelineCheckpointStage, DaemonFactoryJobCheckpoint } from "./protocol.js";
 
-export const CHECKPOINT_VERSION = 1 as const;
+const CHECKPOINT_VERSION = 1 as const;
 
 export const STAGE_ORDER: readonly CodingPipelineCheckpointStage[] = [
   "worktree_ready",

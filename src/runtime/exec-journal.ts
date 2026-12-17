@@ -20,7 +20,6 @@ import { stableJsonHash } from "../core/stable-hash.js";
 import { journalShimSource } from "./journal-shim.js";
 import type { FabricJournalDelivery, FabricJournalDriver, FabricJournalOutcome, FabricJournalStop } from "./kernel.js";
 
-export { journalShimSource };
 
 // Crash-replay journal for one durable fabric_exec call (QuickJS only).
 //
