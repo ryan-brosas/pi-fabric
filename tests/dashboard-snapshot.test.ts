@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import type { FabricActivityRun } from "../src/activity/types.js";
 import type { FabricState } from "../src/fabric-state.js";
 import type { AgentRunRecord } from "../src/agents/types.js";
 import type { FabricParticipantInfo } from "../src/topology/types.js";
+import { FabricUiController } from "../src/ui/controller.js";
 import { createDashboardSnapshot } from "../src/ui/snapshot.js";
 import { NativeConversationReader } from "../src/ui/conversation-native-reader.js";
 
@@ -471,6 +473,104 @@ describe("dashboard snapshot global actors", () => {
       expect(snapshot.globalActors).toEqual([]);
     } finally {
       fs.rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("FabricUiController factory ops and agent alert enrichment", () => {
+  it("carries sanitized daemonFactory summary and pipeline alerts on agents without importing daemon runtime", () => {
+    const flaggedRecord: AgentRunRecord = {
+      ...record("agent-flagged"),
+      status: "failed",
+      pipeline: {
+        verify: {
+          command: "bun test",
+          passed: false,
+          fixRoundsUsed: 1,
+          maxFixRounds: 1,
+          finalPhase: "Failed",
+          oracleTampered: true,
+          attempts: [
+            {
+              round: 1,
+              command: "bun test",
+              exitCode: 1,
+              passed: false,
+              durationMs: 120,
+              outputTail: "failed",
+              sandbox: "env-only",
+              sandboxDowngradeReason: "bwrap unavailable\x1b[31m\n",
+              oracleTampered: true,
+            },
+          ],
+        },
+        merge: {
+          merged: false,
+          strategy: "ff-only",
+          branch: "fabric/agent-flagged",
+          targetBranch: "main",
+          parked: true,
+          parkReason: "post_merge_verify_failed",
+        },
+      },
+    };
+    const state = {
+      ...fakeState([], [flaggedRecord]),
+      initialized: true,
+      config: {
+        ui: { enabled: true, refreshMs: 60_000, eventHistory: 80, widget: "hidden" },
+        mesh: { enabled: false },
+      },
+      activity: { subscribe: vi.fn(() => () => {}), runs: vi.fn(() => []) },
+      agents: { list: () => [flaggedRecord], subscribeUi: vi.fn(() => () => {}) },
+      actors: { list: () => [], instructions: () => "", messages: () => [], subscribe: vi.fn(() => () => {}) },
+      mesh: { read: vi.fn(() => []), latestOffset: vi.fn(() => 0), list: vi.fn(() => []) },
+    } as unknown as FabricState;
+
+    const controller = new FabricUiController(state, undefined, undefined, () => ({
+      openBreakers: 2.9,
+      rollingSpendUsd: 4.5,
+      parkedWorktrees: -1,
+      waitingDepsJobs: 3,
+    }));
+    const context = {
+      mode: "tui",
+      ui: {
+        setWidget: vi.fn(),
+        notify: vi.fn(),
+        setStatus: vi.fn(),
+        onTerminalInput: vi.fn(() => () => {}),
+      },
+    } as unknown as ExtensionContext;
+
+    controller.start(context);
+    try {
+      const snap = controller.snapshot();
+      expect(snap.daemonFactory).toEqual({
+        openBreakers: 2,
+        rollingSpendUsd: 4.5,
+        parkedWorktrees: 0,
+        waitingDepsJobs: 3,
+      });
+      expect(snap.agents[0]).toMatchObject({
+        id: "agent-flagged",
+        oracleTampered: true,
+        sandboxDowngradeReason: "bwrap unavailable",
+        parkReason: "post_merge_verify_failed",
+      });
+
+      controller.setDaemonFactorySummary({
+        openBreakers: 1,
+        rollingSpendUsd: 12.34,
+        parkedWorktrees: 2,
+      });
+      expect(controller.snapshot().daemonFactory).toEqual({
+        openBreakers: 1,
+        rollingSpendUsd: 12.34,
+        parkedWorktrees: 2,
+      });
+    } finally {
+      controller.stop();
     }
   });
 });

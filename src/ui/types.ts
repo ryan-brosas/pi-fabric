@@ -55,6 +55,9 @@ export interface FabricUiAgent {
   stale?: boolean;
   participantKind?: FabricParticipantKind;
   capabilities?: FabricParticipantCapability[];
+  sandboxDowngradeReason?: string;
+  oracleTampered?: boolean;
+  parkReason?: string;
 }
 
 export interface FabricUiActor extends FabricActorInfo {
@@ -86,9 +89,17 @@ export interface FabricUiPendingPermission {
   cwd: string;
 }
 
+export interface FabricUiDaemonFactorySummary {
+  openBreakers: number;
+  rollingSpendUsd: number;
+  parkedWorktrees: number;
+  waitingDepsJobs?: number;
+}
+
 export interface FabricDashboardSnapshot {
   shells?: import("../core/shell-jobs.js").FabricShellJobInfo[];
   pendingPermissions?: FabricUiPendingPermission[];
+  daemonFactory?: FabricUiDaemonFactorySummary;
   now: number;
   /** This root session's peer label, such as `FAB-3`; it heads the widget. */
   sessionLabel?: string;

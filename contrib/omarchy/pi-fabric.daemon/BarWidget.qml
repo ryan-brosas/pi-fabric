@@ -24,6 +24,10 @@ BarWidget {
   property int openDecisions: 0
   property int activeConversations: 0
   property int totalConversations: 0
+  property int openBreakers: 0
+  property real rollingSpendUsd: 0
+  property int parkedWorktrees: 0
+  property int waitingDepsJobs: 0
 
   function close() {
     popupOpen = false
@@ -46,25 +50,45 @@ BarWidget {
     return t
   }
 
+  function clampFloat(value, minVal, maxVal) {
+    var n = Number(value)
+    if (!Number.isFinite(n)) return minVal
+    if (n < minVal) return minVal
+    if (n > maxVal) return maxVal
+    return n
+  }
+
+  function formatUsd(amount) {
+    return "$" + clampFloat(amount, 0, 1000000).toFixed(2)
+  }
+
   function buildBarText() {
     var glyph = root.daemonRunning ? "\u{F048B}" : "\u{F048C}"
-    var attention = root.openDecisions + root.deadLetterJobs
-    if (attention > 0) return glyph + " " + Commons.I18n.formatNumber(attention)
-    if (root.daemonRunning && root.activeJobs > 0) return glyph + " " + Commons.I18n.formatNumber(root.activeJobs)
+    var factoryAlerts = root.openBreakers + root.parkedWorktrees
+    var attention = root.openDecisions + root.deadLetterJobs + factoryAlerts
+    if (factoryAlerts > 0) return sanitizePlain(glyph + " !" + Commons.I18n.formatNumber(attention))
+    if (attention > 0) return sanitizePlain(glyph + " " + Commons.I18n.formatNumber(attention))
+    if (root.daemonRunning && root.activeJobs > 0) return sanitizePlain(glyph + " " + Commons.I18n.formatNumber(root.activeJobs))
     return glyph
   }
 
   function buildTooltip() {
     if (!root.cliAvailable) return sanitizePlain(strings.t("tooltip.unavailable"))
     if (!root.daemonRunning) return sanitizePlain(strings.t("tooltip.stopped"))
-    return sanitizePlain(
-      strings.t("tooltip.running")
-        .arg(String(root.daemonPid))
-        .arg(Commons.I18n.formatNumber(root.activeJobs))
-        .arg(Commons.I18n.formatNumber(root.queuedJobs))
-        .arg(Commons.I18n.formatNumber(root.deadLetterJobs))
-        .arg(Commons.I18n.formatNumber(root.openDecisions))
-    )
+    var base = strings.t("tooltip.running")
+      .arg(String(root.daemonPid))
+      .arg(Commons.I18n.formatNumber(root.activeJobs))
+      .arg(Commons.I18n.formatNumber(root.queuedJobs))
+      .arg(Commons.I18n.formatNumber(root.deadLetterJobs))
+      .arg(Commons.I18n.formatNumber(root.openDecisions))
+    if (root.openBreakers > 0 || root.parkedWorktrees > 0 || root.waitingDepsJobs > 0 || root.rollingSpendUsd > 0) {
+      base += " - " + strings.t("tooltip.factory")
+        .arg(Commons.I18n.formatNumber(root.openBreakers))
+        .arg(Commons.I18n.formatNumber(root.parkedWorktrees))
+        .arg(Commons.I18n.formatNumber(root.waitingDepsJobs))
+        .arg(root.formatUsd(root.rollingSpendUsd))
+    }
+    return sanitizePlain(base)
   }
 
   function applyWidgetOutput(rawText) {
@@ -88,6 +112,10 @@ BarWidget {
     root.openDecisions = root.clampInt(data.openDecisions, 0, 100000)
     root.activeConversations = root.clampInt(data.activeConversations, 0, 100000)
     root.totalConversations = root.clampInt(data.totalConversations, 0, 1000000)
+    root.openBreakers = root.clampInt(data.openBreakers, 0, 100000)
+    root.rollingSpendUsd = root.clampFloat(data.rollingSpendUsd, 0, 1000000)
+    root.parkedWorktrees = root.clampInt(data.parkedWorktrees, 0, 1000000)
+    root.waitingDepsJobs = root.clampInt(data.waitingDepsJobs, 0, 1000000)
   }
 
   function refresh() {
@@ -140,6 +168,10 @@ BarWidget {
         root.cliAvailable = false
         root.daemonRunning = false
         root.daemonPid = 0
+        root.openBreakers = 0
+        root.rollingSpendUsd = 0
+        root.parkedWorktrees = 0
+        root.waitingDepsJobs = 0
       }
       if (root.refreshPending) {
         root.refreshPending = false
@@ -175,8 +207,8 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     centerFigures: false
-    active: root.openDecisions > 0 || root.deadLetterJobs > 0
-    dimmed: !root.daemonRunning && root.openDecisions === 0
+    active: root.openDecisions > 0 || root.deadLetterJobs > 0 || root.openBreakers > 0 || root.parkedWorktrees > 0
+    dimmed: !root.daemonRunning && root.openDecisions === 0 && root.openBreakers === 0 && root.parkedWorktrees === 0
     text: root.buildBarText()
     tooltipText: root.buildTooltip()
     onPressed: function(mouseButton) {
@@ -258,9 +290,35 @@ BarWidget {
 
       Text {
         textFormat: Text.PlainText
-        text: strings.tn("metric.decisions", root.openDecisions)
-          .arg(Commons.I18n.formatNumber(root.openDecisions))
+        text: root.sanitizePlain(
+          strings.tn("metric.decisions", root.openDecisions)
+            .arg(Commons.I18n.formatNumber(root.openDecisions))
+        )
         color: root.openDecisions > 0 ? Commons.Color.urgent : Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: root.sanitizePlain(
+          strings.t("metric.factory.alerts")
+            .arg(Commons.I18n.formatNumber(root.openBreakers))
+            .arg(Commons.I18n.formatNumber(root.parkedWorktrees))
+        )
+        color: (root.openBreakers > 0 || root.parkedWorktrees > 0) ? Commons.Color.urgent : Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: root.sanitizePlain(
+          strings.t("metric.factory.ops")
+            .arg(Commons.I18n.formatNumber(root.waitingDepsJobs))
+            .arg(root.formatUsd(root.rollingSpendUsd))
+        )
+        color: Commons.Color.popups.text
         font.family: Style.font.family
         font.pixelSize: Style.font.body
       }

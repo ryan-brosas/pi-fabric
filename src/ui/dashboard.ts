@@ -58,8 +58,64 @@ import {
   type FabricProjectMeshModel,
 } from "./topology.js";
 import type { FabricAgentTranscript } from "./transcript.js";
-import type { FabricDashboardSnapshot, FabricUiActor, FabricUiAgent } from "./types.js";
+import type {
+  FabricDashboardSnapshot,
+  FabricUiActor,
+  FabricUiAgent,
+  FabricUiDaemonFactorySummary,
+} from "./types.js";
 import { isActiveStatus } from "./types.js";
+
+const factorySummaryParts = (
+  factory: FabricUiDaemonFactorySummary | undefined,
+): string[] => {
+  if (!factory) return [];
+  const openBreakers =
+    Number.isFinite(factory.openBreakers) && factory.openBreakers > 0
+      ? Math.trunc(factory.openBreakers)
+      : 0;
+  const parkedWorktrees =
+    Number.isFinite(factory.parkedWorktrees) && factory.parkedWorktrees > 0
+      ? Math.trunc(factory.parkedWorktrees)
+      : 0;
+  const waitingDepsJobs =
+    factory.waitingDepsJobs !== undefined &&
+    Number.isFinite(factory.waitingDepsJobs) &&
+    factory.waitingDepsJobs > 0
+      ? Math.trunc(factory.waitingDepsJobs)
+      : 0;
+  const rollingSpendUsd =
+    Number.isFinite(factory.rollingSpendUsd) && factory.rollingSpendUsd > 0
+      ? factory.rollingSpendUsd
+      : 0;
+  return [
+    openBreakers > 0
+      ? `⚠ ${openBreakers} open breaker${openBreakers === 1 ? "" : "s"}`
+      : undefined,
+    parkedWorktrees > 0
+      ? `${parkedWorktrees} parked worktree${parkedWorktrees === 1 ? "" : "s"}`
+      : undefined,
+    waitingDepsJobs > 0 ? `${waitingDepsJobs} waiting deps` : undefined,
+    rollingSpendUsd > 0 ? `$${rollingSpendUsd.toFixed(2)} spend` : undefined,
+  ].filter((value): value is string => Boolean(value));
+};
+
+const agentWarningBadges = (agent: FabricUiAgent | undefined): string => {
+  if (!agent) return "";
+  const badges: string[] = [];
+  if (agent.oracleTampered === true) badges.push("⚠ oracle tampered");
+  const parkReason = safeText(agent.parkReason);
+  if (parkReason) badges.push(`⚠ parked: ${parkReason}`);
+  const downgrade = safeText(agent.sandboxDowngradeReason);
+  if (downgrade) badges.push(`⚠ sandbox: ${downgrade}`);
+  return badges.join(" · ");
+};
+
+const entityWarningBadges = (entity: Entity): string => {
+  if (entity.kind === "agent") return agentWarningBadges(entity.value);
+  if (entity.kind === "actor") return agentWarningBadges(entity.value.worker);
+  return "";
+};
 
 const DASHBOARD_OVERLAY_HEIGHT_PERCENT = 90;
 const DASHBOARD_OVERLAY_VERTICAL_MARGIN = 1;
@@ -1311,6 +1367,7 @@ export class FabricDashboard implements Component, Focusable {
               : undefined,
             `Participants ${snapshot.agents.filter((agent) => isActiveStatus(agent.status)).length}/${snapshot.agents.length} agents · ${activeActors}/${snapshot.actors.length} actors · ${meshModel.participants.length} remote`,
             `Mesh ${meshModel.topics.length} topics · ${snapshot.state.length} state`,
+            ...factorySummaryParts(snapshot.daemonFactory),
             this.graph.replayIndex !== undefined
               ? `${this.graph.replayPlaying ? "▶" : "Ⅱ"} replay ${this.graph.replayIndex + 1}/${Math.max(1, this.graph.replayLength)} · ${this.graph.replaySpeed}×`
               : undefined,
@@ -1327,6 +1384,7 @@ export class FabricDashboard implements Component, Focusable {
             snapshot.pendingPermissions?.length
               ? `${snapshot.pendingPermissions.length} blocked (A/D triage)`
               : undefined,
+            ...factorySummaryParts(snapshot.daemonFactory),
             this.searchActive || this.searchQuery
               ? `/${safeText(this.searchQuery)}${this.searchActive ? "_" : ""}`
               : undefined,
@@ -1700,8 +1758,16 @@ export class FabricDashboard implements Component, Focusable {
       const lead = `${prefix}${colorStatus(this.theme, entity.status, statusGlyph(entity.status))} ${this.theme.fg("muted", safeText(
         entity.label,
       ))}`;
+      const warnings = entityWarningBadges(entity);
       const tail = safeText(entityTail(entity, now));
-      let line = tail ? `${lead}  ${this.theme.fg("dim", tail)}` : lead;
+      const detailParts = [
+        warnings ? this.theme.fg("warning", warnings) : undefined,
+        tail ? this.theme.fg("dim", tail) : undefined,
+      ].filter((value): value is string => Boolean(value));
+      let line =
+        detailParts.length > 0
+          ? `${lead}  ${detailParts.join(this.theme.fg("dim", " · "))}`
+          : lead;
       if (selected && this.pane === "entities") {
         line = this.theme.bg("selectedBg", padToWidth(line, width));
       }

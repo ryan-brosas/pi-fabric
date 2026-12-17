@@ -13,6 +13,7 @@ import type {
   FabricActorDelivery,
   FabricActorHostEvent,
 } from "../actors/types.js";
+import type { AgentHandleInfo, AgentRunRecord } from "../agents/types.js";
 import type { FabricState } from "../fabric-state.js";
 import type { FabricThinking } from "../thinking.js";
 import type { MeshEvent } from "../mesh/store.js";
@@ -20,7 +21,13 @@ import type { FabricDashboardMessageTarget } from "./dashboard.js";
 import type { ModelSource } from "./model-picker.js";
 import { createDashboardSnapshot, FabricDashboardSnapshotCache } from "./snapshot.js";
 import { safeText } from "./format.js";
-import { isActiveStatus, type FabricDashboardSnapshot, type FabricUiActor, type FabricUiAgent } from "./types.js";
+import {
+  isActiveStatus,
+  type FabricDashboardSnapshot,
+  type FabricUiActor,
+  type FabricUiAgent,
+  type FabricUiDaemonFactorySummary,
+} from "./types.js";
 import { FabricWidget, shouldShowFabricWidget, type FabricWidgetRow } from "./widget.js";
 import { FabricWidgetRetention } from "./retention.js";
 import { FooterDock } from "./footer-dock.js";
@@ -31,6 +38,33 @@ const WIDGET_PLACEMENT = { placement: "belowEditor" } as const;
 /** At most one move back to the end per interval, so two widgets never trade places every frame. */
 const WIDGET_REORDER_INTERVAL_MS = 1_000;
 const ACTIVITY_REFRESH_MS = 100;
+
+const clampCount = (value: unknown): number => {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
+};
+
+const clampSpend = (value: unknown): number => {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+};
+
+const normalizeDaemonFactorySummary = (
+  summary: FabricUiDaemonFactorySummary | undefined,
+): FabricUiDaemonFactorySummary | undefined => {
+  if (!summary) return undefined;
+  return {
+    openBreakers: clampCount(summary.openBreakers),
+    rollingSpendUsd: clampSpend(summary.rollingSpendUsd),
+    parkedWorktrees: clampCount(summary.parkedWorktrees),
+    ...(summary.waitingDepsJobs !== undefined
+      ? { waitingDepsJobs: clampCount(summary.waitingDepsJobs) }
+      : {}),
+  };
+};
+
+const isRunRecord = (value: AgentRunRecord | AgentHandleInfo): value is AgentRunRecord =>
+  "startedAt" in value;
 
 const emptySnapshot = (): FabricDashboardSnapshot => {
   const now = Date.now();
@@ -113,12 +147,24 @@ export class FabricUiController {
   #refreshGeneration = 0;
   readonly #widgetRetention = new FabricWidgetRetention();
   readonly #widgetViewport = { offset: 0 };
+  readonly #parkedAgentReasons = new Map<string, string>();
+  #daemonFactorySummary: FabricUiDaemonFactorySummary | undefined;
+  readonly #daemonFactoryProvider: (() => FabricUiDaemonFactorySummary | undefined) | undefined;
 
   constructor(
     readonly state: FabricState,
     readonly codePreviewSettings?: CodePreviewSettings,
     readonly conversationRenderers?: FabricConversationTranscriptRendererOptions,
-  ) {}
+    daemonFactorySummary?: () => FabricUiDaemonFactorySummary | undefined,
+  ) {
+    this.#daemonFactoryProvider = daemonFactorySummary;
+  }
+
+  setDaemonFactorySummary(summary: FabricUiDaemonFactorySummary | undefined): void {
+    this.#daemonFactorySummary = normalizeDaemonFactorySummary(summary);
+    this.#snapshot = this.#applyDaemonFactorySummary(this.#snapshot);
+    this.#dashboardTui?.requestRender();
+  }
 
   start(context: ExtensionContext): void {
     this.stop();
@@ -186,6 +232,7 @@ export class FabricUiController {
     this.#meshOffset = 0;
     this.#meshSequence = 0;
     this.#snapshot = emptySnapshot();
+    this.#parkedAgentReasons.clear();
     this.#widgetRetention.clear();
     this.#widgetViewport.offset = 0;
     this.#lastRefreshErrorAt = 0;
@@ -531,6 +578,11 @@ export class FabricUiController {
               autoCommit: true,
               parkOnDirtyParent: true,
             });
+            if (result.merged) {
+              this.#parkedAgentReasons.delete(agentId);
+            } else if (result.parked) {
+              this.#parkedAgentReasons.set(agentId, safeText(result.parkReason ?? "blocked") || "blocked");
+            }
             if (epoch === this.#epoch) this.#refresh();
             if (!result.merged) {
               const parked = result.parked ? ` · parked (${result.parkReason ?? "blocked"})` : "";
@@ -961,13 +1013,15 @@ export class FabricUiController {
       }
       if (force || this.#dashboardOpen) this.#snapshotCache.clear();
       this.#refreshGeneration++;
-      this.#snapshot = createDashboardSnapshot(
-        this.state,
-        this.#events,
-        context,
-        this.#activityRuns,
-        this.#dashboardOpen ? undefined : this.#snapshotCache,
-        this.#activityView !== undefined,
+      this.#snapshot = this.#enrichSnapshot(
+        createDashboardSnapshot(
+          this.state,
+          this.#events,
+          context,
+          this.#activityRuns,
+          this.#dashboardOpen ? undefined : this.#snapshotCache,
+          this.#activityView !== undefined,
+        ),
       );
       this.#widgetRetention.sync(this.#snapshot);
       this.#renderWidget(context);
@@ -986,6 +1040,88 @@ export class FabricUiController {
         context.ui.notify(`Fabric dashboard refresh failed: ${message}`, "warning");
       }
     }
+  }
+
+  #resolveDaemonFactorySummary(): FabricUiDaemonFactorySummary | undefined {
+    if (this.#daemonFactorySummary !== undefined) {
+      return this.#daemonFactorySummary;
+    }
+    const stateWithFactory = this.state as FabricState & {
+      daemonFactorySummary?: () => FabricUiDaemonFactorySummary | undefined;
+    };
+    const raw =
+      typeof stateWithFactory.daemonFactorySummary === "function"
+        ? stateWithFactory.daemonFactorySummary()
+        : this.#daemonFactoryProvider?.();
+    return normalizeDaemonFactorySummary(raw);
+  }
+
+  #applyDaemonFactorySummary(snapshot: FabricDashboardSnapshot): FabricDashboardSnapshot {
+    const daemonFactory = this.#resolveDaemonFactorySummary();
+    if (!daemonFactory) {
+      if (snapshot.daemonFactory === undefined) return snapshot;
+      const { daemonFactory: _ignored, ...rest } = snapshot;
+      return rest;
+    }
+    return { ...snapshot, daemonFactory };
+  }
+
+  #enrichSnapshot(snapshot: FabricDashboardSnapshot): FabricDashboardSnapshot {
+    const recordsById = new Map<string, AgentRunRecord>();
+    const indexRecord = (record: AgentRunRecord | AgentHandleInfo): void => {
+      if (!isRunRecord(record)) return;
+      recordsById.set(record.id, record);
+      for (const nested of record.nestedAgents ?? []) {
+        indexRecord(nested);
+      }
+    };
+    const agentRecords =
+      typeof this.state.agents.listForUi === "function"
+        ? this.state.agents.listForUi()
+        : this.state.agents.list();
+    for (const record of agentRecords) indexRecord(record);
+
+    const enrichAgent = (agent: FabricUiAgent): FabricUiAgent => {
+      const record = recordsById.get(agent.id);
+      const verify = record?.pipeline?.verify;
+      const oracleTampered =
+        agent.oracleTampered === true ||
+        verify?.oracleTampered === true ||
+        verify?.attempts?.some((attempt) => attempt.oracleTampered === true) === true;
+      let attemptDowngrade: string | undefined;
+      for (let i = (verify?.attempts?.length ?? 0) - 1; i >= 0; i--) {
+        const reason = verify?.attempts?.[i]?.sandboxDowngradeReason;
+        if (reason) {
+          attemptDowngrade = reason;
+          break;
+        }
+      }
+      const downgradeRaw = agent.sandboxDowngradeReason ?? attemptDowngrade;
+      const sandboxDowngradeReason = downgradeRaw ? safeText(downgradeRaw) : undefined;
+      const merge = record?.pipeline?.merge;
+      const parkRaw =
+        this.#parkedAgentReasons.get(agent.id) ??
+        agent.parkReason ??
+        (merge?.parked ? merge.parkReason : undefined);
+      const parkReason = parkRaw ? safeText(parkRaw) : undefined;
+      if (!oracleTampered && !sandboxDowngradeReason && !parkReason) return agent;
+      return {
+        ...agent,
+        ...(oracleTampered ? { oracleTampered: true } : {}),
+        ...(sandboxDowngradeReason ? { sandboxDowngradeReason } : {}),
+        ...(parkReason ? { parkReason } : {}),
+      };
+    };
+
+    const enrichedAgents = snapshot.agents.map(enrichAgent);
+    const enrichedActors = snapshot.actors.map((actor) =>
+      actor.worker ? { ...actor, worker: enrichAgent(actor.worker) } : actor,
+    );
+    return this.#applyDaemonFactorySummary({
+      ...snapshot,
+      agents: enrichedAgents,
+      actors: enrichedActors,
+    });
   }
 
   #pollMesh(): void {

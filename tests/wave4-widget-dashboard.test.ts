@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
@@ -238,5 +239,87 @@ describe("wave 4 dashboard search and batch permission triage", () => {
     expect(queue.pendingCount).toBe(1);
     expect(component.decisions).toHaveLength(1);
     expect(component.decisions[0]?.ref).toBe("pi.write");
+  });
+});
+
+describe("wave 3 factory ops header alerts and agent warning indicators", () => {
+  it("surfaces non-zero daemonFactory alerts in dashboard header and hides them when zero", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 34 } } as unknown as TUI;
+
+    const quietSnap: FabricDashboardSnapshot = {
+      ...baseSnapshot(),
+      daemonFactory: {
+        openBreakers: 0,
+        rollingSpendUsd: 0,
+        parkedWorktrees: 0,
+        waitingDepsJobs: 0,
+      },
+    };
+    const quietDashboard = new FabricDashboard(tui, theme, () => quietSnap, vi.fn());
+    const quietText = quietDashboard.render(140).join("\n");
+    expect(quietText).not.toContain("open breaker");
+    expect(quietText).not.toContain("parked worktree");
+    expect(quietText).not.toContain("waiting deps");
+    expect(quietText).not.toContain("spend");
+
+    const alertSnap: FabricDashboardSnapshot = {
+      ...baseSnapshot(),
+      daemonFactory: {
+        openBreakers: 2,
+        rollingSpendUsd: 14.5,
+        parkedWorktrees: 1,
+        waitingDepsJobs: 3,
+      },
+    };
+    const alertDashboard = new FabricDashboard(tui, theme, () => alertSnap, vi.fn());
+    const rendered = alertDashboard.render(160);
+    expect(rendered.every((line) => visibleWidth(line) <= 160)).toBe(true);
+    const alertText = rendered.join("\n");
+    expect(alertText).toContain("⚠ 2 open breakers");
+    expect(alertText).toContain("1 parked worktree");
+    expect(alertText).toContain("3 waiting deps");
+    expect(alertText).toContain("$14.50 spend");
+  });
+
+  it("renders sanitized warning badges on agent rows and detail view for oracle, park, and sandbox alerts", () => {
+    const tui = { requestRender: vi.fn(), terminal: { rows: 34 } } as unknown as TUI;
+    const snap: FabricDashboardSnapshot = {
+      ...baseSnapshot(),
+      agents: [
+        {
+          ...agent("agent-warn", "warn-builder", "failed"),
+          runId: "run-1",
+          oracleTampered: true,
+          parkReason: "dirty_parent\x1b[31m\n\x07",
+          sandboxDowngradeReason: "userns disabled\x1b[0m\r\n",
+        },
+      ],
+    };
+
+    const dashboard = new FabricDashboard(tui, theme, () => snap, vi.fn());
+    const overview = dashboard.render(180);
+    expect(overview.every((line) => visibleWidth(line) <= 180)).toBe(true);
+    const overviewText = overview.join("\n");
+    expect(overviewText).toContain("⚠ oracle tampered");
+    expect(overviewText).toContain("⚠ parked: dirty_parent");
+    expect(overviewText).toContain("⚠ sandbox: userns disabled");
+    expect(overviewText).not.toContain("\x1b[31m");
+    expect(overviewText).not.toContain("31m");
+    expect(overviewText).not.toContain("\x07");
+    expect(stripVTControlCharacters(overviewText)).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+
+    // Move focus to entity pane and press Enter to open detail view.
+    dashboard.handleInput("\t");
+    dashboard.handleInput("\r");
+    const detail = dashboard.render(120);
+    expect(detail.every((line) => visibleWidth(line) <= 120)).toBe(true);
+    const detailText = detail.join("\n");
+    expect(detailText).toContain("Oracle: ⚠ tampered (protected tests modified)");
+    expect(detailText).toContain("Merge parked: ⚠ dirty_parent");
+    expect(detailText).toContain("Sandbox downgrade: ⚠ userns disabled");
+    expect(detailText).not.toContain("\x1b[31m");
+    expect(detailText).not.toContain("31m");
+    expect(detailText).not.toContain("\x07");
+    expect(stripVTControlCharacters(detailText)).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
   });
 });

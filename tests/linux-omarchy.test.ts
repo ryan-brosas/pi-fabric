@@ -200,6 +200,68 @@ describe("Desktop notification hardening", () => {
     );
     expect(macCmd).toBeUndefined();
   });
+
+  it("sanitizes category metadata and passes --category to notify-send", () => {
+    const clean = buildDesktopNotificationCommand(
+      {
+        title: "Factory breaker opened",
+        body: "repo paused",
+        urgency: "critical",
+        category: "factory.breaker",
+      },
+      notifySendHost,
+    );
+    expect(clean).toBeDefined();
+    expect(clean!.category).toBe("factory.breaker");
+    expect(clean!.args).toEqual([
+      "-a",
+      "pi-fabric",
+      "-u",
+      "critical",
+      "--category",
+      "factory.breaker",
+      "--",
+      "Factory breaker opened",
+      "repo paused",
+    ]);
+
+    const hostile = buildDesktopNotificationCommand(
+      {
+        title: "Oracle tampered",
+        category: "--factory.oracle\x1b[31m\r\n\x07\t",
+      },
+      notifySendHost,
+    );
+    expect(hostile).toBeDefined();
+    expect(hostile!.category).toBe("factory.oracle");
+    expect(hostile!.args).toContain("--category");
+    const catIndex = hostile!.args.indexOf("--category");
+    expect(hostile!.args[catIndex + 1]).toBe("factory.oracle");
+
+    const allDash = buildDesktopNotificationCommand(
+      {
+        title: "Ignored category",
+        category: "---\x1b[0m",
+      },
+      notifySendHost,
+    );
+    expect(allDash).toBeDefined();
+    expect(allDash!.category).toBeUndefined();
+    expect(allDash!.args).not.toContain("--category");
+
+    const omarchyCmd = buildDesktopNotificationCommand(
+      {
+        title: "Merge parked",
+        category: "factory.merge_parked",
+        urgency: "critical",
+      },
+      omarchyHost,
+    );
+    expect(omarchyCmd).toBeDefined();
+    expect(omarchyCmd!.command).toBe("omarchy-notification-send");
+    expect(omarchyCmd!.category).toBe("factory.merge_parked");
+    expect(omarchyCmd!.args).not.toContain("--category");
+  });
 });
 
 describe("systemd --user service & Omarchy plugin helpers", () => {
@@ -279,15 +341,30 @@ describe("systemd --user service & Omarchy plugin helpers", () => {
       one: "%1 active job (%2 queued, %3 dead-letter)",
       other: "%1 active jobs (%2 queued, %3 dead-letter)",
     });
+    expect(strings["tooltip.factory"]).toBe(
+      "%1 open breakers, %2 parked worktrees, %3 waiting deps, %4 spend",
+    );
+    expect(strings["metric.factory.alerts"]).toBe(
+      "Open breakers: %1 · Parked worktrees: %2",
+    );
+    expect(strings["metric.factory.ops"]).toBe(
+      "Waiting deps: %1 · Rolling spend: %2",
+    );
 
     const qml = fs.readFileSync(path.join(sourceDir, "BarWidget.qml"), "utf8");
     const textElements = qml.match(/\bText\s*\{[\s\S]*?\n\s*\}/g) ?? [];
-    expect(textElements.length).toBeGreaterThanOrEqual(5);
+    expect(textElements.length).toBeGreaterThanOrEqual(7);
     for (const block of textElements) {
       expect(block).toContain("textFormat: Text.PlainText");
     }
     expect(qml).toContain("function close()");
     expect(qml).toContain("function sanitizePlain(");
+    expect(qml).toContain("function clampFloat(");
+    expect(qml).toContain("root.openBreakers");
+    expect(qml).toContain("root.rollingSpendUsd");
+    expect(qml).toContain("root.parkedWorktrees");
+    expect(qml).toContain("root.waitingDepsJobs");
+    expect(qml).toContain("Commons.Color.urgent");
     expect(qml).toContain("65536");
     expect(qml).not.toMatch(/^\s*property\s+\w+\s+(?:state|visible|enabled|width|opacity)\b/m);
     expect(qml).not.toMatch(/["'](?:bash|sh|zsh)["']\s*,\s*["']-c["']/);
