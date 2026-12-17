@@ -416,7 +416,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         lineage: context.lineage,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(seedMessages ? { seedMessages } : {}),
-        ...(context.actorId ? { updateIfExists: true } : {}),
+        // Always reconfigure an existing conversation so a failover relaunch with a new model takes effect.
+        updateIfExists: true,
       });
 
       const active = await attachWatch(client, locator, reporter);

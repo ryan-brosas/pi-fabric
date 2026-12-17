@@ -1694,16 +1694,34 @@ export class AgentsProvider implements FabricProvider {
     const resolvedCwd = typeof args.cwd === "string" ? this.manager.resolveCwd(args.cwd) : this.manager.cwd;
     switch (actionName) {
       case "enqueue": {
-        const model =
+        // Daemon jobs run on the pi-durable runner, so resolve against the Pi registry:
+        // aliases, alias thinking and failover targets reach the queue already resolved.
+        const resolved =
           typeof args.model === "string" && args.model.trim()
-            ? (this.#resolvePiModelArgs({ model: args.model }, context).model as string)
+            ? this.#resolvePiModelArgs(
+                {
+                  model: args.model,
+                  ...(args.thinking !== undefined ? { thinking: args.thinking } : {}),
+                  ...(Array.isArray(args.fallbackModels) ? { fallbackModels: args.fallbackModels } : {}),
+                  ...(args.modelMatch === "exact" ? { modelMatch: "exact" } : {}),
+                },
+                context,
+                "pi-durable",
+              )
             : undefined;
+        const fallbackModels = Array.isArray(resolved?.fallbackModels)
+          ? (resolved.fallbackModels as string[])
+          : undefined;
         return {
           handled: true,
           value: await this.#withDaemonClient(true, (client) =>
             client.factoryEnqueueJob({
               ...(args as import("../daemon/protocol.js").DaemonFactoryEnqueueParams),
-              ...(model ? { model } : {}),
+              ...(typeof resolved?.model === "string" ? { model: resolved.model } : {}),
+              ...(resolved?.thinking !== undefined
+                ? { thinking: resolved.thinking as import("../thinking.js").FabricThinking }
+                : {}),
+              ...(fallbackModels && fallbackModels.length > 0 ? { fallbackModels } : {}),
               cwd: resolvedCwd,
             }),
           ),
