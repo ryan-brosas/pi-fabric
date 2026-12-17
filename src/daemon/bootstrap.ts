@@ -58,7 +58,12 @@ try {
         `[pi-fabric daemon] uncaughtException: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`,
       );
       if (server) {
-        void server.close().finally(() => process.exit(1));
+        const forceExit = setTimeout(() => process.exit(1), 5_000);
+        forceExit.unref();
+        void server.close().finally(() => {
+          clearTimeout(forceExit);
+          process.exit(1);
+        });
       } else {
         process.exit(1);
       }

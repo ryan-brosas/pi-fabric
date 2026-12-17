@@ -25,6 +25,12 @@ function isValidParkReason(value: unknown): value is DaemonWorktreeParkReason {
   return typeof value === "string" && VALID_PARK_REASONS.has(value as DaemonWorktreeParkReason);
 }
 
+/** Truncate SQLite WAL into main database frames when no writers hold locks. */
+export function checkpointSqliteWal(db: DatabaseSync): boolean {
+  const rows = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all() as Array<{ busy?: number }>;
+  return rows.length > 0 && Number(rows[0]?.busy ?? 1) === 0;
+}
+
 interface ConversationRow {
   id: string;
   shard_id: number;
@@ -563,8 +569,7 @@ export class DaemonIndexDb {
 
   /** Truncate SQLite WAL into main database frames when no writers hold locks. */
   checkpointWal(): boolean {
-    const rows = this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all() as Array<{ busy?: number }>;
-    return rows.length > 0 && Number(rows[0]?.busy ?? 1) === 0;
+    return checkpointSqliteWal(this.#db);
   }
 
   /**

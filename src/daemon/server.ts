@@ -23,6 +23,7 @@ import {
 import type {
   AgentUsage,
   CodingPipelineAutoMergeConfig,
+  CodingPipelineAutoMergeInput,
   CodingPipelineSettlement,
   CodingPipelineVerifyInput,
 } from "../agents/types.js";
@@ -371,6 +372,27 @@ const sanitizeVerifyInput = (raw: unknown): CodingPipelineVerifyInput | undefine
   throw new Error("Invalid verify configuration");
 };
 
+const sanitizeAutoMergeInput = (raw: unknown): CodingPipelineAutoMergeInput | undefined => {
+  if (raw === undefined || typeof raw === "boolean") return raw;
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const strategy =
+      obj.strategy === "ff-only" || obj.strategy === "merge" || obj.strategy === "squash"
+        ? obj.strategy
+        : undefined;
+    return {
+      ...(strategy !== undefined ? { strategy } : {}),
+      ...(typeof obj.cleanup === "boolean" ? { cleanup: obj.cleanup } : {}),
+      ...(typeof obj.deleteBranch === "boolean" ? { deleteBranch: obj.deleteBranch } : {}),
+      ...(typeof obj.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: obj.parkOnDirtyParent } : {}),
+      ...(typeof obj.commitMessage === "string" ? { commitMessage: obj.commitMessage } : {}),
+      ...(typeof obj.verifyAfterMerge === "boolean" ? { verifyAfterMerge: obj.verifyAfterMerge } : {}),
+      ...(typeof obj.autoRebase === "boolean" ? { autoRebase: obj.autoRebase } : {}),
+    };
+  }
+  return undefined;
+};
+
 const gitToplevel = (cwd: string): Promise<string | undefined> =>
   new Promise((resolve) => {
     execFileCb("git", ["rev-parse", "--show-toplevel"], { cwd }, (error, stdout) => {
@@ -405,12 +427,12 @@ const INTERNAL_HEALER_PAYLOAD_KEYS = new Set([
   "triggerSource",
 ]);
 
-const stripInternalHealerKeys = (obj: Record<string, unknown>): Record<string, unknown> => {
+const stripInternalHealerKeys = <T extends object>(obj: T): T => {
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
     if (!INTERNAL_HEALER_PAYLOAD_KEYS.has(key)) cleaned[key] = value;
   }
-  return cleaned;
+  return cleaned as T;
 };
 
 const sanitizeExternalScheduleParams = (
@@ -422,7 +444,7 @@ const sanitizeExternalScheduleParams = (
       ? stripInternalHealerKeys(payload)
       : payload;
   return {
-    ...(stripInternalHealerKeys(rawParams as unknown as Record<string, unknown>) as unknown as DaemonFactoryScheduleUpsertParams),
+    ...stripInternalHealerKeys(rawParams),
     ...(cleanPayload !== undefined ? { payload: cleanPayload } : {}),
   };
 };
@@ -1424,15 +1446,11 @@ export class FabricDaemonServer {
         if (params.jobId) {
           const job = this.#factoryStore.getJob(params.jobId);
           if (job) {
-            const cpDefaults = this.#resolveCodingPipelineDefaultsForCwd(job.repoRoot ?? job.cwd);
-            const autoMergeCfg = normalizeAutoMergeConfig(
-              (job.payload.autoMerge as any) ?? (cpDefaults.defaultAutoMerge ? true : undefined),
-              cpDefaults,
-            );
-            const verifyCfg = normalizeVerifyConfig(
-              job.payload.verify as any,
-              job.repoRoot ?? job.cwd,
-              cpDefaults,
+            const jobCwd = job.repoRoot ?? job.cwd;
+            const { cpDefaults, verifyCfg, autoMergeCfg } = this.#resolveJobPipelinePolicy(
+              job.payload,
+              jobCwd,
+              jobCwd,
             );
             const shouldVerifyAfterMerge =
               Boolean(verifyCfg) &&
@@ -1807,9 +1825,34 @@ export class FabricDaemonServer {
       };
       this.#projectPipelineCache.set(matchedRepo.repoRoot, { mtimeMs, defaults: merged });
       return merged;
-    } catch {
+    } catch (error) {
+      process.stderr.write(
+        `[pi-fabric daemon] Failed to load project codingPipeline defaults for ${matchedRepo.repoRoot}: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
       return this.#codingPipelineDefaults;
     }
+  }
+
+  #resolveJobPipelinePolicy(
+    payload: Record<string, unknown>,
+    effectiveCwd: string,
+    policyCwd: string,
+  ): {
+    cpDefaults: DaemonCodingPipelineDefaults;
+    verifyCfg: ResolvedVerifyConfig | undefined;
+    autoMergeCfg: CodingPipelineAutoMergeConfig | undefined;
+  } {
+    const cpDefaults = this.#resolveCodingPipelineDefaultsForCwd(policyCwd);
+    const verifyCfg = normalizeVerifyConfig(
+      sanitizeVerifyInput(payload.verify),
+      effectiveCwd,
+      cpDefaults,
+    );
+    const autoMergeCfg = normalizeAutoMergeConfig(
+      sanitizeAutoMergeInput(payload.autoMerge) ?? (cpDefaults.defaultAutoMerge ? true : undefined),
+      cpDefaults,
+    );
+    return { cpDefaults, verifyCfg, autoMergeCfg };
   }
 
   #startBuildWatch(): void {
@@ -3511,21 +3554,14 @@ export class FabricDaemonServer {
     }
     effectiveText = this.#applyUpstreamDagHandoff(job, effectiveText);
 
-    const cpDefaults = this.#resolveCodingPipelineDefaultsForCwd(
-      worktreeMeta?.gitRoot ?? job.repoRoot ?? existingCp?.worktree?.gitRoot ?? job.cwd,
-    );
-    const verifyCfg = normalizeVerifyConfig(
-      payload.verify as any,
+    const { verifyCfg, autoMergeCfg } = this.#resolveJobPipelinePolicy(
+      payload,
       effectiveCwd,
-      cpDefaults,
+      worktreeMeta?.gitRoot ?? job.repoRoot ?? existingCp?.worktree?.gitRoot ?? job.cwd,
     );
     const autoCommit = (worktreeMeta || alreadyMergedCleanedUp)
       ? payload.autoCommit !== false
       : false;
-    const autoMergeCfg = normalizeAutoMergeConfig(
-      (payload.autoMerge as any) ?? (cpDefaults.defaultAutoMerge ? true : undefined),
-      cpDefaults,
-    );
     const commitMessage =
       typeof payload.commitMessage === "string" && payload.commitMessage.trim()
         ? payload.commitMessage.trim()
@@ -4967,9 +5003,7 @@ export class FabricDaemonServer {
       callerConversationId,
       ...rawRest
     } = rawParams;
-    const params = stripInternalHealerKeys(
-      rawRest as Record<string, unknown>,
-    ) as unknown as DaemonFactoryEnqueueParams;
+    const params: DaemonFactoryEnqueueParams = stripInternalHealerKeys(rawRest);
     if (params.cwd) {
       const resolvedCwd = path.resolve(params.cwd);
       this.#decisionSweeper.trackRoot(resolvedCwd);

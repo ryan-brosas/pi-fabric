@@ -16,6 +16,7 @@ import {
   type DaemonServerOptions,
 } from "../src/daemon.js";
 import { DaemonFactoryHealer } from "../src/daemon/factory-healer.js";
+import { reconcileRepoManifest } from "../src/daemon/factory-manifest.js";
 import type { ResolvedFactoryBreakerPolicy } from "../src/daemon/factory-store.js";
 import { readLogTail } from "../src/daemon/log-rotation.js";
 import { DAEMON_STATE_SCHEMA_VERSION, type DaemonFactoryEvent } from "../src/daemon/protocol.js";
@@ -1833,5 +1834,485 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     const logWithoutNewline = path.join(root, "single-raw.log");
     fs.writeFileSync(logWithoutNewline, "y".repeat(400), "utf8");
     expect(readLogTail(logWithoutNewline, 5, 64)).toBe("y".repeat(64));
+  });
+
+  it("16. escalates parent target when LLM heal job dead-letters, parks, or finishes unmerged", async () => {
+    const root = makeTempDir("pf-w7-llm-heal-fail-");
+    const store = await DaemonFactoryStore.open(path.join(root, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const decisionStore = new DecisionStore(
+      new MeshStore(path.join(root, ".pi", "fabric", "mesh"), 256 * 1024, 1_000),
+      { id: "healer", name: "healer", kind: "main" },
+    );
+
+    const healer = new DaemonFactoryHealer({
+      store,
+      enabled: true,
+      allowLlmHeal: true,
+      maxDeterministicAttempts: 1,
+      maxLlmAttempts: 1,
+      baseRetryDelayMs: 10,
+      isBreakerOpen: () => false,
+      mergeWorktree: async () => ({
+        merged: false,
+        strategy: "merge",
+        branch: "b",
+        targetBranch: "main",
+        cleanedUp: false,
+      }),
+      retryJob: (jobId) => store.retryJob(jobId),
+      enqueueHealJob: (params) => store.enqueueJob(params),
+      raiseDecision: ({ title, body, options }) =>
+        decisionStore.raise({
+          kind: "question",
+          title,
+          body,
+          ...(options ? { options } : {}),
+        }),
+      emitEvent: () => undefined,
+    });
+    cleanups.push(() => healer.close());
+
+    const queueConflictAndGetChild = async (origId: string): Promise<DaemonFactoryJob> => {
+      healer.handleEvent({
+        seq: 1,
+        id: `ev-park-${origId}`,
+        topic: "factory.worktree.parked",
+        source: "server",
+        jobId: origId,
+        conversationId: `job:${origId}`,
+        cwd: root,
+        payload: { parkReason: "conflicts", conflicts: ["shared.txt"] },
+        createdAt: Date.now(),
+      });
+      await waitFor(
+        () => (store.getHealState(`worktree:job:${origId}`)?.status === "llm_queued" ? true : undefined),
+        5_000,
+        `worktree:job:${origId} llm_queued`,
+      );
+      return store
+        .listJobs({ limit: 20 })
+        .find((j) => j.idempotencyKey === `heal:worktree:job:${origId}:llm:1`)!;
+    };
+
+    // Case A: child LLM heal job dead-letters.
+    const childA = await queueConflictAndGetChild("orig-a");
+    store.claimNextDueJobs(10, Date.now() + 1_000);
+    store.markJobRunning(childA.id, `job:${childA.id}`);
+    store.failJob(childA.id, "SyntaxError: bad patch", () => 0, Date.now());
+    healer.handleEvent({
+      seq: 2,
+      id: "ev-child-a-dl",
+      topic: "factory.job.dead_letter",
+      source: "engine",
+      jobId: childA.id,
+      conversationId: `job:${childA.id}`,
+      cwd: root,
+      payload: { kind: childA.kind, error: "SyntaxError: bad patch" },
+      createdAt: Date.now(),
+    });
+    const escalatedA = await waitFor(
+      () => {
+        const s = store.getHealState("worktree:job:orig-a");
+        return s?.status === "escalated" ? s : undefined;
+      },
+      5_000,
+      "parent A escalated after child dead-letter",
+    );
+    expect(store.getHealState(`job:${childA.id}`)?.status).toBe("suppressed");
+    expect(escalatedA.decisionId).toBeTruthy();
+
+    // Case B: child LLM heal worktree itself parks with conflicts.
+    const childB = await queueConflictAndGetChild("orig-b");
+    store.claimNextDueJobs(10, Date.now() + 1_000);
+    store.markJobRunning(childB.id, `job:${childB.id}`);
+    healer.handleEvent({
+      seq: 3,
+      id: "ev-child-b-parked",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: childB.id,
+      conversationId: `job:${childB.id}`,
+      cwd: root,
+      payload: { parkReason: "conflicts", conflicts: ["shared.txt"] },
+      createdAt: Date.now(),
+    });
+    const escalatedB = await waitFor(
+      () => {
+        const s = store.getHealState("worktree:job:orig-b");
+        return s?.status === "escalated" ? s : undefined;
+      },
+      5_000,
+      "parent B escalated after child parked",
+    );
+    expect(store.getHealState(`worktree:job:${childB.id}`)?.status).toBe("suppressed");
+    expect(escalatedB.decisionId).toBeTruthy();
+
+    // Case C: child LLM heal job completes without merging.
+    const childC = await queueConflictAndGetChild("orig-c");
+    store.claimNextDueJobs(10, Date.now() + 1_000);
+    store.markJobRunning(childC.id, `job:${childC.id}`);
+    store.completeJob(childC.id, { healed: false }, `job:${childC.id}`, Date.now());
+    healer.handleEvent({
+      seq: 4,
+      id: "ev-child-c-completed",
+      topic: "factory.job.completed",
+      source: "engine",
+      jobId: childC.id,
+      conversationId: `job:${childC.id}`,
+      cwd: root,
+      payload: { kind: childC.kind },
+      createdAt: Date.now(),
+    });
+    const escalatedC = await waitFor(
+      () => {
+        const s = store.getHealState("worktree:job:orig-c");
+        return s?.status === "escalated" ? s : undefined;
+      },
+      5_000,
+      "parent C escalated after child completed unmerged",
+    );
+    expect(escalatedC.decisionId).toBeTruthy();
+    expect(new Set([escalatedA.decisionId, escalatedB.decisionId, escalatedC.decisionId]).size).toBe(3);
+  });
+
+  it("17. fails closed on manifest actor name collisions and explicit conflicting actor ID upserts", async () => {
+    const root = makeTempDir("pf-w7-manifest-actor-collision-");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    const manifestPath = path.join(repoDir, ".pi", "factory.json");
+
+    const store = await DaemonFactoryStore.open(path.join(root, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const baseSchedule = {
+      slug: "keep-sched",
+      kind: "interval",
+      intervalMs: 60_000,
+      jobKind: "prompt",
+      prompt: "keep me",
+    };
+
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({ version: 1, schedules: [baseSchedule] }, null, 2),
+      "utf8",
+    );
+    const initialSync = reconcileRepoManifest(store, repoDir);
+    expect(initialSync.synced).toBe(true);
+    expect(store.listSchedules()).toHaveLength(1);
+    const schedId = store.listSchedules()[0]!.id;
+
+    const manualActor = store.upsertActor({
+      name: "reviewer",
+      cwd: repoDir,
+      definition: {
+        instructions: "manual instructions",
+        topics: ["factory.job.completed"],
+      },
+    });
+
+    // Manifest attempting to define an actor with the same (cwd, name) must fail closed without touching schedules or manual actor.
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          schedules: [baseSchedule],
+          actors: [
+            {
+              slug: "rev",
+              name: "reviewer",
+              definition: {
+                instructions: "manifest override attempt",
+                topics: ["factory.job.completed"],
+              },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const collisionSync = reconcileRepoManifest(store, repoDir);
+    expect(collisionSync.synced).toBe(false);
+    expect(collisionSync.error).toMatch(/conflicts with existing non-manifest actor/i);
+    expect(store.getActor(manualActor.id)?.definition.instructions).toBe("manual instructions");
+    expect(store.getSchedule(schedId)).toBeDefined();
+
+    // Two distinct manifest slugs claiming the same (cwd, name) must fail closed.
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          schedules: [baseSchedule],
+          actors: [
+            { slug: "a1", name: "dup-actor", definition: { instructions: "first", topics: ["*"] } },
+            { slug: "a2", name: "dup-actor", definition: { instructions: "second", topics: ["*"] } },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const dupSync = reconcileRepoManifest(store, repoDir);
+    expect(dupSync.synced).toBe(false);
+    expect(dupSync.error).toMatch(/Duplicate manifest actor/i);
+    expect(store.getSchedule(schedId)).toBeDefined();
+
+    // Direct explicit-ID upsert colliding on (cwd, name) throws instead of hijacking the manual actor.
+    expect(() =>
+      store.upsertActor({
+        id: "explicit-conflict-id",
+        name: "reviewer",
+        cwd: repoDir,
+        definition: { instructions: "hijack", topics: ["*"] },
+      }),
+    ).toThrow(/already exists with id/i);
+
+    // Two valid manifest actors can swap names cleanly across reconciles.
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          schedules: [baseSchedule],
+          actors: [
+            { slug: "a1", name: "alpha", definition: { instructions: "one", topics: ["*"] } },
+            { slug: "a2", name: "beta", definition: { instructions: "two", topics: ["*"] } },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    expect(reconcileRepoManifest(store, repoDir).synced).toBe(true);
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          schedules: [baseSchedule],
+          actors: [
+            { slug: "a1", name: "beta", definition: { instructions: "one", topics: ["*"] } },
+            { slug: "a2", name: "alpha", definition: { instructions: "two", topics: ["*"] } },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const swapSync = reconcileRepoManifest(store, repoDir);
+    expect(swapSync.synced).toBe(true);
+    expect(swapSync.actorsUpserted).toBe(2);
+    expect(swapSync.actorsRemoved).toBe(0);
+    expect(store.getActor("beta", repoDir)?.definition.instructions).toBe("one");
+    expect(store.getActor("alpha", repoDir)?.definition.instructions).toBe("two");
+  });
+
+  it("18. resolves stale DeadLetterTransient timers after manual retry and suppresses writes after close()", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    cleanups.push(() => {
+      process.off("unhandledRejection", onUnhandled);
+    });
+
+    // 18a. Stale DeadLetterTransient timer resolves cleanly if job was retried before timer fired.
+    const rootA = makeTempDir("pf-w7-healer-stale-dl-");
+    const storeA = await DaemonFactoryStore.open(path.join(rootA, "factory.sqlite"));
+    cleanups.push(() => storeA.close());
+
+    const retriedIds: string[] = [];
+    let escalatedCount = 0;
+    const healerA = new DaemonFactoryHealer({
+      store: storeA,
+      enabled: true,
+      allowLlmHeal: false,
+      maxDeterministicAttempts: 2,
+      maxLlmAttempts: 1,
+      baseRetryDelayMs: 60,
+      isBreakerOpen: () => false,
+      mergeWorktree: async () => ({
+        merged: false,
+        strategy: "merge",
+        branch: "b",
+        targetBranch: "main",
+        cleanedUp: false,
+      }),
+      retryJob: (jobId) => {
+        retriedIds.push(jobId);
+        return storeA.retryJob(jobId);
+      },
+      enqueueHealJob: (params) => storeA.enqueueJob(params),
+      raiseDecision: async () => {
+        escalatedCount += 1;
+        throw new Error("should not escalate");
+      },
+      emitEvent: () => undefined,
+    });
+    cleanups.push(() => healerA.close());
+
+    const jobA = storeA.enqueueJob({ prompt: "flaky network call", cwd: rootA, maxAttempts: 1 });
+    storeA.claimNextDueJobs(10, Date.now() + 1_000);
+    storeA.markJobRunning(jobA.id, `job:${jobA.id}`);
+    storeA.failJob(jobA.id, "HTTP 503 temporarily unavailable", () => 0, Date.now());
+
+    healerA.handleEvent({
+      seq: 1,
+      id: "ev-dl-transient",
+      topic: "factory.job.dead_letter",
+      source: "engine",
+      jobId: jobA.id,
+      cwd: rootA,
+      payload: { kind: jobA.kind, error: "HTTP 503 temporarily unavailable" },
+      createdAt: Date.now(),
+    });
+
+    await waitFor(
+      () => (storeA.getHealState(`job:${jobA.id}`)?.status === "retrying" ? true : undefined),
+      5_000,
+      "transient heal retrying",
+    );
+    expect(storeA.retryJob(jobA.id)?.status).toBe("Queued");
+
+    const resolvedState = await waitFor(
+      () => {
+        const s = storeA.getHealState(`job:${jobA.id}`);
+        return s?.status === "resolved" ? s : undefined;
+      },
+      5_000,
+      "stale transient timer resolved",
+    );
+    expect(retriedIds).toEqual([]);
+    expect(escalatedCount).toBe(0);
+    expect(resolvedState.deterministicAttempts).toBe(0);
+    expect(resolvedState.lastAction).toBe("AlreadyQueued");
+
+    // 18b. In-flight mergeWorktree rejection after close() writes nothing and triggers no unhandledRejection.
+    const rootB = makeTempDir("pf-w7-healer-close-guard-");
+    const storeB = await DaemonFactoryStore.open(path.join(rootB, "factory.sqlite"));
+    cleanups.push(() => storeB.close());
+
+    const upsertSpy = vi.spyOn(storeB, "upsertHealState");
+    let markMergeStarted!: () => void;
+    const mergeStarted = new Promise<void>((resolve) => {
+      markMergeStarted = resolve;
+    });
+    let rejectMerge!: (err: Error) => void;
+    const mergeGate = new Promise<never>((_resolve, reject) => {
+      rejectMerge = reject;
+    });
+
+    const healerB = new DaemonFactoryHealer({
+      store: storeB,
+      enabled: true,
+      allowLlmHeal: false,
+      maxDeterministicAttempts: 1,
+      maxLlmAttempts: 1,
+      baseRetryDelayMs: 10,
+      isBreakerOpen: () => false,
+      mergeWorktree: async () => {
+        markMergeStarted();
+        return mergeGate;
+      },
+      retryJob: (jobId) => storeB.retryJob(jobId),
+      enqueueHealJob: (params) => storeB.enqueueJob(params),
+      raiseDecision: async () => {
+        throw new Error("should not escalate after close");
+      },
+      emitEvent: () => undefined,
+    });
+    cleanups.push(() => healerB.close());
+
+    healerB.handleEvent({
+      seq: 1,
+      id: "ev-close-park",
+      topic: "factory.worktree.parked",
+      source: "server",
+      jobId: "close-1",
+      conversationId: "job:close-1",
+      cwd: rootB,
+      payload: { parkReason: "dirty_parent" },
+      createdAt: Date.now(),
+    });
+
+    await mergeStarted;
+    const writesBeforeClose = upsertSpy.mock.calls.length;
+    healerB.close();
+    rejectMerge(new Error("db closed during shutdown"));
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(upsertSpy.mock.calls.length).toBe(writesBeforeClose);
+    expect(storeB.getHealState("worktree:job:close-1")?.status).not.toBe("failed");
+    expect(unhandled).toEqual([]);
+  });
+
+  it("19. catches symlink-.. manifest escapes, matches symlinked repo roots, and matches ..foo child dirs", async () => {
+    const root = makeTempDir("pf-w7-containment-");
+    const outsideDir = path.join(root, "outside");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(path.join(outsideDir, "nested"), { recursive: true });
+    fs.mkdirSync(path.join(outsideDir, "sibling"), { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "secret.json"), JSON.stringify({ version: 1, schedules: [] }), "utf8");
+    fs.mkdirSync(path.join(repoDir, ".pi"), { recursive: true });
+    fs.symlinkSync(path.join(outsideDir, "nested"), path.join(repoDir, "escape"));
+
+    const store = await DaemonFactoryStore.open(path.join(root, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    // 19a. Schedule cwd with symlink/../segment cannot bypass containment via lexical path.resolve().
+    const manifestPath = path.join(repoDir, ".pi", "factory.json");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          schedules: [
+            {
+              slug: "escape-cwd",
+              kind: "interval",
+              intervalMs: 60_000,
+              jobKind: "prompt",
+              prompt: "escaped",
+              cwd: "escape/../sibling",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const cwdEscapeSync = reconcileRepoManifest(store, repoDir);
+    expect(cwdEscapeSync.synced).toBe(false);
+    expect(cwdEscapeSync.error).toMatch(/outside repository root/i);
+
+    // 19b. Symlinked .pi/factory.json with symlink/../secret.json target is rejected before reading.
+    fs.rmSync(manifestPath);
+    fs.symlinkSync("../escape/../secret.json", manifestPath);
+    const manifestEscapeSync = reconcileRepoManifest(store, repoDir);
+    expect(manifestEscapeSync.synced).toBe(false);
+    expect(manifestEscapeSync.error).toMatch(/outside repository root/i);
+
+    // 19c. Symlinked watched repo root matches realpath subdirs, and "..foo" child dirs are treated as inside repo.
+    const repoLink = path.join(root, "repo-link");
+    fs.symlinkSync(repoDir, repoLink);
+    store.upsertRepo(repoLink, { enabled: true });
+
+    const subDir = path.join(fs.realpathSync(repoDir), "sub");
+    const dotDotFooDir = path.join(repoDir, "..foo");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(dotDotFooDir, { recursive: true });
+
+    expect(store.findEnabledRepoForCwd(subDir)?.repoRoot).toBe(path.resolve(repoLink));
+    expect(store.findEnabledRepoForCwd(dotDotFooDir)?.repoRoot).toBe(path.resolve(repoLink));
+    expect(store.findEnabledRepoForCwd(outsideDir)).toBeUndefined();
   });
 });

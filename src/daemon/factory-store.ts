@@ -14,6 +14,7 @@ import {
 } from "../verified/daemon.js";
 import { nextCronAt, validateCron } from "./cron.js";
 import { MAX_STORED_FACTORY_EVENTS, matchFactoryTopic } from "./factory-events.js";
+import { checkpointSqliteWal } from "./index-db.js";
 import type {
   DaemonFactoryActor,
   DaemonFactoryActorDefinition,
@@ -35,6 +36,19 @@ import type {
   DaemonFactoryScheduleUpsertParams,
   DaemonFactoryStatusSnapshot,
 } from "./protocol.js";
+
+const canonicalPathOrResolve = (targetPath: string): string => {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+};
+
+const isPathInsideDir = (parentDir: string, childPath: string): boolean => {
+  const rel = path.relative(parentDir, childPath);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+};
 
 export interface FactoryHealStateRecord {
   targetKey: string;
@@ -1772,10 +1786,16 @@ export class DaemonFactoryStore {
       ? { ...params.definition, limits }
       : params.definition;
     const cwd = path.resolve(params.cwd);
-    const existing =
-      (params.id ? this.getActor(params.id) : undefined) ??
-      this.getActor(params.name, cwd);
-    const id = existing?.id ?? params.id?.trim() ?? `actor-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const requestedId = params.id?.trim() || undefined;
+    const existingById = requestedId ? this.getActor(requestedId) : undefined;
+    const existingByCwdName = this.getActor(params.name, cwd);
+    if (requestedId && existingByCwdName && existingByCwdName.id !== requestedId) {
+      throw new Error(
+        `Factory actor "${params.name}" in ${cwd} already exists with id "${existingByCwdName.id}" (cannot upsert as "${requestedId}")`,
+      );
+    }
+    const existing = existingById ?? existingByCwdName;
+    const id = existing?.id ?? requestedId ?? `actor-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const enabled = params.enabled ?? existing?.enabled ?? true;
     const meshRoot = params.meshRoot !== undefined ? path.resolve(params.meshRoot) : existing?.meshRoot;
 
@@ -2610,11 +2630,13 @@ export class DaemonFactoryStore {
   /** Find the deepest enabled watched repository containing `cwd`. */
   findEnabledRepoForCwd(cwd: string): DaemonFactoryRepoRecord | undefined {
     const resolvedCwd = path.resolve(cwd);
+    const realCwd = canonicalPathOrResolve(resolvedCwd);
     let matchedRepo: DaemonFactoryRepoRecord | undefined;
     for (const repo of this.listRepos()) {
       if (!repo.enabled) continue;
-      const rel = path.relative(repo.repoRoot, resolvedCwd);
-      const inside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+      const inside =
+        isPathInsideDir(repo.repoRoot, resolvedCwd) ||
+        isPathInsideDir(canonicalPathOrResolve(repo.repoRoot), realCwd);
       if (!inside) continue;
       if (!matchedRepo || repo.repoRoot.length > matchedRepo.repoRoot.length) {
         matchedRepo = repo;
@@ -2699,8 +2721,7 @@ export class DaemonFactoryStore {
 
   /** Truncate SQLite WAL into main database frames when no writers hold locks. */
   checkpointWal(): boolean {
-    const rows = this.#db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").all() as Array<{ busy?: number }>;
-    return rows.length > 0 && Number(rows[0]?.busy ?? 1) === 0;
+    return checkpointSqliteWal(this.#db);
   }
 
   close(): void {

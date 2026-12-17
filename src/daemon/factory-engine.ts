@@ -590,9 +590,7 @@ export class DaemonFactoryEngine {
       if (event.cwd && actor.meshRoot && path.resolve(event.cwd) !== actor.cwd) continue;
       if (!shouldDispatchFactoryEventToActor(event, actor).dispatch) continue;
       const scopeKey = `factory:${actor.id}`;
-      const matchedRepo = this.#store.findEnabledRepoForCwd(actor.cwd);
-      const repoRoot = matchedRepo?.repoRoot ?? path.resolve(actor.cwd);
-      const repoScopeKey = matchedRepo ? `repo:${matchedRepo.repoRoot}` : undefined;
+      const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(actor.cwd);
       const triggered = this.#store.enqueueTriggeredJob(
         {
           kind: "actor_turn",
@@ -642,9 +640,14 @@ export class DaemonFactoryEngine {
     for (const waiter of waiters) waiter.resolve(job);
   }
 
+  #resolveRepoScopeForCwd(cwd: string): { repoRoot: string; repoScopeKey?: string } {
+    const matched = this.#store.findEnabledRepoForCwd(cwd);
+    const repoRoot = matched?.repoRoot ?? path.resolve(cwd);
+    return matched ? { repoRoot, repoScopeKey: `repo:${matched.repoRoot}` } : { repoRoot };
+  }
+
   #repoBreakerScopeForRoot(repoRoot: string): string | undefined {
-    const matched = this.#store.findEnabledRepoForCwd(repoRoot);
-    return matched ? `repo:${matched.repoRoot}` : undefined;
+    return this.#resolveRepoScopeForCwd(repoRoot).repoScopeKey;
   }
 
   #repoBreakerScopeForJob(job: DaemonFactoryJob): string | undefined {
@@ -775,9 +778,7 @@ export class DaemonFactoryEngine {
       const dueSchedules = claimPaused ? [] : this.#store.claimDueSchedules(now);
       for (const { schedule, dueAt } of dueSchedules) {
         const scopeKey = `schedule:${schedule.id}`;
-        const matchedRepo = this.#store.findEnabledRepoForCwd(schedule.cwd);
-        const repoRoot = matchedRepo?.repoRoot ?? path.resolve(schedule.cwd);
-        const repoScopeKey = matchedRepo ? `repo:${matchedRepo.repoRoot}` : undefined;
+        const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(schedule.cwd);
         const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, schedule.limits);
         const triggered = this.#store.enqueueTriggeredJob(
           {
@@ -1035,9 +1036,7 @@ export class DaemonFactoryEngine {
       }
       const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, actor.definition.limits);
       const message = event.text ?? `Mesh event on ${event.topic} from ${event.from.name}`;
-      const matchedRepo = this.#store.findEnabledRepoForCwd(actor.cwd);
-      const repoRoot = matchedRepo?.repoRoot ?? path.resolve(actor.cwd);
-      const repoScopeKey = matchedRepo ? `repo:${matchedRepo.repoRoot}` : undefined;
+      const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(actor.cwd);
       const triggered = this.#store.enqueueTriggeredJob(
         {
           kind: "actor_turn",

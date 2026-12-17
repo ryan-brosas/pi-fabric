@@ -44,11 +44,23 @@ function repoHashPrefix(repoRoot: string): string {
   return `manifest:${hash}:`;
 }
 
-function resolvePathStrict(inputPath: string, label: string, maxSymlinks = 32): string {
-  const resolved = path.resolve(inputPath);
-  const parsed = path.parse(resolved);
-  const queue = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
-  let current = parsed.root;
+function resolvePathStrict(
+  inputPath: string,
+  label: string,
+  maxSymlinks = 32,
+  baseDir?: string,
+): string {
+  let current: string;
+  let queue: string[];
+  if (path.isAbsolute(inputPath)) {
+    const parsed = path.parse(inputPath);
+    current = parsed.root;
+    queue = inputPath.slice(parsed.root.length).split(/[\\/]+/).filter(Boolean);
+  } else {
+    const resolvedBase = path.resolve(baseDir ?? process.cwd());
+    current = resolvePathStrict(resolvedBase, `${label} base`, maxSymlinks);
+    queue = inputPath.split(/[\\/]+/).filter(Boolean);
+  }
   let symlinkHops = 0;
   let seenMissing = false;
 
@@ -57,6 +69,7 @@ function resolvePathStrict(inputPath: string, label: string, maxSymlinks = 32): 
     if (seg === ".") continue;
     if (seg === "..") {
       current = path.dirname(current);
+      seenMissing = false;
       continue;
     }
     const next = path.join(current, seg);
@@ -83,13 +96,13 @@ function resolvePathStrict(inputPath: string, label: string, maxSymlinks = 32): 
         throw new Error(`${label} exceeded symlink resolution limit (${maxSymlinks}): ${inputPath}`);
       }
       const linkTarget = fs.readlinkSync(next);
-      const resolvedTarget = path.isAbsolute(linkTarget)
-        ? path.resolve(linkTarget)
-        : path.resolve(current, linkTarget);
-      const targetParsed = path.parse(resolvedTarget);
-      const targetSegs = resolvedTarget.slice(targetParsed.root.length).split(path.sep).filter(Boolean);
-      current = targetParsed.root;
-      queue.unshift(...targetSegs);
+      if (path.isAbsolute(linkTarget)) {
+        const targetParsed = path.parse(linkTarget);
+        current = targetParsed.root;
+        queue.unshift(...linkTarget.slice(targetParsed.root.length).split(/[\\/]+/).filter(Boolean));
+      } else {
+        queue.unshift(...linkTarget.split(/[\\/]+/).filter(Boolean));
+      }
       seenMissing = false;
       continue;
     }
@@ -106,7 +119,7 @@ function assertContainedPath(repoRoot: string, rawPath: string, label: string): 
     throw new Error(`${label} escapes repository root (${resolvedRepo}): ${rawPath}`);
   }
   const realRepo = resolvePathStrict(resolvedRepo, `${label} repository root`);
-  const realCandidate = resolvePathStrict(candidate, label);
+  const realCandidate = resolvePathStrict(rawPath, label, 32, resolvedRepo);
   const realRel = path.relative(realRepo, realCandidate);
   if (realRel === ".." || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
     throw new Error(`${label} resolves outside repository root (${resolvedRepo}): ${rawPath}`);
@@ -199,45 +212,39 @@ interface ParsedManifest {
   actors: DaemonFactoryActorUpsertParams[];
 }
 
-function parseScheduleEntry(
-  rawEntry: unknown,
-  index: number,
-  prefix: string,
-  repoRoot: string,
-  seenSlugs: Set<string>,
-): DaemonFactoryScheduleUpsertParams {
-  const label = `schedules[${index}]`;
-  const entry = asRecord(rawEntry, label);
-  assertSafeSecuritySurface(entry, label);
-  const slug = readEntrySlug(entry, label);
-  if (seenSlugs.has(slug)) {
-    throw new Error(`Duplicate manifest schedule slug: ${slug}`);
-  }
-  seenSlugs.add(slug);
-
+function parseScheduleTiming(
+  entry: Record<string, unknown>,
+  label: string,
+): { kind: DaemonFactoryScheduleKind; cronExpr?: string; intervalMs?: number; runAt?: number } {
   const kind = entry.kind;
   if (typeof kind !== "string" || !VALID_SCHEDULE_KINDS.has(kind as DaemonFactoryScheduleKind)) {
     throw new Error(`${label}.kind must be cron, interval, or once`);
   }
-  const cronExpr = typeof entry.cronExpr === "string" ? entry.cronExpr.trim() : undefined;
-  const intervalMs = typeof entry.intervalMs === "number" ? entry.intervalMs : undefined;
-  const runAt = typeof entry.runAt === "number" ? entry.runAt : undefined;
   if (kind === "cron") {
+    const cronExpr = typeof entry.cronExpr === "string" ? entry.cronExpr.trim() : "";
     if (!cronExpr) throw new Error(`${label}.cronExpr is required for cron schedules`);
     validateCron(cronExpr);
-  } else if (kind === "interval") {
+    return { kind: "cron", cronExpr };
+  }
+  if (kind === "interval") {
+    const intervalMs = typeof entry.intervalMs === "number" ? entry.intervalMs : undefined;
     if (intervalMs === undefined || !Number.isFinite(intervalMs) || intervalMs < 50) {
       throw new Error(`${label}.intervalMs must be >= 50`);
     }
-  } else if (runAt === undefined || !Number.isFinite(runAt)) {
+    return { kind: "interval", intervalMs: Math.trunc(intervalMs) };
+  }
+  const runAt = typeof entry.runAt === "number" ? entry.runAt : undefined;
+  if (runAt === undefined || !Number.isFinite(runAt)) {
     throw new Error(`${label}.runAt must be a finite epoch millisecond timestamp`);
   }
+  return { kind: "once", runAt: Math.trunc(runAt) };
+}
 
-  const jobKind = (entry.jobKind ?? "prompt") as DaemonFactoryJobKind;
-  if (typeof entry.jobKind !== "undefined" && (typeof entry.jobKind !== "string" || !VALID_JOB_KINDS.has(jobKind))) {
-    throw new Error(`${label}.jobKind must be prompt, agent, or actor_turn`);
-  }
-
+function parseSchedulePayload(
+  entry: Record<string, unknown>,
+  jobKind: DaemonFactoryJobKind,
+  label: string,
+): Record<string, unknown> {
   const rawPayload =
     entry.payload !== undefined
       ? entry.payload
@@ -255,17 +262,42 @@ function parseScheduleEntry(
     if (typeof payload.message !== "string") {
       throw new Error(`${label}.payload.message is required for actor_turn schedules`);
     }
-  } else {
-    const text =
-      typeof payload.task === "string"
-        ? payload.task
-        : typeof payload.prompt === "string"
-          ? payload.prompt
-          : "";
-    if (!text.trim()) {
-      throw new Error(`${label}.payload requires a non-empty task or prompt`);
-    }
+    return payload;
   }
+  const text =
+    typeof payload.task === "string"
+      ? payload.task
+      : typeof payload.prompt === "string"
+        ? payload.prompt
+        : "";
+  if (!text.trim()) {
+    throw new Error(`${label}.payload requires a non-empty task or prompt`);
+  }
+  return payload;
+}
+
+function parseScheduleEntry(
+  rawEntry: unknown,
+  index: number,
+  prefix: string,
+  repoRoot: string,
+  seenSlugs: Set<string>,
+): DaemonFactoryScheduleUpsertParams {
+  const label = `schedules[${index}]`;
+  const entry = asRecord(rawEntry, label);
+  assertSafeSecuritySurface(entry, label);
+  const slug = readEntrySlug(entry, label);
+  if (seenSlugs.has(slug)) {
+    throw new Error(`Duplicate manifest schedule slug: ${slug}`);
+  }
+  seenSlugs.add(slug);
+
+  const timing = parseScheduleTiming(entry, label);
+  const jobKind = (entry.jobKind ?? "prompt") as DaemonFactoryJobKind;
+  if (typeof entry.jobKind !== "undefined" && (typeof entry.jobKind !== "string" || !VALID_JOB_KINDS.has(jobKind))) {
+    throw new Error(`${label}.jobKind must be prompt, agent, or actor_turn`);
+  }
+  const payload = parseSchedulePayload(entry, jobKind, label);
 
   const cwd =
     typeof entry.cwd === "string" && entry.cwd.trim()
@@ -285,10 +317,7 @@ function parseScheduleEntry(
   return {
     id: `${prefix}sched:${slug}`,
     name,
-    kind: kind as DaemonFactoryScheduleKind,
-    ...(cronExpr !== undefined ? { cronExpr } : {}),
-    ...(intervalMs !== undefined ? { intervalMs: Math.trunc(intervalMs) } : {}),
-    ...(runAt !== undefined ? { runAt: Math.trunc(runAt) } : {}),
+    ...timing,
     jobKind,
     payload,
     ...(pool !== undefined ? { pool } : {}),
@@ -300,43 +329,22 @@ function parseScheduleEntry(
   };
 }
 
-function parseActorEntry(
-  rawEntry: unknown,
-  index: number,
-  prefix: string,
-  repoRoot: string,
-  seenSlugs: Set<string>,
-): DaemonFactoryActorUpsertParams {
-  const label = `actors[${index}]`;
-  const entry = asRecord(rawEntry, label);
-  assertSafeSecuritySurface(entry, label);
-  const slug = readEntrySlug(entry, label);
-  if (seenSlugs.has(slug)) {
-    throw new Error(`Duplicate manifest actor slug: ${slug}`);
+function parseNonEmptyStringList(raw: unknown, fieldLabel: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || !raw.every((item) => typeof item === "string" && item.trim())) {
+    throw new Error(`${fieldLabel} must be an array of non-empty strings`);
   }
-  seenSlugs.add(slug);
+  return raw.map((item) => item.trim());
+}
 
-  const defRaw = asRecord(entry.definition, `${label}.definition`);
+function parseActorDefinition(rawDef: unknown, label: string): DaemonFactoryActorDefinition {
+  const defRaw = asRecord(rawDef, `${label}.definition`);
   assertSafeSecuritySurface(defRaw, `${label}.definition`);
   if (typeof defRaw.instructions !== "string" || !defRaw.instructions.trim()) {
     throw new Error(`${label}.definition.instructions must be a non-empty string`);
   }
-  const topics =
-    defRaw.topics === undefined
-      ? undefined
-      : Array.isArray(defRaw.topics) && defRaw.topics.every((item) => typeof item === "string" && item.trim())
-        ? defRaw.topics.map((item) => item.trim())
-        : (() => {
-            throw new Error(`${label}.definition.topics must be an array of non-empty strings`);
-          })();
-  const tools =
-    defRaw.tools === undefined
-      ? undefined
-      : Array.isArray(defRaw.tools) && defRaw.tools.every((item) => typeof item === "string" && item.trim())
-        ? defRaw.tools.map((item) => item.trim())
-        : (() => {
-            throw new Error(`${label}.definition.tools must be an array of non-empty strings`);
-          })();
+  const topics = parseNonEmptyStringList(defRaw.topics, `${label}.definition.topics`);
+  const tools = parseNonEmptyStringList(defRaw.tools, `${label}.definition.tools`);
 
   if (
     defRaw.delivery !== undefined &&
@@ -355,7 +363,8 @@ function parseActorEntry(
   }
   const thinking = defRaw.thinking !== undefined && isFabricThinking(defRaw.thinking) ? defRaw.thinking : undefined;
   const limits = parseBreakerLimits(defRaw.limits, `${label}.definition`);
-  const definition: DaemonFactoryActorDefinition = {
+
+  return {
     instructions: defRaw.instructions,
     ...(typeof defRaw.model === "string" && defRaw.model.trim() ? { model: defRaw.model.trim() } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
@@ -378,7 +387,25 @@ function parseActorEntry(
       : {}),
     ...(limits ? { limits } : {}),
   };
+}
 
+function parseActorEntry(
+  rawEntry: unknown,
+  index: number,
+  prefix: string,
+  repoRoot: string,
+  seenSlugs: Set<string>,
+): DaemonFactoryActorUpsertParams {
+  const label = `actors[${index}]`;
+  const entry = asRecord(rawEntry, label);
+  assertSafeSecuritySurface(entry, label);
+  const slug = readEntrySlug(entry, label);
+  if (seenSlugs.has(slug)) {
+    throw new Error(`Duplicate manifest actor slug: ${slug}`);
+  }
+  seenSlugs.add(slug);
+
+  const definition = parseActorDefinition(entry.definition, label);
   const cwd =
     typeof entry.cwd === "string" && entry.cwd.trim()
       ? assertContainedPath(repoRoot, entry.cwd.trim(), `${label}.cwd`)
@@ -429,8 +456,15 @@ function parseFactoryManifest(rawText: string, repoRoot: string): ParsedManifest
       throw new Error(".pi/factory.json actors must be an array");
     }
     const seen = new Set<string>();
+    const seenActorKeys = new Set<string>();
     for (let i = 0; i < rootObj.actors.length; i += 1) {
-      actors.push(parseActorEntry(rootObj.actors[i], i, prefix, repoRoot, seen));
+      const actor = parseActorEntry(rootObj.actors[i], i, prefix, repoRoot, seen);
+      const actorKey = `${actor.cwd}\0${actor.name}`;
+      if (seenActorKeys.has(actorKey)) {
+        throw new Error(`Duplicate manifest actor "${actor.name}" in ${actor.cwd}`);
+      }
+      seenActorKeys.add(actorKey);
+      actors.push(actor);
     }
   }
 
@@ -553,6 +587,23 @@ export function reconcileRepoManifest(
   const desiredScheduleIds = new Set(parsed.schedules.map((s) => s.id!));
   const desiredActorIds = new Set(parsed.actors.map((a) => a.id!));
 
+  for (const actor of parsed.actors) {
+    const existing = store.getActor(actor.name, actor.cwd);
+    if (existing && existing.id !== actor.id && !existing.id.startsWith(prefix)) {
+      const message = `Manifest actor "${actor.name}" in ${actor.cwd} conflicts with existing non-manifest actor (${existing.id})`;
+      store.upsertRepo(resolvedRoot, { lastError: message }, now);
+      return {
+        repoRoot: resolvedRoot,
+        synced: false,
+        schedulesUpserted: 0,
+        schedulesRemoved: 0,
+        actorsUpserted: 0,
+        actorsRemoved: 0,
+        error: message,
+      };
+    }
+  }
+
   let schedulesRemoved = 0;
   for (const sched of store.listSchedules()) {
     if (sched.id.startsWith(prefix) && !desiredScheduleIds.has(sched.id)) {
@@ -563,12 +614,19 @@ export function reconcileRepoManifest(
     store.upsertSchedule(sched, now);
   }
 
+  const desiredOwnerByCwdName = new Map(
+    parsed.actors.map((a) => [`${path.resolve(a.cwd)}\0${a.name}`, a.id!]),
+  );
   let actorsRemoved = 0;
   for (const actor of store.listActors()) {
-    if (actor.id.startsWith(prefix) && !desiredActorIds.has(actor.id)) {
+    if (!actor.id.startsWith(prefix)) continue;
+    const removedBecauseUnused = !desiredActorIds.has(actor.id);
+    const desiredOwnerId = desiredOwnerByCwdName.get(`${path.resolve(actor.cwd)}\0${actor.name}`);
+    const collidesWithSwap = desiredOwnerId !== undefined && desiredOwnerId !== actor.id;
+    if (removedBecauseUnused || collidesWithSwap) {
       const removed = store.deleteActor(actor.id);
       if (removed) {
-        actorsRemoved += 1;
+        if (removedBecauseUnused) actorsRemoved += 1;
         options.onActorRemoved?.(removed.id);
       }
     }
