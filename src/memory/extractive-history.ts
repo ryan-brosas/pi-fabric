@@ -8,8 +8,8 @@ import {
   type ExtractiveCandidate,
 } from "./extractive-index.js";
 
-export const EXTRACTIVE_CUSTOM_TYPE = "fabric-extractive-history";
-export const EXTRACTIVE_RUBRIC_VERSION = "salience-v1";
+const EXTRACTIVE_CUSTOM_TYPE = "fabric-extractive-history";
+const EXTRACTIVE_RUBRIC_VERSION = "salience-v1";
 const unit = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1;
 
 /** Salience only: even probability 1 never validates a source's truth. */
@@ -39,7 +39,7 @@ export function validateExtractiveAnswers(result: ClassifierResult, ids: string[
   return new Map(ids.map((id, i) => [id, values[i]!]));
 }
 
-export function extractiveClassifierContext(candidates: ExtractiveCandidate[]): ClassifierContext {
+function extractiveClassifierContext(candidates: ExtractiveCandidate[]): ClassifierContext {
   const questions: ClassifierContext["questions"] = {};
   const records = candidates.map((candidate, i) => {
     const id = `c${i}`;

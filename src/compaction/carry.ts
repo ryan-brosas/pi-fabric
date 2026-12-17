@@ -42,7 +42,7 @@ const carryBoundsError = (items: readonly string[]): string | undefined => {
 };
 
 /** Validates a persisted entry; a malformed one fails closed to no carry. */
-export const decodeCarryEntryData = (data: unknown): string[] | undefined => {
+const decodeCarryEntryData = (data: unknown): string[] | undefined => {
   if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
   const record = data as Record<string, unknown>;
   if (record.version !== 1 || !isStringArray(record.items)) return undefined;

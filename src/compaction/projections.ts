@@ -42,8 +42,8 @@ const MAX_FABRIC_RUN_EARLIER_NAME = 48;
 const MAX_FABRIC_RUN_STATUS_NAME = 96;
 // Every earlier user message renders verbatim while it fits; the count bound
 // only matters for sessions with many messages, which then keep earliest and latest.
-export const MAX_EARLIER_USERS = 64;
-export const MAX_USER_MESSAGE_BYTES = 2048;
+const MAX_EARLIER_USERS = 64;
+const MAX_USER_MESSAGE_BYTES = 2048;
 export const MAX_FILES_PER_KIND = 24;
 const MAX_ACTIVITY = 48;
 export const MAX_UNRESOLVED = 24;
@@ -97,7 +97,7 @@ const customMessageLine = (
 // Fabric's own per-run setup calls. A successful one says nothing about the work,
 // so it never takes a line in activity, turn or transcript views. Failures stay.
 const ROUTINE_REFS: ReadonlySet<string> = new Set(["native.load", "fabric.discovery.compatibility"]);
-export const isRoutineOperation = (event: CompactionEvent): boolean =>
+const isRoutineOperation = (event: CompactionEvent): boolean =>
   event.kind === "fabricOperation" && event.outcome === "succeeded" && ROUTINE_REFS.has(event.ref);
 
 const pathOf = (args: Record<string, unknown>): string | undefined => {

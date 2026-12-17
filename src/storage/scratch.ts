@@ -4,11 +4,11 @@ import path from "node:path";
 import { currentOwnerIdentity, ownerIdentityFields, ownerLiveness } from "../core/atomic-write.js";
 
 export const SCRATCH_OWNER_FILE = ".fabric-scratch.json";
-export const SCRATCH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
-export const SCRATCH_RECENT_MS = 60 * 60 * 1_000;
-export const SCRATCH_ORPHAN_GRACE_MS = 6 * 60 * 60 * 1_000;
-export const SCRATCH_MAX_BYTES = 128 * 1024 * 1024;
-export const SCRATCH_MAX_ITEMS = 256;
+const SCRATCH_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
+const SCRATCH_RECENT_MS = 60 * 60 * 1_000;
+const SCRATCH_ORPHAN_GRACE_MS = 6 * 60 * 60 * 1_000;
+const SCRATCH_MAX_BYTES = 128 * 1024 * 1024;
+const SCRATCH_MAX_ITEMS = 256;
 type ScratchKind = "output" | "shell" | "checkpoint" | "audit";
 const prefixes: Record<ScratchKind, string> = {
   output: "pi-fabric-output-",
@@ -210,7 +210,7 @@ export const sweepScratch = async (options: ScratchSweepOptions): Promise<Scratc
 
 const pending = new Map<string, Promise<unknown>>();
 const lastSweep = new Map<string, number>();
-export const scheduleScratchSweep = (tempRoot = os.tmpdir()): void => {
+const scheduleScratchSweep = (tempRoot = os.tmpdir()): void => {
   if (pending.has(tempRoot) || Date.now() - (lastSweep.get(tempRoot) ?? 0) < 60_000) return;
   lastSweep.set(tempRoot, Date.now());
   if (lastSweep.size > 8) lastSweep.delete(lastSweep.keys().next().value!);

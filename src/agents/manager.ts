@@ -155,7 +155,6 @@ import { budgetAdmits } from "../verified/budget.js";
 import { readJsonlPage } from "../log-tail.js";
 import {
   canRemoveManagedRunRoot,
-  heartbeatRunRoot,
   markRunRootActive,
   markRunRootClosed,
   removeEmptyRunRoot,
@@ -3119,7 +3118,7 @@ export class AgentManager {
 
   async #runRetentionSweep(now = Date.now()): Promise<void> {
     if (this.#managedTempRoot) {
-      heartbeatRunRoot(this.#runRoot, now);
+      markRunRootActive(this.#runRoot, now);
       sweepTempRunRoots({
         tempRoot: os.tmpdir(),
         currentRoot: this.#runRoot,

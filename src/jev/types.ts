@@ -1,5 +1,5 @@
 export type JevJson = null | boolean | number | string | JevJson[] | { [key: string]: JevJson };
-export type JevDescription = string | JevJson[] | { [key: string]: JevJson };
+type JevDescription = string | JevJson[] | { [key: string]: JevJson };
 export type JevQuestion =
   | { type: "noul"; instructions: JevDescription; criteria?: { true?: JevDescription; false?: JevDescription } }
   | { type: "choice"; instructions: JevDescription; criteria: Record<string, JevDescription | null> }

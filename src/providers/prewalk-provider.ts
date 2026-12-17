@@ -40,7 +40,7 @@ const descriptors: FabricActionDescriptor[] = [
 
 // Argument repair derives from the action schemas plus the shared synonym
 // lexicon; no prewalk-specific table remains.
-export const normalizePrewalkArgs = actionArgNormalizer(() => descriptors);
+const normalizePrewalkArgs = actionArgNormalizer(() => descriptors);
 
 export class PrewalkProvider implements FabricProvider {
   readonly name = "prewalk";

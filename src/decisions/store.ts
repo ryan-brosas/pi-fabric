@@ -10,12 +10,12 @@ import type { MeshIdentity, MeshStateEntry, MeshStore } from "../mesh/store.js";
 // escalating decision moves along a chain of holders frozen at raise time;
 // each move is the same compare-and-swap, so exactly one mover wins.
 
-export type DecisionKind = "approval" | "question" | "escalation";
-export type DecisionInput = "text" | "confirm" | "select" | "editor";
+type DecisionKind = "approval" | "question" | "escalation";
+type DecisionInput = "text" | "confirm" | "select" | "editor";
 export type DecisionStatus = "open" | "answered" | "expired" | "cancelled";
 export type DecisionHolder = "root" | "user" | `supervisor:${string}`;
 
-export interface DecisionOption {
+interface DecisionOption {
   id: string;
   label: string;
 }
@@ -23,7 +23,7 @@ export interface DecisionOption {
 /** Who gave an answer, as the answering surface reports it. Older records omit it. */
 export type DecisionAnswererKind = "person" | "agent";
 
-export interface DecisionAnswer {
+interface DecisionAnswer {
   optionId?: string;
   text?: string;
   answeredBy: string;
@@ -79,7 +79,7 @@ const tellLocalListeners = (root: string | undefined, change: DecisionChange, re
   }
 };
 
-export type DecisionOnExpire = "cancel" | "default" | "escalate";
+type DecisionOnExpire = "cancel" | "default" | "escalate";
 
 export interface DecisionEscalation {
   /** Holders in order, frozen at raise time; `chain[0]` is the first holder. */
@@ -90,7 +90,7 @@ export interface DecisionEscalation {
   onFinal: "cancel" | "default";
 }
 
-export interface DecisionHistoryEntry {
+interface DecisionHistoryEntry {
   holder: DecisionHolder;
   until: number;
   reason: "expired" | "escalated";
@@ -143,7 +143,7 @@ export const MAX_OPEN_DECISIONS = 200;
 export const MAX_ESCALATION_HOPS = 8;
 export const MIN_ESCALATION_HOP_MS = 1_000;
 export const MAX_ESCALATION_HOP_MS = 7 * 24 * 60 * 60 * 1_000;
-export const DEFAULT_ESCALATION_HOP_MS = 10 * 60 * 1_000;
+const DEFAULT_ESCALATION_HOP_MS = 10 * 60 * 1_000;
 export const MAX_ESCALATION_REASON_CHARS = 500;
 const MAX_STORED_DECISIONS = 500;
 const RESOLVED_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -177,7 +177,7 @@ export const assertDecisionId = (value: unknown): string => {
   return value;
 };
 
-export const decisionHolderValue = (value: unknown): DecisionHolder => {
+const decisionHolderValue = (value: unknown): DecisionHolder => {
   if (value === undefined) return "user";
   if (value === "root" || value === "user") return value;
   if (typeof value === "string" && value.startsWith("supervisor:") && PARTICIPANT_ID.test(value.slice(11))) {
@@ -246,7 +246,7 @@ const escalationValue = (
 };
 
 /** Validate raise arguments into an open record; throws on any malformed field. */
-export const buildDecisionRecord = (
+const buildDecisionRecord = (
   input: DecisionRaiseInput,
   raisedBy: DecisionRecord["raisedBy"],
   now = Date.now(),
@@ -339,7 +339,7 @@ export interface DecisionAnswerInput {
 }
 
 /** Validate an answer against an open record; returns the answer payload. */
-export const validateDecisionAnswer = (
+const validateDecisionAnswer = (
   record: DecisionRecord,
   input: DecisionAnswerInput,
 ): { optionId?: string; text?: string } => {

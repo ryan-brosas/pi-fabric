@@ -18,7 +18,7 @@ import type { PendingFabricHandoff } from "./handoff.js";
 // with the exploration already done and the reasoning still on the frontier model.
 export const PREWALK_PLAN_MESSAGE_TYPE = "pi-fabric-prewalk-plan";
 
-export const prewalkPlanPrompt = (model: string): string =>
+const prewalkPlanPrompt = (model: string): string =>
   [
     `Prewalk plan checkpoint → ${model}: no plan is recorded for this task, so this boundary is withheld — the executor inherits only this transcript.`,
     "Raw reasoning replay is not guaranteed: when the executor cannot replay this model's thinking, a bounded advisory digest of its recent lines may be delivered with the continuation, but it is deliberation, not commitments, and does not replace the explicit plan.",

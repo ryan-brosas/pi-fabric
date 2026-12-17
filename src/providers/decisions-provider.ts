@@ -164,7 +164,7 @@ const descriptors: FabricActionDescriptor[] = [
   },
 ];
 
-export const normalizeDecisionsArgs = actionArgNormalizer(() => descriptors);
+const normalizeDecisionsArgs = actionArgNormalizer(() => descriptors);
 
 const MAX_TRACKED_CALLS = 64;
 

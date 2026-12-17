@@ -3,7 +3,7 @@ import type { DecisionProfiles } from "./decision-types.js";
 export const DECISION_MAX_BYTES = 16 * 1024 * 1024;
 export const DECISION_PROFILE_MAX_BYTES = 64 * 1024;
 export const DECISION_APIS = ["system-one", "cloudflare", "openai-decisions", "vercel-evaluate", "llama-cpp", "llama-system-one", "anthropic", "google"] as const;
-export const DECISION_TARGET_KEYS = ["provider", "api", "model", "endpoint", "allowLocal", "allowGenerated", "providerOptions", "temperature"] as const;
+const DECISION_TARGET_KEYS = ["provider", "api", "model", "endpoint", "allowLocal", "allowGenerated", "providerOptions", "temperature"] as const;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const name = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_.-]{1,128}$/.test(v);
 

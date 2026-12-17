@@ -18,12 +18,12 @@ const question = Type.Union([
   Type.Object({ type: Type.Literal("choice"), instructions: description, criteria: Type.Record(Type.String(), Type.Union([description, Type.Null()]), { minProperties: 1, maxProperties: 255 }) }, { additionalProperties: false }),
   Type.Object({ type: Type.Literal("score"), instructions: description, criteria: Type.Array(description, { minItems: 2, maxItems: 10 }) }, { additionalProperties: false }),
 ]);
-export const jevRequestSchema = Type.Object({
+const jevRequestSchema = Type.Object({
   state: description,
   questions: Type.Record(Type.String(), question, { minProperties: 1, maxProperties: 128 }),
   model: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
 }, { additionalProperties: false });
-export const jevLaunchSchema = Type.Object({
+const jevLaunchSchema = Type.Object({
   program: Type.Object({
     name: Type.String({ minLength: 1, maxLength: 128 }),
     code: Type.String({ minLength: 1, maxLength: 65_536 }),
@@ -45,7 +45,7 @@ const statusSchema = Type.Object({
   id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
   after: Type.Optional(Type.Integer({ minimum: 0 })),
 }, { additionalProperties: false });
-export const jevAdviceSchema = Type.Object({
+const jevAdviceSchema = Type.Object({
   id: Type.String({ minLength: 1, maxLength: 128 }),
   eventId: Type.String({ minLength: 1, maxLength: 256 }),
   message: Type.String({ minLength: 1, maxLength: 2000 }),
