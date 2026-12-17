@@ -1206,7 +1206,10 @@ export class AgentsProvider implements FabricProvider {
             : {}),
         };
         if (this.manager.worktreeLease(id)) {
-          return this.manager.mergeWorktree(id, mergeOptions);
+          return this.manager.mergeWorktree(id, {
+            ...mergeOptions,
+            ...daemonMergeExtras,
+          });
         }
         try {
           const { FabricDaemonClient } = await import("../daemon/client.js");
@@ -1224,7 +1227,10 @@ export class AgentsProvider implements FabricProvider {
         } catch {
           // Fall back to local manager error when daemon has no matching worktree.
         }
-        return this.manager.mergeWorktree(id, mergeOptions);
+        return this.manager.mergeWorktree(id, {
+          ...mergeOptions,
+          ...daemonMergeExtras,
+        });
       }
       case "create": {
         await this.manager.ensureRunnerModules?.(

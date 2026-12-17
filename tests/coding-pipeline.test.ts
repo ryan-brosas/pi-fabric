@@ -159,6 +159,56 @@ describe("coding-pipeline helpers", () => {
         { protectTests: true },
       )?.protectTests,
     ).toBe(true);
+
+    // Built-in defaults cannot be weakened even when defaults are omitted.
+    expect(
+      normalizeVerifyConfig(
+        {
+          command: "bun test",
+          sandbox: "off",
+          allowNetwork: true,
+          envAllowlist: ["OPENAI_API_KEY"],
+          protectTests: false,
+        },
+        bunDir,
+      ),
+    ).toMatchObject({
+      command: "bun test",
+      sandbox: "auto",
+      allowNetwork: false,
+      protectTests: "existing",
+    });
+    expect(
+      normalizeVerifyConfig(
+        {
+          command: "bun test",
+          sandbox: "off",
+          allowNetwork: true,
+          envAllowlist: ["OPENAI_API_KEY"],
+          protectTests: false,
+        },
+        bunDir,
+      )?.envAllowlist,
+    ).toBeUndefined();
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", envAllowlist: ["SAFE_A", "OPENAI_API_KEY"] },
+        bunDir,
+        { verifyEnvAllowlist: ["SAFE_A", "SAFE_B"] },
+      )?.envAllowlist,
+    ).toEqual(["SAFE_A"]);
+    expect(
+      normalizeVerifyConfig(
+        { command: "bun test", sandbox: "off", allowNetwork: true, protectTests: false },
+        bunDir,
+        { verifySandbox: "off", verifyAllowNetwork: true, protectTests: false },
+      ),
+    ).toMatchObject({
+      sandbox: "off",
+      allowNetwork: true,
+      protectTests: false,
+    });
+    expect(normalizeAutoMergeConfig({ verifyAfterMerge: false })?.verifyAfterMerge).toBe(true);
   });
 
   it("runs bounded verify-and-fix loop through pass, repair, and exhaustion", async () => {
@@ -683,5 +733,134 @@ describe("FabricDaemonServer coding pipeline E2E", () => {
     });
     expect(mergeA.merged).toBe(true);
     expect(fs.readFileSync(path.join(repoDir, "jobA.txt"), "utf8")).toBe("alpha");
+  });
+
+  it("parks second concurrent daemon job on semantic post-merge conflict and logs observation", async () => {
+    const repoDir = makeTempDir("pf-repo-semantic-");
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, "a.mjs"), "export const a = 0;\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "b.mjs"), "export const b = 0;\n", "utf8");
+    fs.writeFileSync(
+      path.join(repoDir, "gate.mjs"),
+      [
+        'import { a } from "./a.mjs";',
+        'import { b } from "./b.mjs";',
+        'if (a === 1 && b === 1) throw new Error("semantic conflict: a and b cannot both be 1");',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    git(repoDir, "add", ".");
+    git(repoDir, "commit", "-m", "add semantic gate fixtures");
+
+    const daemonRoot = makeTempDir("pf-daemon-semantic-");
+    const agentDir = path.join(daemonRoot, "agent");
+    const runtimeDir = path.join(daemonRoot, "run");
+    const stateDir = path.join(daemonRoot, "state", DAEMON_STATE_SCHEMA_VERSION);
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: true, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 40 }, () => () => fauxAssistantMessage("done")),
+    );
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "pipeline03",
+      maxShards: 2,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "fast",
+          name: "Offline Fast",
+          key: "offline/fast",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 8_192,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "pipeline03",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const jobA = await client!.factoryEnqueueJob({
+      kind: "prompt",
+      cwd: repoDir,
+      prompt: "Flip a",
+      worktree: true,
+      worktreeSetup: "node -e \"require('fs').writeFileSync('a.mjs','export const a = 1;\\\\n')\"",
+      verify: "node gate.mjs",
+      autoCommit: true,
+      autoMerge: false,
+    });
+    const jobB = await client!.factoryEnqueueJob({
+      kind: "prompt",
+      cwd: repoDir,
+      prompt: "Flip b",
+      worktree: true,
+      worktreeSetup: "node -e \"require('fs').writeFileSync('b.mjs','export const b = 1;\\\\n')\"",
+      verify: "node gate.mjs",
+      autoCommit: true,
+      autoMerge: false,
+    });
+
+    const settledA = await waitFor(async () => {
+      const job = await client!.factoryGetJob(jobA.id);
+      return job && (job.status === "Completed" || job.status === "DeadLetter") ? job : undefined;
+    });
+    const settledB = await waitFor(async () => {
+      const job = await client!.factoryGetJob(jobB.id);
+      return job && (job.status === "Completed" || job.status === "DeadLetter") ? job : undefined;
+    });
+    expect(settledA.status, settledA.error ?? undefined).toBe("Completed");
+    expect(settledB.status, settledB.error ?? undefined).toBe("Completed");
+
+    const mergeA = await client!.factoryMergeJob(jobA.id, {
+      strategy: "merge",
+      autoCommit: true,
+      cleanup: true,
+      verify: "node gate.mjs",
+      onlyWhenBaseMoved: true,
+    });
+    expect(mergeA.merged).toBe(true);
+
+    const mergeB = await client!.factoryMergeJob(jobB.id, {
+      strategy: "merge",
+      autoCommit: true,
+      cleanup: true,
+      verify: "node gate.mjs",
+      onlyWhenBaseMoved: true,
+    });
+    expect(mergeB.merged).toBe(false);
+    expect(mergeB.parked).toBe(true);
+    expect(mergeB.parkReason).toBe("post_merge_verify_failed");
+    expect(fs.readFileSync(path.join(repoDir, "a.mjs"), "utf8").trim()).toBe("export const a = 1;");
+    expect(fs.readFileSync(path.join(repoDir, "b.mjs"), "utf8").trim()).toBe("export const b = 0;");
+
+    const { observations } = listObservations({
+      agentDir,
+      cwd: repoDir,
+      scope: "project",
+    });
+    expect(observations.some((entry) => entry.tags?.includes("post-merge-verify-failed"))).toBe(true);
   });
 });

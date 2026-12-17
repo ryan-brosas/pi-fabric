@@ -121,6 +121,7 @@ import {
   type AgentWorktreeDiffResult,
   type AgentWorktreeMergeResult,
   type AgentWorktreeMergeStrategy,
+  type AgentWorktreeMergeVerifyOptions,
   type AgentWorktreeResult,
   type WorktreeCleanupPolicy,
 } from "./worktree-manager.js";
@@ -2840,18 +2841,63 @@ export class AgentManager {
       dryRun?: boolean;
       cleanup?: boolean;
       deleteBranch?: boolean;
+      verify?: AgentWorktreeMergeVerifyOptions | CodingPipelineVerifyInput;
+      onlyWhenBaseMoved?: boolean;
     } = {},
   ): Promise<AgentWorktreeMergeResult> {
     const managed = this.#runs.get(id);
     if (managed && !managed.settled) {
       throw new Error("Cannot merge worktree while agent is still running");
     }
-    const { cleanup: cleanupAfter = false, deleteBranch = true, ...mergeOptions } = options;
+    const {
+      cleanup: cleanupAfter = false,
+      deleteBranch = true,
+      verify: rawVerify,
+      ...mergeOptions
+    } = options;
+    let resolvedVerify: AgentWorktreeMergeVerifyOptions | undefined;
+    const lease = this.#worktrees.get(id);
+    if (rawVerify !== undefined) {
+      const cp = await import("./coding-pipeline.js");
+      const worktreeCwd = lease?.cwd ?? managed?.cwd ?? process.cwd();
+      const verifyCfg = cp.normalizeVerifyConfig(
+        rawVerify as CodingPipelineVerifyInput,
+        worktreeCwd,
+        this.#codingPipelineDefaults(),
+      );
+      if (verifyCfg) {
+        const signal =
+          typeof rawVerify === "object" && rawVerify !== null && "signal" in rawVerify
+            ? rawVerify.signal
+            : undefined;
+        resolvedVerify = {
+          command: verifyCfg.command,
+          timeoutMs: verifyCfg.timeoutMs,
+          maxOutputChars: verifyCfg.maxOutputChars,
+          sandbox: verifyCfg.sandbox,
+          allowNetwork: verifyCfg.allowNetwork,
+          ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
+          ...(signal ? { signal } : {}),
+        };
+      }
+    }
     const result = await this.#worktrees.merge(id, {
       ...mergeOptions,
+      ...(resolvedVerify ? { verify: resolvedVerify } : {}),
       cleanup: cleanupAfter && !managed,
       deleteBranch,
     });
+    if (
+      result.parked &&
+      (result.parkReason === "conflicts" || result.parkReason === "post_merge_verify_failed")
+    ) {
+      const cp = await import("./coding-pipeline.js");
+      await cp.recordPipelineObservations({
+        cwd: lease?.gitRoot ?? managed?.cwd ?? process.cwd(),
+        pipeline: { merge: result },
+        sessionId: id,
+      });
+    }
     if (result.merged && cleanupAfter && managed) {
       const cleaned = await this.cleanup(id, deleteBranch);
       if (cleaned.cleaned) return { ...result, cleanedUp: true };
@@ -3789,6 +3835,10 @@ export class AgentManager {
         await this.#captureWorktree(managed);
         if (autoMergeCfg) {
           const commitMessage = autoMergeCfg.commitMessage ?? opts.commitMessage;
+          const shouldVerifyAfterMerge =
+            Boolean(opts.verifyConfig) &&
+            defaults.verifyAfterMerge !== false &&
+            autoMergeCfg.verifyAfterMerge !== false;
           const mergeRes = await this.#worktrees.merge(managed.id, {
             ...(autoMergeCfg.strategy ? { strategy: autoMergeCfg.strategy } : {}),
             autoCommit: true,
@@ -3796,6 +3846,22 @@ export class AgentManager {
             cleanup: autoMergeCfg.cleanup ?? false,
             ...(autoMergeCfg.deleteBranch !== undefined ? { deleteBranch: autoMergeCfg.deleteBranch } : {}),
             ...(commitMessage ? { commitMessage } : {}),
+            ...(shouldVerifyAfterMerge && opts.verifyConfig
+              ? {
+                  verify: {
+                    command: opts.verifyConfig.command,
+                    timeoutMs: opts.verifyConfig.timeoutMs,
+                    maxOutputChars: opts.verifyConfig.maxOutputChars,
+                    sandbox: opts.verifyConfig.sandbox,
+                    allowNetwork: opts.verifyConfig.allowNetwork,
+                    ...(opts.verifyConfig.envAllowlist
+                      ? { envAllowlist: opts.verifyConfig.envAllowlist }
+                      : {}),
+                    ...(managed.abortSignal ? { signal: managed.abortSignal } : {}),
+                  },
+                  onlyWhenBaseMoved: true,
+                }
+              : {}),
           });
           pipeline.merge = mergeRes;
           if (mergeRes.cleanedUp && managed.worktreeResult) {

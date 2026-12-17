@@ -2185,14 +2185,18 @@ const resolveFabricConfig = (
         delete projectCp.verifyAllowNetwork;
         delete projectCp.verifyEnvAllowlist;
 
-        const globalProtectRank = verifyOraclePolicyRank(globalCp.protectTests);
-        if (globalProtectRank > 0 && Object.hasOwn(projectCp, "protectTests")) {
-          if (verifyOraclePolicyRank(projectCp.protectTests) < globalProtectRank) {
+        const effectiveGlobalProtectRank =
+          globalCp.protectTests !== undefined
+            ? verifyOraclePolicyRank(globalCp.protectTests)
+            : verifyOraclePolicyRank("existing");
+        if (Object.hasOwn(projectCp, "protectTests")) {
+          if (verifyOraclePolicyRank(projectCp.protectTests) < effectiveGlobalProtectRank) {
             delete projectCp.protectTests;
           }
         }
 
-        if (globalCp.verifyAfterMerge === true && Object.hasOwn(projectCp, "verifyAfterMerge")) {
+        const effectiveGlobalVerifyAfterMerge = globalCp.verifyAfterMerge !== false;
+        if (effectiveGlobalVerifyAfterMerge && Object.hasOwn(projectCp, "verifyAfterMerge")) {
           if (projectCp.verifyAfterMerge !== true) {
             delete projectCp.verifyAfterMerge;
           }

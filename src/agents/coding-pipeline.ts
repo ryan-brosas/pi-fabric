@@ -99,6 +99,18 @@ const unionUniqueStrings = (
   return merged.length > 0 ? merged : undefined;
 };
 
+const narrowAllowlist = (
+  base: readonly string[] | undefined,
+  requested: readonly string[] | undefined,
+): string[] | undefined => {
+  const baseNormalized = unionUniqueStrings(base, undefined);
+  if (!baseNormalized) return undefined;
+  if (!requested) return baseNormalized;
+  const requestedSet = new Set(requested.map((s) => s.trim().toUpperCase()).filter(Boolean));
+  const narrowed = baseNormalized.filter((entry) => requestedSet.has(entry.toUpperCase()));
+  return narrowed.length > 0 ? narrowed : undefined;
+};
+
 const resolveVerifySecurityFields = (
   input: {
     sandbox?: VerifySandboxMode;
@@ -112,28 +124,22 @@ const resolveVerifySecurityFields = (
   ResolvedVerifyConfig,
   "sandbox" | "allowNetwork" | "envAllowlist" | "protectTests" | "protectedTestPatterns"
 > => {
+  const baseSandbox: VerifySandboxMode = defaults.verifySandbox ?? "auto";
   const sandbox: VerifySandboxMode =
-    defaults.verifySandbox !== undefined
-      ? input.sandbox !== undefined &&
-        verifySandboxRank(input.sandbox) >= verifySandboxRank(defaults.verifySandbox)
-        ? input.sandbox
-        : defaults.verifySandbox
-      : (input.sandbox ?? "auto");
+    input.sandbox !== undefined && verifySandboxRank(input.sandbox) >= verifySandboxRank(baseSandbox)
+      ? input.sandbox
+      : baseSandbox;
 
-  const allowNetwork =
-    defaults.verifyAllowNetwork === false
-      ? false
-      : (input.allowNetwork ?? defaults.verifyAllowNetwork ?? false);
+  const allowNetwork = defaults.verifyAllowNetwork === true && input.allowNetwork !== false;
 
-  const envAllowlist = unionUniqueStrings(defaults.verifyEnvAllowlist, input.envAllowlist);
+  const envAllowlist = narrowAllowlist(defaults.verifyEnvAllowlist, input.envAllowlist);
 
+  const baseProtectTests: VerifyOraclePolicy = defaults.protectTests ?? "existing";
   const protectTests: VerifyOraclePolicy =
-    defaults.protectTests !== undefined
-      ? input.protectTests !== undefined &&
-        verifyOraclePolicyRank(input.protectTests) >= verifyOraclePolicyRank(defaults.protectTests)
-        ? input.protectTests
-        : defaults.protectTests
-      : (input.protectTests ?? "existing");
+    input.protectTests !== undefined &&
+    verifyOraclePolicyRank(input.protectTests) >= verifyOraclePolicyRank(baseProtectTests)
+      ? input.protectTests
+      : baseProtectTests;
 
   const protectedTestPatterns = unionUniqueStrings(
     defaults.protectedTestPatterns,
@@ -258,9 +264,7 @@ export function normalizeAutoMergeConfig(
   }
   if (typeof input === "object" && input !== null) {
     const verifyAfterMerge =
-      defaults.verifyAfterMerge === true
-        ? true
-        : (input.verifyAfterMerge ?? defaults.verifyAfterMerge ?? true);
+      defaults.verifyAfterMerge === false ? (input.verifyAfterMerge ?? false) : true;
     return {
       enabled: true,
       ...(input.strategy ?? defaults.strategy ? { strategy: input.strategy ?? defaults.strategy } : {}),

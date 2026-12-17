@@ -1471,9 +1471,9 @@ export class FabricDaemonServer {
       command: verifyCfg.command,
       timeoutMs: verifyCfg.timeoutMs,
       maxOutputChars: verifyCfg.maxOutputChars,
-      sandbox: cpCfg.verifySandbox ?? "auto",
-      allowNetwork: cpCfg.verifyAllowNetwork ?? false,
-      ...(cpCfg.verifyEnvAllowlist ? { envAllowlist: cpCfg.verifyEnvAllowlist } : {}),
+      sandbox: verifyCfg.sandbox,
+      allowNetwork: verifyCfg.allowNetwork,
+      ...(verifyCfg.envAllowlist ? { envAllowlist: verifyCfg.envAllowlist } : {}),
       ...(signal ? { signal } : {}),
     };
   }
@@ -1507,6 +1507,17 @@ export class FabricDaemonServer {
     });
     if (result.cleanedUp) {
       this.#indexDb.setWorktree(resolved.conversationId, null);
+    }
+    if (
+      result.parked &&
+      (result.parkReason === "conflicts" || result.parkReason === "post_merge_verify_failed")
+    ) {
+      await recordPipelineObservations({
+        cwd: resolved.lease.gitRoot,
+        agentDir: this.paths.agentDir,
+        pipeline: { merge: result },
+        sessionId: resolved.conversationId,
+      });
     }
     return result;
   }
@@ -1708,6 +1719,7 @@ export class FabricDaemonServer {
         const verifyResult = await runVerifyFixLoop({
           cwd,
           config: opts.verifyCfg,
+          ...(opts.worktreeMeta?.baseRef ? { baseRef: opts.worktreeMeta.baseRef } : {}),
           signal: abortCtrl.signal,
           requestFix: async (repairPrompt, _attempt, round) => {
             if (abortCtrl.signal.aborted || this.#closing) return false;
@@ -1735,13 +1747,24 @@ export class FabricDaemonServer {
         pipeline.verify = verifyResult;
 
         if (!verifyResult.passed) {
+          if (verifyResult.oracleTampered) {
+            await recordPipelineObservations({
+              cwd: opts.worktreeMeta?.gitRoot ?? opts.observationCwd ?? cwd,
+              agentDir: this.paths.agentDir,
+              pipeline,
+              sessionId: conversationId,
+            });
+          }
           const lastAttempt = verifyResult.attempts[verifyResult.attempts.length - 1];
           const detail = lastAttempt?.outputTail
             ? `\n${lastAttempt.outputTail.slice(-1000)}`
             : "";
+          const oracleNote = verifyResult.oracleTampered
+            ? ` [oracle tampered: ${verifyResult.tamperedFiles?.join(", ") || "protected tests"}]`
+            : "";
           const error = abortCtrl.signal.aborted
             ? "Verification aborted"
-            : `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${lastAttempt?.exitCode ?? 1})${detail}`;
+            : `Verification command "${verifyResult.command}" failed after ${verifyResult.fixRoundsUsed} repair round(s) (exit ${lastAttempt?.exitCode ?? 1})${oracleNote}${detail}`;
           this.#finalizePipelineSettlement(conversationId, {
             conversationId,
             submissionId: initialSubmissionId,
@@ -1786,9 +1809,9 @@ export class FabricDaemonServer {
                   command: opts.verifyCfg.command,
                   timeoutMs: opts.verifyCfg.timeoutMs,
                   maxOutputChars: opts.verifyCfg.maxOutputChars,
-                  sandbox: cpCfg.verifySandbox ?? "auto",
-                  allowNetwork: cpCfg.verifyAllowNetwork ?? false,
-                  ...(cpCfg.verifyEnvAllowlist ? { envAllowlist: cpCfg.verifyEnvAllowlist } : {}),
+                  sandbox: opts.verifyCfg.sandbox,
+                  allowNetwork: opts.verifyCfg.allowNetwork,
+                  ...(opts.verifyCfg.envAllowlist ? { envAllowlist: opts.verifyCfg.envAllowlist } : {}),
                   signal: abortCtrl.signal,
                 },
                 onlyWhenBaseMoved: true,

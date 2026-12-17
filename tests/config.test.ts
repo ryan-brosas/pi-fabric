@@ -1208,5 +1208,24 @@ describe("codingPipeline verify security config and trust boundaries", () => {
     expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline?.protectTests).toBe(
       "strict",
     );
+
+    // When global codingPipeline omits protectTests/verifyAfterMerge, built-in defaults still block project weakening.
+    fs.writeFileSync(path.join(agentDir, "fabric.json"), JSON.stringify({}));
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: false, verifyAfterMerge: false } } }),
+    );
+    const strippedWhenGlobalOmitted = loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline;
+    expect(strippedWhenGlobalOmitted?.protectTests).toBeUndefined();
+    expect(strippedWhenGlobalOmitted?.verifyAfterMerge).toBeUndefined();
+
+    // Explicit global opt-out permits project config to keep false.
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({ agents: { codingPipeline: { protectTests: false, verifyAfterMerge: false } } }),
+    );
+    const explicitOptOut = loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.codingPipeline;
+    expect(explicitOptOut?.protectTests).toBe(false);
+    expect(explicitOptOut?.verifyAfterMerge).toBe(false);
   });
 });
