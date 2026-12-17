@@ -70,6 +70,7 @@ const POSIX_SAFE_ENV_VARS = new Set([
   "NODE_OPTIONS",
   "NODE_ENV",
   "BUN_INSTALL",
+  "BUN_INSTALL_CACHE_DIR",
   "CARGO_HOME",
   "RUSTUP_HOME",
   "GOPATH",
@@ -105,13 +106,54 @@ const isDefaultSafeEnvVar = (upperName: string, allowNetwork: boolean): boolean 
   return false;
 };
 
+const BWRAP_TMPFS_ENV_DEFAULTS: ReadonlyArray<readonly [string, string]> = [
+  ["TMPDIR", "/tmp"],
+  ["TMP", "/tmp"],
+  ["TEMP", "/tmp"],
+  ["HOME", "/tmp/.pi-verify-home"],
+  ["BUN_INSTALL_CACHE_DIR", "/tmp/.pi-verify-cache/bun"],
+  ["npm_config_cache", "/tmp/.pi-verify-cache/npm"],
+  ["XDG_CACHE_HOME", "/tmp/.pi-verify-cache/xdg"],
+  ["UV_CACHE_DIR", "/tmp/.pi-verify-cache/uv"],
+];
+
+const BWRAP_TMPFS_DIRS: readonly string[] = [
+  "/tmp/.pi-verify-home",
+  "/tmp/.pi-verify-cache/bun",
+  "/tmp/.pi-verify-cache/npm",
+  "/tmp/.pi-verify-cache/xdg",
+  "/tmp/.pi-verify-cache/uv",
+];
+
+const applyBwrapTmpfsDefaults = (
+  env: NodeJS.ProcessEnv,
+  explicitAllow: Set<string>,
+): void => {
+  for (const [key, defaultValue] of BWRAP_TMPFS_ENV_DEFAULTS) {
+    const targetUpper = key.toUpperCase();
+    const matchingKeys = Object.keys(env).filter((k) => k.toUpperCase() === targetUpper);
+    const hasAllowlistedValue =
+      explicitAllow.has(targetUpper) &&
+      matchingKeys.some((k) => env[k] !== undefined && env[k] !== "");
+    if (hasAllowlistedValue) continue;
+    for (const k of matchingKeys) {
+      delete env[k];
+    }
+    env[key] = defaultValue;
+  }
+};
+
 /**
  * Build a stripped environment for verify commands using case-insensitive
  * allowlist matching so secrets are never forwarded by default.
  */
 export function buildVerifyEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
-  options: { allowlist?: readonly string[]; allowNetwork?: boolean } = {},
+  options: {
+    allowlist?: readonly string[];
+    allowNetwork?: boolean;
+    sandbox?: VerifyAppliedSandbox;
+  } = {},
 ): NodeJS.ProcessEnv {
   const allowNetwork = options.allowNetwork === true;
   const explicitAllow = new Set<string>();
@@ -128,6 +170,9 @@ export function buildVerifyEnv(
     if (explicitAllow.has(upper) || isDefaultSafeEnvVar(upper, allowNetwork)) {
       result[key] = value;
     }
+  }
+  if (options.sandbox === "bwrap") {
+    applyBwrapTmpfsDefaults(result, explicitAllow);
   }
   return result;
 }
@@ -198,11 +243,12 @@ export function resolveVerifySandbox(
     return { applied: "off" };
   }
 
-  const detected = detectOsSandbox(mode, options.platform);
+  const platform = options.platform ?? process.platform;
+  const detected = detectOsSandbox(mode, platform);
   if (!detected) {
     return {
       applied: "env-only",
-      reason: "No supported OS sandbox binary detected on this host",
+      reason: `no OS sandbox binary available in auto mode (platform: ${platform})`,
     };
   }
 
@@ -228,7 +274,9 @@ export function resolveVerifySandbox(
     }
     return {
       applied: "env-only",
-      ...(probeResult.reason ? { reason: probeResult.reason } : {}),
+      reason:
+        probeResult.reason ||
+        `OS sandbox "${detected.backend}" failed live probe in auto mode (platform: ${platform})`,
     };
   }
 
@@ -319,6 +367,10 @@ export interface VerifyProcessOptions {
   envAllowlist?: readonly string[];
   deniedReadRoots?: readonly string[];
   baseEnv?: NodeJS.ProcessEnv;
+  sandboxOptions?: {
+    platform?: NodeJS.Platform;
+    probe?: (detected: DetectedOsSandbox) => { ok: boolean; reason?: string };
+  };
 }
 
 export const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
@@ -363,7 +415,7 @@ export async function executeVerifyProcess(
 
   let resolved: ResolvedVerifySandbox;
   try {
-    resolved = resolveVerifySandbox(sandboxMode);
+    resolved = resolveVerifySandbox(sandboxMode, options.sandboxOptions);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -377,6 +429,13 @@ export async function executeVerifyProcess(
     };
   }
 
+  const sandboxDowngradeReason =
+    sandboxMode === "auto" &&
+    (resolved.applied === "env-only" || resolved.applied === "off")
+      ? (resolved.reason ??
+        `no OS sandbox binary available in auto mode (platform: ${options.sandboxOptions?.platform ?? process.platform})`)
+      : undefined;
+
   if (options.signal?.aborted) {
     return {
       round,
@@ -386,12 +445,14 @@ export async function executeVerifyProcess(
       durationMs: 0,
       outputTail: "Verification aborted before start",
       sandbox: resolved.applied,
+      ...(sandboxDowngradeReason ? { sandboxDowngradeReason } : {}),
     };
   }
 
   const env = buildVerifyEnv(options.baseEnv ?? process.env, {
     ...(options.envAllowlist ? { allowlist: options.envAllowlist } : {}),
     allowNetwork,
+    sandbox: resolved.applied,
   });
 
   const startedAt = Date.now();
@@ -416,6 +477,18 @@ export async function executeVerifyProcess(
               readOnlyBinds: resolveWorktreeGitRoBinds(cwd),
             });
             const [binary, ...prefixArgs] = prefix;
+            if (resolved.applied === "bwrap") {
+              const dirArgs = BWRAP_TMPFS_DIRS.flatMap((dir) => ["--dir", dir]);
+              const tmpIdx = prefixArgs.findIndex(
+                (arg, idx) => arg === "--tmpfs" && prefixArgs[idx + 1] === "/tmp",
+              );
+              if (tmpIdx !== -1) {
+                prefixArgs.splice(tmpIdx + 2, 0, ...dirArgs);
+              } else {
+                const dashIdx = prefixArgs.lastIndexOf("--");
+                prefixArgs.splice(dashIdx !== -1 ? dashIdx : prefixArgs.length, 0, ...dirArgs);
+              }
+            }
             return spawn(binary!, [...prefixArgs, "/bin/sh", "-c", command], {
               cwd,
               shell: false,
@@ -519,6 +592,7 @@ export async function executeVerifyProcess(
         outputTail: clipRedactedOutput(outputTail, maxOutputChars),
         ...(timedOut ? { timedOut: true } : {}),
         sandbox: resolved.applied,
+        ...(sandboxDowngradeReason ? { sandboxDowngradeReason } : {}),
       });
     };
 

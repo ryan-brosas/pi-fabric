@@ -644,12 +644,18 @@ describe("DaemonFactoryStore + DaemonFactoryEngine circuit breakers", () => {
     const breakerTable = verifyRaw
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'factory_breakers'")
       .get() as { name: string } | undefined;
+    const depsTable = verifyRaw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'factory_job_deps'")
+      .get() as { name: string } | undefined;
     verifyRaw.close();
 
     expect(jobCols).toContain("cost_usd");
     expect(jobCols).toContain("trigger_source");
+    expect(jobCols).toContain("parent_job_id");
+    expect(jobCols).toContain("on_dep_failure");
     expect(schedCols).toContain("limits_json");
     expect(breakerTable?.name).toBe("factory_breakers");
+    expect(depsTable?.name).toBe("factory_job_deps");
 
     // Second open must remain idempotent.
     const store2 = await DaemonFactoryStore.open(dbPath);
@@ -1462,5 +1468,359 @@ describe("DaemonFactoryStore + DaemonFactoryEngine circuit breakers", () => {
     store.markJobRunning(nextJob.id, undefined, now + 160);
     store.completeJob(nextJob.id, { ok: true }, undefined, now + 200, 1.25);
     expect(store.sumRollingSpendUsd("global", 3_600_000, now + 200)).toBeCloseTo(1.25, 5);
+  });
+});
+
+describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed breaker pruning", () => {
+  it("runs a 3-step dependency chain sequentially while pinning WaitingDeps and reporting status", async () => {
+    const dir = makeTempDir("pf-factory-dag-chain-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_400_000_000;
+    const order: string[] = [];
+    let parkedWorktrees = 2;
+
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      countParkedWorktrees: () => parkedWorktrees,
+      runPromptJob: async (job) => {
+        const prompt = String(job.payload.prompt ?? "");
+        order.push(prompt);
+        return { result: { step: prompt } };
+      },
+      runActorTurn: async () => ({ result: { ok: true } }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const jobA = engine.enqueueJob({ prompt: "step-A", cwd: dir });
+    const jobB = engine.enqueueJob({
+      prompt: "step-B",
+      cwd: dir,
+      dependsOn: [jobA.id, jobA.id],
+      parentJobId: jobA.id,
+    });
+    const jobC = engine.enqueueJob({
+      prompt: "step-C",
+      cwd: dir,
+      dependsOn: [jobB.id],
+      parentJobId: jobB.id,
+    });
+
+    expect(jobA.status).toBe("Queued");
+    expect(jobB.status).toBe("WaitingDeps");
+    expect(jobB.dependsOn).toEqual([jobA.id]);
+    expect(jobB.parentJobId).toBe(jobA.id);
+    expect(jobB.onDependencyFailure).toBe("fail");
+    expect(jobC.status).toBe("WaitingDeps");
+    expect(jobC.dependsOn).toEqual([jobB.id]);
+
+    const snap0 = engine.status();
+    expect(snap0.jobs.Queued).toBe(1);
+    expect(snap0.jobs.WaitingDeps).toBe(2);
+    expect(snap0.pins).toBe(3);
+    expect(snap0.parkedWorktrees).toBe(2);
+
+    // Step 1: only jobA runs; jobB promotes to Queued, jobC stays WaitingDeps.
+    await engine.stepOnce();
+    expect(order).toEqual(["step-A"]);
+    expect(engine.getJob(jobA.id)?.status).toBe("Completed");
+    expect(engine.getJob(jobB.id)?.status).toBe("Queued");
+    expect(engine.getJob(jobC.id)?.status).toBe("WaitingDeps");
+
+    // Step 2: jobB runs; jobC promotes to Queued.
+    clock += 100;
+    await engine.stepOnce();
+    expect(order).toEqual(["step-A", "step-B"]);
+    expect(engine.getJob(jobB.id)?.status).toBe("Completed");
+    expect(engine.getJob(jobC.id)?.status).toBe("Queued");
+
+    // Step 3: jobC runs and completes.
+    clock += 100;
+    parkedWorktrees = 0;
+    await engine.stepOnce();
+    expect(order).toEqual(["step-A", "step-B", "step-C"]);
+    expect(engine.getJob(jobC.id)?.status).toBe("Completed");
+    expect(engine.status().pins).toBe(0);
+    expect(engine.status().parkedWorktrees).toBe(0);
+  });
+
+  it("cascades fail/block across multi-hop DAG chains and promotes skip dependents", async () => {
+    const dir = makeTempDir("pf-factory-dag-policies-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_410_000_000;
+    const settledIds: Array<{ id: string; status: string }> = [];
+    const executed: string[] = [];
+
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      runPromptJob: async (job) => {
+        const prompt = String(job.payload.prompt ?? "");
+        executed.push(prompt);
+        if (prompt === "fail-root") throw new Error("root-boom");
+        return { result: { ok: prompt } };
+      },
+      runActorTurn: async () => ({ result: { ok: true } }),
+      onJobSettled: (job) => settledIds.push({ id: job.id, status: job.status }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const rootFail = engine.enqueueJob({ prompt: "fail-root", maxAttempts: 1, cwd: dir });
+    const hop1 = engine.enqueueJob({
+      prompt: "hop-1",
+      cwd: dir,
+      dependsOn: [rootFail.id],
+      onDependencyFailure: "fail",
+    });
+    const hop2 = engine.enqueueJob({
+      prompt: "hop-2",
+      cwd: dir,
+      dependsOn: [hop1.id],
+      onDependencyFailure: "fail",
+    });
+    const blockedChild = engine.enqueueJob({
+      prompt: "blocked-child",
+      cwd: dir,
+      dependsOn: [rootFail.id],
+      onDependencyFailure: "block",
+    });
+    const skipChild = engine.enqueueJob({
+      prompt: "skip-child",
+      cwd: dir,
+      dependsOn: [rootFail.id],
+      onDependencyFailure: "skip",
+    });
+
+    await engine.stepOnce();
+    expect(executed).toEqual(["fail-root"]);
+    expect(engine.getJob(rootFail.id)?.status).toBe("DeadLetter");
+
+    const jHop1 = engine.getJob(hop1.id)!;
+    const jHop2 = engine.getJob(hop2.id)!;
+    const jBlocked = engine.getJob(blockedChild.id)!;
+    const jSkip = engine.getJob(skipChild.id)!;
+
+    expect(jHop1.status).toBe("DeadLetter");
+    expect(jHop1.error).toContain(rootFail.id);
+    expect(jHop2.status).toBe("DeadLetter");
+    expect(jHop2.error).toContain(hop1.id);
+    expect(jBlocked.status).toBe("Cancelled");
+    expect(jBlocked.error).toContain(rootFail.id);
+    expect(jSkip.status).toBe("Queued");
+
+    expect(settledIds).toEqual(
+      expect.arrayContaining([
+        { id: rootFail.id, status: "DeadLetter" },
+        { id: hop1.id, status: "DeadLetter" },
+        { id: hop2.id, status: "DeadLetter" },
+        { id: blockedChild.id, status: "Cancelled" },
+      ]),
+    );
+
+    clock += 100;
+    await engine.stepOnce();
+    expect(executed).toEqual(["fail-root", "skip-child"]);
+    expect(engine.getJob(skipChild.id)?.status).toBe("Completed");
+  });
+
+  it("cancels WaitingDeps jobs cleanly and rejects unknown, empty, or cyclic dependsOn", async () => {
+    const dir = makeTempDir("pf-factory-dag-cancel-cycle-");
+    const dbPath = path.join(dir, "factory.sqlite");
+    const store = await DaemonFactoryStore.open(dbPath);
+    cleanups.push(() => store.close());
+
+    const now = 1_700_420_000_000;
+    expect(() => store.enqueueJob({ prompt: "missing", dependsOn: ["job-does-not-exist"], cwd: dir }, now)).toThrow(
+      /Unknown dependency/,
+    );
+    expect(() => store.enqueueJob({ prompt: "empty", dependsOn: ["   "], cwd: dir }, now)).toThrow(
+      /non-empty job IDs/,
+    );
+
+    const jobA = store.enqueueJob({ prompt: "A", cwd: dir }, now);
+    const jobB = store.enqueueJob({ prompt: "B", dependsOn: [jobA.id], cwd: dir }, now + 1);
+    const jobC = store.enqueueJob({ prompt: "C", dependsOn: [jobB.id], cwd: dir }, now + 2);
+    expect(jobB.status).toBe("WaitingDeps");
+    expect(jobC.status).toBe("WaitingDeps");
+
+    // Cancelling WaitingDeps jobB cancels jobB and cascades to jobC.
+    const cancelledB = store.cancelJob(jobB.id, now + 10);
+    expect(cancelledB.status).toBe("Cancelled");
+    expect(store.getJob(jobC.id)?.status).toBe("DeadLetter");
+    expect(store.getJob(jobC.id)?.error).toContain(jobB.id);
+
+    // Transitive cycle check rejects enqueueing when upstream dependency graph contains a cycle.
+    const cyc1 = store.enqueueJob({ prompt: "cyc-1", cwd: dir }, now + 20);
+    const cyc2 = store.enqueueJob({ prompt: "cyc-2", dependsOn: [cyc1.id], cwd: dir }, now + 21);
+    const raw = new DatabaseSync(dbPath);
+    raw.prepare("INSERT INTO factory_job_deps (job_id, depends_on_job_id) VALUES (?, ?)").run(cyc1.id, cyc2.id);
+    raw.close();
+
+    expect(() => store.enqueueJob({ prompt: "cyc-3", dependsOn: [cyc2.id], cwd: dir }, now + 22)).toThrow(
+      /Dependency cycle detected/,
+    );
+  });
+
+  it("prunes stale closed non-global breakers via pruneStaleClosedBreakers and preserves global/open/fresh rows", async () => {
+    const dir = makeTempDir("pf-factory-prune-breakers-");
+    const dbPath = path.join(dir, "factory.sqlite");
+    const store = await DaemonFactoryStore.open(dbPath);
+    cleanups.push(() => store.close());
+
+    const now = 1_700_500_000_000;
+    const staleAt = now - 40 * 24 * 60 * 60 * 1000;
+    const freshAt = now - 1 * 24 * 60 * 60 * 1000;
+    const raw = new DatabaseSync(dbPath);
+    const insert = raw.prepare(
+      `INSERT INTO factory_breakers (scope_key, state, consecutive_failures, trip_count, open_until, updated_at)
+       VALUES (?, ?, 0, 1, ?, ?)`,
+    );
+    insert.run("global", "closed", null, staleAt);
+    insert.run("schedule:stale-closed", "closed", null, staleAt);
+    insert.run("mesh:stale-closed-cooldown", "closed", now - 1_000, staleAt);
+    insert.run("schedule:stale-cooldown-future", "closed", now + 60_000, staleAt);
+    insert.run("schedule:stale-open", "open", now + 60_000, staleAt);
+    insert.run("schedule:stale-half-open", "half_open", now + 60_000, staleAt);
+    insert.run("schedule:fresh-closed", "closed", null, freshAt);
+    raw.close();
+
+    const olderThanMs = 30 * 24 * 60 * 60 * 1000;
+    expect(store.pruneStaleClosedBreakers({ olderThanMs, dryRun: true, now })).toBe(2);
+    expect(store.listBreakers()).toHaveLength(7);
+
+    expect(store.pruneStaleClosedBreakers({ olderThanMs, dryRun: false, now })).toBe(2);
+    const remainingKeys = store.listBreakers().map((b) => b.scopeKey);
+    expect(remainingKeys).toContain("global");
+    expect(remainingKeys).toContain("schedule:stale-cooldown-future");
+    expect(remainingKeys).toContain("schedule:stale-open");
+    expect(remainingKeys).toContain("schedule:stale-half-open");
+    expect(remainingKeys).toContain("schedule:fresh-closed");
+    expect(remainingKeys).not.toContain("schedule:stale-closed");
+    expect(remainingKeys).not.toContain("mesh:stale-closed-cooldown");
+  });
+
+  it("fires onBreakerTripped callback with scopeKey, reason, and action when a breaker trips", async () => {
+    const dir = makeTempDir("pf-factory-cb-callback-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    let clock = 1_700_600_000_000;
+    const trippedEvents: Array<{ scopeKey: string; reason: string; action: string }> = [];
+    const engine = new DaemonFactoryEngine({
+      store,
+      stateDir: dir,
+      now: () => clock,
+      disableTimers: true,
+      breakerPolicy: {
+        maxConsecutiveFailures: 1,
+        maxWindowSpendUsd: 0,
+        maxTriggersPerWindow: 0,
+        cooldownMs: 5_000,
+      },
+      runPromptJob: async () => {
+        throw new Error("boom");
+      },
+      runActorTurn: async () => ({ result: { ok: true } }),
+      onBreakerTripped: (event) => trippedEvents.push({ scopeKey: event.scopeKey, reason: event.reason, action: event.action }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const sched = engine.upsertSchedule({
+      name: "trip-notify",
+      kind: "interval",
+      intervalMs: 1_000,
+      maxAttempts: 1,
+      payload: { prompt: "ping" },
+      cwd: dir,
+    });
+
+    clock += 1_000;
+    await engine.stepOnce();
+
+    expect(trippedEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ scopeKey: "global", action: "TripFailureLimit" }),
+        expect.objectContaining({ scopeKey: `schedule:${sched.id}`, action: "TripFailureLimit" }),
+      ]),
+    );
+  });
+
+  it("protects Completed upstream jobs referenced by WaitingDeps children during GC", async () => {
+    const dir = makeTempDir("pf-factory-dag-gc-guard-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const t0 = 1_700_700_000_000;
+    const upDone = store.enqueueJob({ prompt: "done-upstream", priority: 10, cwd: dir }, t0);
+    const upPending = store.enqueueJob({ prompt: "slow-upstream", cwd: dir }, t0);
+    const child = store.enqueueJob({
+      prompt: "waiting-child",
+      cwd: dir,
+      dependsOn: [upDone.id, upPending.id],
+      onDependencyFailure: "fail",
+    }, t0);
+    expect(child.status).toBe("WaitingDeps");
+
+    const claimedDone = store.claimNextDueJobs(1, t0 + 100);
+    expect(claimedDone.map((j) => j.id)).toEqual([upDone.id]);
+    store.markJobRunning(upDone.id, undefined, t0 + 150);
+    store.completeJobWithDag(upDone.id, { ok: true }, undefined, t0 + 200);
+
+    // WaitingDeps child still awaits upPending, so GC must preserve Completed upDone.
+    expect(store.pruneTerminalJobs(0, true, t0 + 10_000)).toBe(0);
+    expect(store.pruneTerminalJobs(0, false, t0 + 10_000)).toBe(0);
+    expect(store.getJob(upDone.id)?.status).toBe("Completed");
+    expect(store.getJob(child.id)?.status).toBe("WaitingDeps");
+
+    // Once upPending completes, child promotes cleanly and both upstreams become prunable.
+    const claimedPending = store.claimNextDueJobs(1, t0 + 300);
+    expect(claimedPending.map((j) => j.id)).toEqual([upPending.id]);
+    store.markJobRunning(upPending.id, undefined, t0 + 350);
+    const res = store.completeJobWithDag(upPending.id, { ok: true }, undefined, t0 + 400);
+    expect(res.dag.promoted.map((j) => j.id)).toEqual([child.id]);
+    expect(store.getJob(child.id)?.status).toBe("Queued");
+
+    expect(store.pruneTerminalJobs(0, true, t0 + 10_000)).toBe(2);
+    expect(store.pruneTerminalJobs(0, false, t0 + 10_000)).toBe(2);
+  });
+
+  it("preserves explicit future runAt when promoting a WaitingDeps job to Queued", async () => {
+    const dir = makeTempDir("pf-factory-dag-runat-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const t0 = 1_700_800_000_000;
+    const futureRunAt = t0 + 60_000;
+    const parent = store.enqueueJob({ prompt: "parent", cwd: dir }, t0);
+    const delayedChild = store.enqueueJob({
+      prompt: "delayed-child",
+      cwd: dir,
+      dependsOn: [parent.id],
+      runAt: futureRunAt,
+    }, t0);
+    expect(delayedChild.status).toBe("WaitingDeps");
+
+    const claimedParent = store.claimNextDueJobs(1, t0 + 10);
+    expect(claimedParent.map((j) => j.id)).toEqual([parent.id]);
+    store.markJobRunning(parent.id, undefined, t0 + 15);
+    const settled = store.completeJobWithDag(parent.id, { ok: true }, undefined, t0 + 20);
+    expect(settled.dag.promoted.map((j) => j.id)).toEqual([delayedChild.id]);
+
+    const promotedChild = store.getJob(delayedChild.id)!;
+    expect(promotedChild.status).toBe("Queued");
+    expect(promotedChild.nextRunAt).toBe(futureRunAt);
+    expect(store.claimNextDueJobs(1, t0 + 1_000)).toHaveLength(0);
+    expect(store.claimNextDueJobs(1, futureRunAt).map((j) => j.id)).toEqual([delayedChild.id]);
   });
 });

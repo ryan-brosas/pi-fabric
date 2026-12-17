@@ -101,6 +101,7 @@
     "check:fast": "bun run typecheck && bun run test:changed",
     "certify:context": "bun run build && node scripts/certify-context.mjs",
     "certify:entropy": "bun run build && node scripts/certify-entropy.mjs",
+    "certify:factory": "bun scripts/certification/run-factory-gate-cert.mjs",
     "benchmark:real-resume": "bun run build && node scripts/benchmark-real-resume.mjs",
     "benchmark:memory-heads": "bun run build && node scripts/benchmark-memory-heads.mjs",
     "benchmark:memory-recall": "bun run build && node scripts/benchmark-memory-recall.mjs",

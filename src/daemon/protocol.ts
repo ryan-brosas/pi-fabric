@@ -131,6 +131,7 @@ export interface DaemonShardStatus {
 export type DaemonFactoryJobKind = "prompt" | "agent" | "actor_turn";
 
 export type DaemonFactoryJobStatus =
+  | "WaitingDeps"
   | "Queued"
   | "Claimed"
   | "Running"
@@ -138,6 +139,8 @@ export type DaemonFactoryJobStatus =
   | "RetryWait"
   | "DeadLetter"
   | "Cancelled";
+
+export type DaemonFactoryDependencyFailurePolicy = "fail" | "block" | "skip";
 
 export interface DaemonFactoryJob {
   id: string;
@@ -158,6 +161,9 @@ export interface DaemonFactoryJob {
   error?: string;
   idempotencyKey?: string;
   rootId?: string;
+  parentJobId?: string;
+  dependsOn?: string[];
+  onDependencyFailure?: DaemonFactoryDependencyFailurePolicy;
   cwd: string;
   costUsd?: number;
   triggerSource?: string;
@@ -183,6 +189,9 @@ export interface DaemonFactoryEnqueueParams {
   runAt?: number;
   idempotencyKey?: string;
   rootId?: string;
+  parentJobId?: string;
+  dependsOn?: readonly string[];
+  onDependencyFailure?: DaemonFactoryDependencyFailurePolicy;
   name?: string;
   worktree?: boolean;
   worktreeSetup?: string;
@@ -318,12 +327,15 @@ export interface DaemonFactoryStatusSnapshot {
   maxConcurrent: number;
   openBreakers?: number;
   rollingSpendUsd?: number;
+  parkedWorktrees?: number;
 }
 
 export interface DaemonGcParams {
   dryRun?: boolean;
   olderThanDays?: number;
   pruneLegacyDirs?: boolean;
+  pruneParkedWorktrees?: boolean;
+  pruneClosedBreakers?: boolean;
 }
 
 export interface DaemonGcResult {
@@ -332,6 +344,8 @@ export interface DaemonGcResult {
   prunedFactoryJobs: number;
   prunedLegacyDirs: string[];
   freedBytes: number;
+  prunedParkedWorktrees?: number;
+  prunedClosedBreakers?: number;
 }
 
 export interface DaemonStatusSnapshot {

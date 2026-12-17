@@ -814,7 +814,15 @@ export class FabricDaemonServer {
         process.stderr.write(
           `[pi-fabric] factory circuit breaker tripped (${event.scopeKey}, ${event.action}): ${event.reason}\n`,
         );
+        void this.#sendAlertNotification({
+          title: "Factory circuit breaker tripped",
+          body: `${event.scopeKey} (${event.action}): ${event.reason}`,
+          category: "factory.breaker",
+          urgency: "critical",
+          glyph: "󰀪",
+        });
       },
+      countParkedWorktrees: () => this.#countParkedWorktrees(),
     });
   }
 
@@ -1539,6 +1547,15 @@ export class FabricDaemonServer {
       result.parked &&
       (result.parkReason === "conflicts" || result.parkReason === "post_merge_verify_failed")
     ) {
+      if (result.parkReason === "post_merge_verify_failed") {
+        void this.#sendAlertNotification({
+          title: "Post-merge verification failed",
+          body: `${resolved.conversationId}: ${result.branch} -> ${result.targetBranch} (worktree parked)`,
+          category: "factory.merge_parked",
+          urgency: "critical",
+          glyph: "󰘬",
+        });
+      }
       await recordPipelineObservations({
         cwd: resolved.lease.gitRoot,
         agentDir: this.paths.agentDir,
@@ -1788,6 +1805,13 @@ export class FabricDaemonServer {
 
         if (!verifyResult.passed) {
           if (verifyResult.oracleTampered) {
+            void this.#sendAlertNotification({
+              title: "Verify oracle tampering detected",
+              body: `${conversationId}: ${verifyResult.tamperedFiles?.join(", ") || "protected test files modified"}`,
+              category: "factory.oracle",
+              urgency: "critical",
+              glyph: "󰀦",
+            });
             await recordPipelineObservations({
               cwd: opts.worktreeMeta?.gitRoot ?? opts.observationCwd ?? cwd,
               agentDir: this.paths.agentDir,
@@ -1862,6 +1886,14 @@ export class FabricDaemonServer {
         if (mergeRes.cleanedUp) {
           this.#indexDb.setWorktree(conversationId, null);
           activeWorktree = undefined;
+        } else if (mergeRes.parked && mergeRes.parkReason === "post_merge_verify_failed") {
+          void this.#sendAlertNotification({
+            title: "Post-merge verification failed",
+            body: `${conversationId}: ${mergeRes.branch} -> ${mergeRes.targetBranch} (worktree parked)`,
+            category: "factory.merge_parked",
+            urgency: "critical",
+            glyph: "󰘬",
+          });
         }
       }
 
@@ -2220,18 +2252,53 @@ export class FabricDaemonServer {
     };
   }
 
-  runGc(params: DaemonGcParams = {}): DaemonGcResult {
+  #countParkedWorktrees(): number {
+    let count = 0;
+    for (const item of this.#indexDb.listTerminalWithWorktrees()) {
+      if (item.worktree && fs.existsSync(item.worktree.path)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async runGc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
     const dryRun = params.dryRun === true;
     const olderThanDays = typeof params.olderThanDays === "number" && Number.isFinite(params.olderThanDays)
       ? Math.max(0, params.olderThanDays)
       : 30;
     const maxAgeMs = olderThanDays * 24 * 60 * 60 * 1000;
+    const prunedLegacyDirs: string[] = [];
+    let prunedParkedWorktrees = 0;
+    let freedBytes = 0;
+
+    if (params.pruneParkedWorktrees === true) {
+      for (const summary of this.#indexDb.listTerminalWithWorktrees({ maxAgeMs })) {
+        if (!summary.worktree) continue;
+        if (fs.existsSync(summary.worktree.path)) {
+          const wtBytes = measurePathBytes(summary.worktree.path);
+          if (dryRun) {
+            prunedParkedWorktrees += 1;
+            freedBytes += wtBytes;
+          } else {
+            this.#worktrees.rehydrateLease(summary.id, summary.worktree);
+            const cleaned = await this.#worktrees.cleanup(summary.id, true).catch(() => false);
+            if (cleaned) {
+              this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
+              prunedParkedWorktrees += 1;
+              freedBytes += wtBytes;
+            }
+          }
+        } else if (!dryRun) {
+          this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
+        }
+      }
+    }
+
     const prunedConversations = dryRun
       ? this.#indexDb.countPrunableTerminal({ maxAgeMs })
       : this.#indexDb.pruneTerminal({ maxAgeMs });
     const prunedFactoryJobs = this.#factoryStore.pruneTerminalJobs(maxAgeMs, dryRun);
-    const prunedLegacyDirs: string[] = [];
-    let freedBytes = 0;
 
     if (params.pruneLegacyDirs && path.basename(this.paths.stateDir) === DAEMON_STATE_SCHEMA_VERSION) {
       const parentDir = path.dirname(this.paths.stateDir);
@@ -2250,11 +2317,18 @@ export class FabricDaemonServer {
       }
     }
 
+    const prunedClosedBreakers =
+      params.pruneClosedBreakers === true
+        ? this.#factoryStore.pruneStaleClosedBreakers({ olderThanMs: maxAgeMs, dryRun })
+        : 0;
+
     return {
       dryRun,
       prunedConversations,
       prunedFactoryJobs,
       prunedLegacyDirs,
+      prunedParkedWorktrees,
+      prunedClosedBreakers,
       freedBytes,
     };
   }
@@ -3057,7 +3131,7 @@ export class FabricDaemonServer {
         return { handled: true, result: { reset: this.#factoryEngine.resetBreaker(scopeKey) } };
       }
       case "daemon.gc":
-        return { handled: true, result: this.runGc(params as DaemonGcParams) };
+        return { handled: true, result: await this.runGc(params as DaemonGcParams) };
       default:
         return { handled: false };
     }
@@ -3083,31 +3157,45 @@ export class FabricDaemonServer {
     }
   }
 
-  async #notifyFactoryJobSettled(job: DaemonFactoryJob): Promise<void> {
+  async #sendAlertNotification(payload: {
+    title: string;
+    body: string;
+    category: string;
+    urgency?: "low" | "normal" | "critical";
+    glyph?: string;
+    transient?: boolean;
+  }): Promise<void> {
     if (!this.#desktopNotificationsEnabled || process.platform !== "linux") return;
-    if (job.status !== "Completed" && job.status !== "DeadLetter") return;
     try {
       const { sendDesktopNotification } = await import("../linux/omarchy.js");
-      if (job.status === "Completed") {
-        sendDesktopNotification({
-          appName: "pi-fabric",
-          title: `Factory ${job.kind} completed`,
-          body: `${job.id} (${path.basename(job.cwd) || job.cwd})`,
-          urgency: "normal",
-          glyph: "󰄬",
-          transient: true,
-        });
-      } else {
-        sendDesktopNotification({
-          appName: "pi-fabric",
-          title: `Factory ${job.kind} failed`,
-          body: `${job.id}: ${job.error ?? "exceeded retry budget"}`,
-          urgency: "critical",
-          glyph: "󰅚",
-        });
-      }
+      sendDesktopNotification({
+        appName: "pi-fabric",
+        ...payload,
+      });
     } catch {
       // Best-effort notification: never disrupt daemon execution.
+    }
+  }
+
+  async #notifyFactoryJobSettled(job: DaemonFactoryJob): Promise<void> {
+    if (job.status !== "Completed" && job.status !== "DeadLetter") return;
+    if (job.status === "Completed") {
+      await this.#sendAlertNotification({
+        title: `Factory ${job.kind} completed`,
+        body: `${job.id} (${path.basename(job.cwd) || job.cwd})`,
+        category: "factory.job_completed",
+        urgency: "normal",
+        glyph: "󰄬",
+        transient: true,
+      });
+    } else {
+      await this.#sendAlertNotification({
+        title: `Factory ${job.kind} failed`,
+        body: `${job.id}: ${job.error ?? "exceeded retry budget"}`,
+        category: "factory.job_failed",
+        urgency: "critical",
+        glyph: "󰅚",
+      });
     }
   }
 

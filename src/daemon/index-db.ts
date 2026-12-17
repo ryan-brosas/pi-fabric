@@ -215,10 +215,21 @@ export class DaemonIndexDb {
     );
   }
 
-  setWorktree(id: string, worktree: DaemonConversationWorktreeMeta | null): void {
+  setWorktree(
+    id: string,
+    worktree: DaemonConversationWorktreeMeta | null,
+    options: { preserveUpdatedAt?: boolean } = {},
+  ): void {
+    const serialized = worktree ? JSON.stringify(worktree) : null;
+    if (options.preserveUpdatedAt) {
+      this.#db
+        .prepare("UPDATE conversations SET worktree_json = ? WHERE id = ?")
+        .run(serialized, id);
+      return;
+    }
     this.#db
       .prepare("UPDATE conversations SET worktree_json = ?, updated_at = ? WHERE id = ?")
-      .run(worktree ? JSON.stringify(worktree) : null, Date.now(), id);
+      .run(serialized, Date.now(), id);
   }
 
   patch(
@@ -270,6 +281,25 @@ export class DaemonIndexDb {
       .prepare("SELECT * FROM conversations WHERE cwd = ? AND kind = ? ORDER BY updated_at DESC LIMIT 1")
       .get(cwd, kind) as ConversationRow | undefined;
     return row ? rowToSummary(row) : undefined;
+  }
+
+  listTerminalWithWorktrees(options: { maxAgeMs?: number; now?: number } = {}): DaemonConversationSummary[] {
+    const maxAgeMs = options.maxAgeMs;
+    const now = options.now ?? Date.now();
+    if (maxAgeMs !== undefined && Number.isFinite(maxAgeMs) && maxAgeMs >= 0) {
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND status IN ${TERMINAL_STATUSES_SQL} AND updated_at < ? ORDER BY updated_at ASC`,
+        )
+        .all(now - maxAgeMs) as unknown as ConversationRow[];
+      return rows.map(rowToSummary);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM conversations WHERE worktree_json IS NOT NULL AND status IN ${TERMINAL_STATUSES_SQL} ORDER BY updated_at ASC`,
+      )
+      .all() as unknown as ConversationRow[];
+    return rows.map(rowToSummary);
   }
 
   list(params: DaemonListConversationsParams = {}): DaemonConversationSummary[] {

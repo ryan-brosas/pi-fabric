@@ -18,6 +18,7 @@ import {
 import {
   decideDaemonAuth,
   decideDaemonCircuitBreaker,
+  decideDaemonFactoryDag,
   decideDaemonMergeQueue,
   decideDaemonShardRoute,
   decideSharedDaemonEligibility,
@@ -26,6 +27,8 @@ import {
   stepDaemonIdle,
   stepDaemonUiPrompt,
   stepDaemonVerifyGate,
+  type VerifiedFactoryDagDecision,
+  type VerifiedFactoryDagInput,
   type VerifiedIdleState,
 } from "../src/verified/daemon.js";
 
@@ -592,6 +595,144 @@ describe("Verified daemon policy kernels (src/verified/daemon.ts)", () => {
     expect(() => decideDaemonCircuitBreaker({ ...healthy, maxTriggersPerWindow: Number.POSITIVE_INFINITY })).toThrow(
       RangeError,
     );
+  });
+
+  it("enforces factory DAG dependency waiting, ready promotion, fail cascade, skip, cancel, and terminal finality", () => {
+    const evaluatePending = (input: VerifiedFactoryDagInput): VerifiedFactoryDagDecision =>
+      decideDaemonFactoryDag(input);
+
+    // Remaining dependencies stay in WaitingDeps with Noop.
+    expect(evaluatePending({ phase: "WaitingDeps", pendingDeps: 2, event: "Evaluate" })).toEqual({
+      phase: "WaitingDeps",
+      pendingDeps: 2,
+      action: "Noop",
+    });
+
+    // DependencyCompleted decrements while > 1 remain, then promotes at 1 -> 0.
+    const afterFirst = decideDaemonFactoryDag({
+      phase: "WaitingDeps",
+      pendingDeps: 2,
+      event: "DependencyCompleted",
+    });
+    expect(afterFirst).toEqual({ phase: "WaitingDeps", pendingDeps: 1, action: "Noop" });
+
+    const promoted = decideDaemonFactoryDag({
+      phase: afterFirst.phase,
+      pendingDeps: afterFirst.pendingDeps,
+      event: "DependencyCompleted",
+    });
+    expect(promoted).toEqual({ phase: "Ready", pendingDeps: 0, action: "PromoteQueued" });
+
+    // Evaluate with 0 pending deps and no blocking failure promotes to Ready.
+    expect(decideDaemonFactoryDag({ phase: "WaitingDeps", pendingDeps: 0, event: "Evaluate" })).toEqual({
+      phase: "Ready",
+      pendingDeps: 0,
+      action: "PromoteQueued",
+    });
+
+    // Fail / block policies cascade out of WaitingDeps to Blocked with CascadeFail.
+    const blockedByFail = decideDaemonFactoryDag({
+      phase: "WaitingDeps",
+      pendingDeps: 2,
+      event: "DependencyFailed",
+      onFailure: "fail",
+    });
+    expect(blockedByFail).toEqual({ phase: "Blocked", pendingDeps: 1, action: "CascadeFail" });
+
+    expect(
+      decideDaemonFactoryDag({
+        phase: "WaitingDeps",
+        pendingDeps: 3,
+        event: "DependencyFailed",
+        onFailure: "block",
+      }),
+    ).toEqual({ phase: "Blocked", pendingDeps: 2, action: "CascadeFail" });
+
+    expect(
+      decideDaemonFactoryDag({
+        phase: "WaitingDeps",
+        pendingDeps: 1,
+        event: "Evaluate",
+        onFailure: "block",
+        hasFailedDep: true,
+      }),
+    ).toEqual({ phase: "Blocked", pendingDeps: 1, action: "CascadeFail" });
+
+    expect(
+      decideDaemonFactoryDag({
+        phase: "WaitingDeps",
+        pendingDeps: 1,
+        event: "DependencyCompleted",
+        onFailure: "fail",
+        hasFailedDep: true,
+      }),
+    ).toEqual({ phase: "Blocked", pendingDeps: 0, action: "CascadeFail" });
+
+    // Skip policy decrements pendingDeps and promotes once remaining deps finish.
+    const skippedFirst = decideDaemonFactoryDag({
+      phase: "WaitingDeps",
+      pendingDeps: 2,
+      event: "DependencyFailed",
+      onFailure: "skip",
+    });
+    expect(skippedFirst).toEqual({ phase: "WaitingDeps", pendingDeps: 1, action: "Noop" });
+
+    expect(
+      decideDaemonFactoryDag({
+        phase: skippedFirst.phase,
+        pendingDeps: skippedFirst.pendingDeps,
+        event: "DependencyFailed",
+        onFailure: "skip",
+      }),
+    ).toEqual({ phase: "Ready", pendingDeps: 0, action: "PromoteQueued" });
+
+    expect(
+      decideDaemonFactoryDag({
+        phase: "WaitingDeps",
+        pendingDeps: 0,
+        event: "Evaluate",
+        onFailure: "skip",
+        hasFailedDep: true,
+      }),
+    ).toEqual({ phase: "Ready", pendingDeps: 0, action: "PromoteQueued" });
+
+    // Cancel moves WaitingDeps to terminal Cancelled.
+    const cancelled = decideDaemonFactoryDag({
+      phase: "WaitingDeps",
+      pendingDeps: 2,
+      event: "Cancel",
+    });
+    expect(cancelled).toEqual({ phase: "Cancelled", pendingDeps: 2, action: "Cancel" });
+
+    // Terminal states (Ready, Blocked, Cancelled) are absorbing under all DAG events.
+    for (const event of ["Evaluate", "DependencyCompleted", "DependencyFailed", "Cancel"] as const) {
+      expect(decideDaemonFactoryDag({ phase: "Ready", pendingDeps: 0, event })).toEqual({
+        phase: "Ready",
+        pendingDeps: 0,
+        action: "Noop",
+      });
+      expect(decideDaemonFactoryDag({ phase: "Blocked", pendingDeps: 1, event })).toEqual({
+        phase: "Blocked",
+        pendingDeps: 1,
+        action: "Noop",
+      });
+      expect(decideDaemonFactoryDag({ phase: "Cancelled", pendingDeps: 2, event })).toEqual({
+        phase: "Cancelled",
+        pendingDeps: 2,
+        action: "Noop",
+      });
+    }
+
+    // Invalid pendingDeps fails closed.
+    expect(() =>
+      decideDaemonFactoryDag({ phase: "WaitingDeps", pendingDeps: -1, event: "Evaluate" }),
+    ).toThrow(RangeError);
+    expect(() =>
+      decideDaemonFactoryDag({ phase: "WaitingDeps", pendingDeps: Number.NaN, event: "Evaluate" }),
+    ).toThrow(RangeError);
+    expect(() =>
+      decideDaemonFactoryDag({ phase: "WaitingDeps", pendingDeps: 1.5, event: "Evaluate" }),
+    ).toThrow(RangeError);
   });
 
   it("emits idiomatic TLA+ specs for all three daemon statecharts with gdp-wired@0.65.0 toTla", () => {

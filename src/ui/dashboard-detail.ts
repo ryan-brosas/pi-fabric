@@ -684,6 +684,15 @@ export class DashboardDetailRenderer {
       markdownField("Task", agent.task, "task");
       field("Branch", agent.branch);
       field("Worktree", agent.worktree);
+      if (agent.oracleTampered === true) {
+        field("Oracle", "⚠ tampered (protected tests modified)");
+      }
+      if (agent.parkReason) {
+        field("Merge parked", `⚠ ${safeText(agent.parkReason)}`);
+      }
+      if (agent.sandboxDowngradeReason) {
+        field("Sandbox downgrade", `⚠ ${safeText(agent.sandboxDowngradeReason)}`);
+      }
       field("Attach", agent.attachCommand);
       field("Error", agent.error);
       markdownField("Result", agent.text, "result");
@@ -718,6 +727,15 @@ export class DashboardDetailRenderer {
       field("Topics", actor.topics.join(", "));
       field("Queue", actor.queued);
       field("Last error", actor.lastError);
+      if (actor.worker?.oracleTampered === true) {
+        field("Worker oracle", "⚠ tampered (protected tests modified)");
+      }
+      if (actor.worker?.parkReason) {
+        field("Worker merge parked", `⚠ ${safeText(actor.worker.parkReason)}`);
+      }
+      if (actor.worker?.sandboxDowngradeReason) {
+        field("Worker sandbox downgrade", `⚠ ${safeText(actor.worker.sandboxDowngradeReason)}`);
+      }
       field("Instructions", actor.instructions);
       if (actor.recentMessages.length > 0) {
         lines.push("");

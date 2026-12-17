@@ -41,6 +41,7 @@ export interface DesktopNotificationPayload {
   body?: string;
   appName?: string;
   urgency?: DesktopNotificationUrgency;
+  category?: string;
   glyph?: string;
   transient?: boolean;
   sticky?: boolean;
@@ -51,6 +52,7 @@ export interface DesktopNotificationCommand {
   args: string[];
   title: string;
   body?: string;
+  category?: string;
 }
 
 export interface SystemdUserServiceOptions {
@@ -115,6 +117,10 @@ const defaultDirExists = (dir: string): boolean => {
 const sanitizePlainText = (raw: string | undefined, maxLen: number): string => {
   if (!raw) return "";
   const cleaned = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    // eslint-disable-next-line no-control-regex
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/[\r\n\t]+/g, " ")
     // eslint-disable-next-line no-control-regex
     .replace(/[\x00-\x1f\x7f]/g, "")
@@ -123,6 +129,12 @@ const sanitizePlainText = (raw: string | undefined, maxLen: number): string => {
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 };
+
+const sanitizeCategory = (raw: string | undefined): string =>
+  sanitizePlainText(raw, 64)
+    .replace(/\s+/g, "-")
+    .replace(/[^A-Za-z0-9._:-]/g, "")
+    .replace(/^-+/, "");
 
 const escapeSystemdArg = (value: string): string => {
   const percentSafe = value.replace(/%/g, "%%");
@@ -286,6 +298,7 @@ export function buildDesktopNotificationCommand(
       ? payload.urgency
       : "normal";
   const safeGlyph = sanitizePlainText(payload.glyph, 8);
+  const safeCategory = sanitizeCategory(payload.category);
 
   if (host.hasOmarchyNotify) {
     // /usr/bin/omarchy-notification-send parses option flags even after positionals,
@@ -303,11 +316,13 @@ export function buildDesktopNotificationCommand(
       args,
       title: safeTitle,
       ...(safeBody ? { body: safeBody } : {}),
+      ...(safeCategory ? { category: safeCategory } : {}),
     };
   }
 
   if (host.hasNotifySend) {
     const args: string[] = ["-a", safeAppName, "-u", urgency];
+    if (safeCategory) args.push("--category", safeCategory);
     if (payload.transient) args.push("-h", "int:transient:1");
     args.push("--", safeTitle);
     if (safeBody) args.push(safeBody);
@@ -316,6 +331,7 @@ export function buildDesktopNotificationCommand(
       args,
       title: safeTitle,
       ...(safeBody ? { body: safeBody } : {}),
+      ...(safeCategory ? { category: safeCategory } : {}),
     };
   }
 

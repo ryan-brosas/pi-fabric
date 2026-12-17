@@ -7,6 +7,7 @@ import {
   resolveDaemonPaths,
   type DaemonConversationKind,
   type DaemonConversationStatus,
+  type DaemonFactoryDependencyFailurePolicy,
   type DaemonFactoryJobStatus,
 } from "../daemon/protocol.js";
 import { InteractiveHostClient } from "./host/client.js";
@@ -70,7 +71,7 @@ function daemonUsage(): string {
     "  logs             Show recent daemon log output",
     "  abort <id|--all> Abort a running daemon conversation (or all active runs)",
     "  gc               Prune old terminal conversations, jobs, and legacy state dirs",
-    "  jobs             List daemon factory background jobs",
+    "  jobs             List or enqueue daemon factory background jobs (jobs [enqueue <prompt>])",
     "  job-diff <id>    Show diff for a factory job worktree",
     "  job-merge <id>   Merge a completed factory job worktree",
     "  schedules        List daemon factory schedules",
@@ -86,6 +87,12 @@ function daemonUsage(): string {
     "  --dry-run                     Preview GC or service/plugin changes without writing",
     "  --older-than-days <n>         Prune terminal items older than N days (gc, default 30)",
     "  --prune-legacy-dirs           Remove non-v1 sibling directories in state parent (gc)",
+    "  --prune-parked-worktrees      Remove parked worktrees on terminal conversations (gc)",
+    "  --prune-closed-breakers       Remove stale closed non-global circuit breakers (gc)",
+    "  --depends-on <ids>            Comma-separated or repeatable upstream job IDs (jobs enqueue)",
+    "  --on-dep-failure <policy>     DAG failure policy: fail, block, or skip (jobs enqueue)",
+    "  --parent-job-id <id>          Parent factory job ID for DAG lineage (jobs enqueue)",
+    "  --pool <name>                 Target factory job pool (jobs enqueue)",
     "  --max-shards <n>              Max shard processes (start, service install)",
     "  --idle-exit-ms <ms>           Idle shutdown delay in ms, 0 disables (start, service install)",
     "  --context-retention-ms <ms>   Inactive conversation eviction window (start)",
@@ -121,6 +128,12 @@ interface DaemonSubOptions {
   dryRun: boolean;
   olderThanDays?: number;
   pruneLegacyDirs: boolean;
+  pruneParkedWorktrees: boolean;
+  pruneClosedBreakers: boolean;
+  dependsOn: string[];
+  onDepFailure?: DaemonFactoryDependencyFailurePolicy;
+  parentJobId?: string;
+  pool?: string;
   targetId?: string;
   positionalArgs: string[];
   maxShards?: number;
@@ -157,6 +170,9 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     all: false,
     dryRun: false,
     pruneLegacyDirs: false,
+    pruneParkedWorktrees: false,
+    pruneClosedBreakers: false,
+    dependsOn: [],
     positionalArgs: [],
     noEnable: false,
     noReload: false,
@@ -188,6 +204,40 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
       case "--prune-legacy-dirs":
         opts.pruneLegacyDirs = true;
         break;
+      case "--prune-parked-worktrees":
+        opts.pruneParkedWorktrees = true;
+        break;
+      case "--prune-closed-breakers":
+        opts.pruneClosedBreakers = true;
+        break;
+      case "--depends-on": {
+        const raw = take();
+        for (const item of raw.split(",")) {
+          const id = item.trim();
+          if (id) opts.dependsOn.push(id);
+        }
+        break;
+      }
+      case "--on-dep-failure": {
+        const policy = take();
+        if (policy !== "fail" && policy !== "block" && policy !== "skip") {
+          throw new Error(`Invalid --on-dep-failure value: ${policy} (expected fail, block, or skip)`);
+        }
+        opts.onDepFailure = policy;
+        break;
+      }
+      case "--parent-job-id": {
+        const id = take().trim();
+        if (!id) throw new Error("--parent-job-id must be non-empty");
+        opts.parentJobId = id;
+        break;
+      }
+      case "--pool": {
+        const pool = take().trim();
+        if (!pool) throw new Error("--pool must be non-empty");
+        opts.pool = pool;
+        break;
+      }
       case "--max-shards":
         opts.maxShards = Number.parseInt(take(), 10);
         break;
@@ -378,6 +428,189 @@ async function runDaemonBreakersCli(
   }
 }
 
+async function runDaemonJobsCli(
+  opts: DaemonSubOptions,
+  pathOpts: { agentDir?: string; stateDir?: string; runtimeDir?: string },
+): Promise<number> {
+  const action = opts.positionalArgs[0];
+  if (action === "enqueue") {
+    const prompt = opts.positionalArgs.slice(1).join(" ").trim();
+    if (!prompt) {
+      process.stderr.write(
+        "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--json]\n",
+      );
+      return 2;
+    }
+    const client = await FabricDaemonClient.connectExisting(pathOpts);
+    if (!client) {
+      if (opts.json) process.stdout.write(`${JSON.stringify({ running: false })}\n`);
+      else process.stderr.write("pi-fabric daemon is not running.\n");
+      return 1;
+    }
+    try {
+      const job = await client.factoryEnqueueJob({
+        kind: "prompt",
+        prompt,
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts.pool ? { pool: opts.pool } : {}),
+        ...(opts.dependsOn.length > 0 ? { dependsOn: opts.dependsOn } : {}),
+        ...(opts.onDepFailure ? { onDependencyFailure: opts.onDepFailure } : {}),
+        ...(opts.parentJobId ? { parentJobId: opts.parentJobId } : {}),
+      });
+      if (opts.json) {
+        process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
+      } else {
+        const depsPart = job.dependsOn?.length ? ` dependsOn=${job.dependsOn.join(",")}` : "";
+        process.stdout.write(`Enqueued job ${job.id} (status=${job.status}, pool=${job.pool}${depsPart})\n`);
+      }
+      return 0;
+    } finally {
+      client.close();
+    }
+  }
+  if (action !== undefined) {
+    process.stderr.write(`pi-fabric daemon jobs: unknown action ${JSON.stringify(action)} (expected enqueue <prompt>)\n`);
+    return 2;
+  }
+
+  const client = await FabricDaemonClient.connectExisting(pathOpts);
+  if (!client) {
+    if (opts.json) process.stdout.write("[]\n");
+    else process.stdout.write("pi-fabric daemon is not running.\n");
+    return 0;
+  }
+  try {
+    const { jobs } = await client.factoryListJobs({
+      ...(opts.status ? { status: opts.status as DaemonFactoryJobStatus } : {}),
+      limit: opts.limit,
+    });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(jobs, null, 2)}\n`);
+      return 0;
+    }
+    if (jobs.length === 0) {
+      process.stdout.write("No factory jobs found.\n");
+      return 0;
+    }
+    for (const job of jobs) {
+      process.stdout.write(
+        `${job.id.padEnd(22)} ${job.kind.padEnd(11)} ${job.status.padEnd(11)} pool=${job.pool} attempts=${job.attempts}/${job.maxAttempts} cwd=${job.cwd}\n`,
+      );
+    }
+    return 0;
+  } finally {
+    client.close();
+  }
+}
+
+async function runDaemonWidgetCli(
+  opts: DaemonSubOptions,
+  pathOpts: { agentDir?: string; stateDir?: string; runtimeDir?: string },
+): Promise<number> {
+  const client = await FabricDaemonClient.connectExisting(pathOpts);
+  let running = false;
+  let pid: number | undefined;
+  let uptimeMs = 0;
+  let shards = 0;
+  let maxShards = 0;
+  let activeConversations = 0;
+  let totalConversations = 0;
+  let activeJobs = 0;
+  let queuedJobs = 0;
+  let waitingDepsJobs = 0;
+  let retryWaitJobs = 0;
+  let deadLetterJobs = 0;
+  let enabledSchedules = 0;
+  let enabledActors = 0;
+  let openBreakers = 0;
+  let rollingSpendUsd = 0;
+  let parkedWorktrees = 0;
+  if (client) {
+    try {
+      const status = await client.status();
+      running = true;
+      pid = status.pid;
+      uptimeMs = status.uptimeMs;
+      shards = status.shards.length;
+      maxShards = status.maxShards;
+      activeConversations = status.activeConversations;
+      totalConversations = status.totalConversations;
+      if (status.factory) {
+        activeJobs = status.factory.activeJobs;
+        queuedJobs = status.factory.jobs.Queued ?? 0;
+        waitingDepsJobs = status.factory.jobs.WaitingDeps ?? 0;
+        retryWaitJobs = status.factory.jobs.RetryWait ?? 0;
+        deadLetterJobs = status.factory.jobs.DeadLetter ?? 0;
+        enabledSchedules = status.factory.enabledSchedules;
+        enabledActors = status.factory.enabledActors;
+        openBreakers = status.factory.openBreakers ?? 0;
+        rollingSpendUsd = status.factory.rollingSpendUsd ?? 0;
+        parkedWorktrees = status.factory.parkedWorktrees ?? 0;
+      }
+    } finally {
+      client.close();
+    }
+  }
+
+  const meshRootCandidate =
+    opts.meshRoot ??
+    process.env.PI_FABRIC_MESH_ROOT ??
+    path.join(opts.cwd ?? process.cwd(), ".pi", "fabric", "mesh");
+  let openDecisions = 0;
+  if (fs.statSync(meshRootCandidate, { throwIfNoEntry: false })?.isDirectory()) {
+    try {
+      const decisionStore = new DecisionStore(
+        new MeshStore(path.resolve(meshRootCandidate), 256 * 1024, 500),
+        { id: "widget:reader", name: "widget", kind: "main" },
+      );
+      const open = await decisionStore.list({ status: "open", limit: 200 });
+      openDecisions = open.length;
+    } catch {
+      openDecisions = 0;
+    }
+  }
+
+  let isOmarchy = false;
+  if (process.platform === "linux") {
+    try {
+      const omarchy = await import("../linux/omarchy.js");
+      isOmarchy = omarchy.detectLinuxHost().isOmarchy;
+    } catch {
+      isOmarchy = false;
+    }
+  }
+
+  const snapshot = {
+    running,
+    ...(pid !== undefined ? { pid } : {}),
+    uptimeMs,
+    shards,
+    maxShards,
+    activeConversations,
+    totalConversations,
+    activeJobs,
+    queuedJobs,
+    waitingDepsJobs,
+    retryWaitJobs,
+    deadLetterJobs,
+    enabledSchedules,
+    enabledActors,
+    openBreakers,
+    rollingSpendUsd,
+    parkedWorktrees,
+    openDecisions,
+    isOmarchy,
+  };
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(snapshot)}\n`);
+  } else {
+    process.stdout.write(
+      `${running ? `running(pid=${pid})` : "stopped"} jobs=${activeJobs} queued=${queuedJobs} waitingDeps=${waitingDepsJobs} deadLetter=${deadLetterJobs} breakers=${openBreakers} spend=$${rollingSpendUsd.toFixed(2)} parked=${parkedWorktrees} actors=${enabledActors} decisions=${openDecisions}\n`,
+    );
+  }
+  return 0;
+}
+
 export async function runDaemonCli(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
   if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
@@ -538,8 +771,10 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         const f = status.factory;
         const breakerPart = f.openBreakers !== undefined ? `, openBreakers=${f.openBreakers}` : "";
         const spendPart = f.rollingSpendUsd !== undefined ? `, rollingSpendUsd=$${f.rollingSpendUsd.toFixed(4)}` : "";
+        const waitingDepsPart = f.jobs.WaitingDeps > 0 ? `, waitingDeps=${f.jobs.WaitingDeps}` : "";
+        const parkedPart = f.parkedWorktrees !== undefined ? `, parkedWorktrees=${f.parkedWorktrees}` : "";
         lines.push(
-          `  Factory:        jobs=${f.activeJobs}/${f.maxConcurrent} active (${f.totalJobs} total), schedules=${f.enabledSchedules}/${f.schedules}, actors=${f.enabledActors}/${f.actors}, pins=${f.pins}${breakerPart}${spendPart}`,
+          `  Factory:        jobs=${f.activeJobs}/${f.maxConcurrent} active (${f.totalJobs} total${waitingDepsPart}), schedules=${f.enabledSchedules}/${f.schedules}, actors=${f.enabledActors}/${f.actors}, pins=${f.pins}${breakerPart}${spendPart}${parkedPart}`,
         );
       }
       const uiLines = formatUiHostLines();
@@ -651,7 +886,9 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     const client = await FabricDaemonClient.connectExisting(pathOpts);
     if (!client) {
       if (opts.json) {
-        process.stdout.write(`${JSON.stringify({ running: false, dryRun: opts.dryRun, prunedConversations: 0, prunedFactoryJobs: 0, prunedLegacyDirs: [], freedBytes: 0 })}\n`);
+        process.stdout.write(
+          `${JSON.stringify({ running: false, dryRun: opts.dryRun, prunedConversations: 0, prunedFactoryJobs: 0, prunedLegacyDirs: [], prunedParkedWorktrees: 0, prunedClosedBreakers: 0, freedBytes: 0 })}\n`,
+        );
       } else {
         process.stdout.write("pi-fabric daemon is not running.\n");
       }
@@ -662,13 +899,15 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
         dryRun: opts.dryRun,
         ...(opts.olderThanDays !== undefined ? { olderThanDays: opts.olderThanDays } : {}),
         pruneLegacyDirs: opts.pruneLegacyDirs,
+        pruneParkedWorktrees: opts.pruneParkedWorktrees,
+        pruneClosedBreakers: opts.pruneClosedBreakers,
       });
       if (opts.json) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       } else {
         const mode = result.dryRun ? " (dry-run)" : "";
         process.stdout.write(
-          `Daemon GC${mode}: conversations=${result.prunedConversations}, factoryJobs=${result.prunedFactoryJobs}, legacyDirs=${result.prunedLegacyDirs.length}, freed=${formatBytes(result.freedBytes)}\n`,
+          `Daemon GC${mode}: conversations=${result.prunedConversations}, factoryJobs=${result.prunedFactoryJobs}, legacyDirs=${result.prunedLegacyDirs.length}, parkedWorktrees=${result.prunedParkedWorktrees ?? 0}, closedBreakers=${result.prunedClosedBreakers ?? 0}, freed=${formatBytes(result.freedBytes)}\n`,
         );
       }
       return 0;
@@ -678,34 +917,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
   }
 
   if (sub === "jobs") {
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    if (!client) {
-      if (opts.json) process.stdout.write("[]\n");
-      else process.stdout.write("pi-fabric daemon is not running.\n");
-      return 0;
-    }
-    try {
-      const { jobs } = await client.factoryListJobs({
-        ...(opts.status ? { status: opts.status as DaemonFactoryJobStatus } : {}),
-        limit: opts.limit,
-      });
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(jobs, null, 2)}\n`);
-        return 0;
-      }
-      if (jobs.length === 0) {
-        process.stdout.write("No factory jobs found.\n");
-        return 0;
-      }
-      for (const job of jobs) {
-        process.stdout.write(
-          `${job.id.padEnd(22)} ${job.kind.padEnd(11)} ${job.status.padEnd(11)} pool=${job.pool} attempts=${job.attempts}/${job.maxAttempts} cwd=${job.cwd}\n`,
-        );
-      }
-      return 0;
-    } finally {
-      client.close();
-    }
+    return runDaemonJobsCli(opts, pathOpts);
   }
 
   if (sub === "job-diff") {
@@ -964,96 +1176,7 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
   }
 
   if (sub === "widget") {
-    const client = await FabricDaemonClient.connectExisting(pathOpts);
-    let running = false;
-    let pid: number | undefined;
-    let uptimeMs = 0;
-    let shards = 0;
-    let maxShards = 0;
-    let activeConversations = 0;
-    let totalConversations = 0;
-    let activeJobs = 0;
-    let queuedJobs = 0;
-    let retryWaitJobs = 0;
-    let deadLetterJobs = 0;
-    let enabledSchedules = 0;
-    let enabledActors = 0;
-    if (client) {
-      try {
-        const status = await client.status();
-        running = true;
-        pid = status.pid;
-        uptimeMs = status.uptimeMs;
-        shards = status.shards.length;
-        maxShards = status.maxShards;
-        activeConversations = status.activeConversations;
-        totalConversations = status.totalConversations;
-        if (status.factory) {
-          activeJobs = status.factory.activeJobs;
-          queuedJobs = status.factory.jobs.Queued ?? 0;
-          retryWaitJobs = status.factory.jobs.RetryWait ?? 0;
-          deadLetterJobs = status.factory.jobs.DeadLetter ?? 0;
-          enabledSchedules = status.factory.enabledSchedules;
-          enabledActors = status.factory.enabledActors;
-        }
-      } finally {
-        client.close();
-      }
-    }
-
-    const meshRootCandidate =
-      opts.meshRoot ??
-      process.env.PI_FABRIC_MESH_ROOT ??
-      path.join(opts.cwd ?? process.cwd(), ".pi", "fabric", "mesh");
-    let openDecisions = 0;
-    if (fs.statSync(meshRootCandidate, { throwIfNoEntry: false })?.isDirectory()) {
-      try {
-        const decisionStore = new DecisionStore(
-          new MeshStore(path.resolve(meshRootCandidate), 256 * 1024, 500),
-          { id: "widget:reader", name: "widget", kind: "main" },
-        );
-        const open = await decisionStore.list({ status: "open", limit: 200 });
-        openDecisions = open.length;
-      } catch {
-        openDecisions = 0;
-      }
-    }
-
-    let isOmarchy = false;
-    if (process.platform === "linux") {
-      try {
-        const omarchy = await import("../linux/omarchy.js");
-        isOmarchy = omarchy.detectLinuxHost().isOmarchy;
-      } catch {
-        isOmarchy = false;
-      }
-    }
-
-    const snapshot = {
-      running,
-      ...(pid !== undefined ? { pid } : {}),
-      uptimeMs,
-      shards,
-      maxShards,
-      activeConversations,
-      totalConversations,
-      activeJobs,
-      queuedJobs,
-      retryWaitJobs,
-      deadLetterJobs,
-      enabledSchedules,
-      enabledActors,
-      openDecisions,
-      isOmarchy,
-    };
-    if (opts.json) {
-      process.stdout.write(`${JSON.stringify(snapshot)}\n`);
-    } else {
-      process.stdout.write(
-        `${running ? `running(pid=${pid})` : "stopped"} jobs=${activeJobs} queued=${queuedJobs} deadLetter=${deadLetterJobs} actors=${enabledActors} decisions=${openDecisions}\n`,
-      );
-    }
-    return 0;
+    return runDaemonWidgetCli(opts, pathOpts);
   }
 
   process.stderr.write(`pi-fabric daemon: unknown subcommand ${JSON.stringify(sub)}\n${daemonUsage()}\n`);

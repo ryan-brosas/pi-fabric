@@ -6,6 +6,7 @@
   "tooltip.stopped": "pi-fabric daemon: stopped",
   "tooltip.unavailable": "pi-fabric daemon: CLI unavailable",
   "tooltip.running": "pi-fabric daemon (PID %1): %2 active, %3 queued, %4 dead-letter, %5 open decisions",
+  "tooltip.factory": "%1 open breakers, %2 parked worktrees, %3 waiting deps, %4 spend",
   "metric.conversations": "Conversations: %1 active / %2 total",
   "metric.jobs": {
     "one": "%1 active job (%2 queued, %3 dead-letter)",
@@ -19,6 +20,8 @@
     "one": "%1 open decision waiting",
     "other": "%1 open decisions waiting"
   },
+  "metric.factory.alerts": "Open breakers: %1 · Parked worktrees: %2",
+  "metric.factory.ops": "Waiting deps: %1 · Rolling spend: %2",
   "action.start": "Start Daemon",
   "action.stop": "Stop Daemon",
   "action.refresh": "Refresh",

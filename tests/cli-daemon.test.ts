@@ -1,12 +1,16 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { WorktreeManager } from "../src/agents/worktree-manager.js";
 import { parseFabricCliArgs } from "../src/cli/args.js";
+import { runDaemonCli } from "../src/cli/daemon.js";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { DaemonFactoryStore } from "../src/daemon/factory-store.js";
+import { DaemonIndexDb } from "../src/daemon/index-db.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -484,5 +488,201 @@ describe("pi-fabric CLI regressions", () => {
     const gcRes = await runCliProcess(["daemon", "gc", "--dry-run", "--json", ...pathFlags]);
     expect(gcRes.code, gcRes.stderr).toBe(0);
     expect(JSON.parse(gcRes.stdout)).toMatchObject({ dryRun: true });
+  });
+
+  it("wires widget metrics, DAG job enqueue, and parked-worktree / closed-breaker GC", async () => {
+    const root = makeTempDir("pf-cli-w3-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "wave3\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+    // Seed one terminal conversation with a live git worktree on disk (simulating a parked merge)
+    // and one stale closed non-global breaker + preserved global breaker before daemon start.
+    const wtManager = new WorktreeManager();
+    const parkedLease = await wtManager.create("parked-conv-1", repoDir, "parked", true);
+    const oldUpdatedAt = Date.now() - 40 * 24 * 60 * 60 * 1000;
+
+    const seedIndex = await DaemonIndexDb.open(path.join(stateDir, "index.sqlite"));
+    seedIndex.upsert({
+      id: "parked-conv-1",
+      shardId: 0,
+      durableId: "dur-parked-1",
+      kind: "agent",
+      name: "parked-agent",
+      cwd: repoDir,
+      status: "failed",
+      fullCodeMode: false,
+      turns: 1,
+      toolCalls: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+      lastError: "post_merge_verify_failed",
+      worktree: {
+        gitRoot: parkedLease.gitRoot,
+        path: parkedLease.path,
+        cwd: parkedLease.cwd,
+        branch: parkedLease.branch,
+        ...(parkedLease.baseRef ? { baseRef: parkedLease.baseRef } : {}),
+        backend: "git",
+      },
+      createdAt: oldUpdatedAt,
+      updatedAt: oldUpdatedAt,
+    });
+    seedIndex.close();
+
+    const seedFactory = await DaemonFactoryStore.open(path.join(stateDir, "factory.sqlite"));
+    const breakerPolicy = {
+      maxConsecutiveFailures: 3,
+      maxWindowSpendUsd: 50,
+      spendWindowMs: 60_000,
+      maxTriggersPerWindow: 20,
+      triggerWindowMs: 60_000,
+      cooldownMs: 60_000,
+    };
+    seedFactory.recordTriggerOutcome("schedule:stale-s", "completed", breakerPolicy, oldUpdatedAt);
+    seedFactory.recordTriggerOutcome("global", "completed", breakerPolicy, oldUpdatedAt);
+    seedFactory.close();
+
+    const captureCli = async (args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
+      let stdout = "";
+      let stderr = "";
+      const outSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
+        stdout += String(chunk);
+        return true;
+      }) as typeof process.stdout.write);
+      const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+        stderr += String(chunk);
+        return true;
+      }) as typeof process.stderr.write);
+      try {
+        const code = await runDaemonCli(args);
+        return { code, stdout, stderr };
+      } finally {
+        outSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    };
+
+    const pathFlags = [
+      "--agent-dir", agentDir,
+      "--runtime-dir", runtimeDir,
+      "--state-dir", stateDir,
+      "--cwd", repoDir,
+    ];
+
+    // Stopped daemon widget snapshot returns zeroed Wave 3 fields cleanly.
+    const stoppedWidget = await captureCli(["widget", "--json", ...pathFlags]);
+    expect(stoppedWidget.code).toBe(0);
+    expect(JSON.parse(stoppedWidget.stdout)).toMatchObject({
+      running: false,
+      openBreakers: 0,
+      rollingSpendUsd: 0,
+      parkedWorktrees: 0,
+      waitingDepsJobs: 0,
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+    });
+    cleanups.push(() => server.close());
+
+    // Enqueue root job directly and dependent job via CLI --depends-on + --on-dep-failure.
+    const client = await FabricDaemonClient.connectExisting({ agentDir, runtimeDir, stateDir });
+    if (!client) throw new Error("Failed to connect");
+    cleanups.push(() => client.close());
+
+    const upstreamJob = await client.factoryEnqueueJob({
+      prompt: "upstream root",
+      cwd: repoDir,
+      runAt: Date.now() + 3_600_000,
+    });
+
+    const depRes = await captureCli([
+      "jobs",
+      "enqueue",
+      "downstream child",
+      "--depends-on",
+      upstreamJob.id,
+      "--on-dep-failure",
+      "skip",
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(depRes.code, depRes.stderr).toBe(0);
+    const depJob = JSON.parse(depRes.stdout) as { id: string; status: string; dependsOn?: string[]; onDependencyFailure?: string };
+    expect(depJob.status).toBe("WaitingDeps");
+    expect(depJob.dependsOn).toEqual([upstreamJob.id]);
+    expect(depJob.onDependencyFailure).toBe("skip");
+
+    await expect(
+      runDaemonCli(["jobs", "enqueue", "bad", "--on-dep-failure", "bogus", ...pathFlags]),
+    ).rejects.toThrow("Invalid --on-dep-failure");
+
+    const liveWidget = await captureCli(["widget", "--json", ...pathFlags]);
+    expect(liveWidget.code).toBe(0);
+    expect(JSON.parse(liveWidget.stdout)).toMatchObject({
+      running: true,
+      openBreakers: 0,
+      parkedWorktrees: 1,
+      waitingDepsJobs: 1,
+    });
+
+    // Dry-run GC reports 1 parked worktree and 1 stale closed non-global breaker without deleting them.
+    const gcDry = await captureCli([
+      "gc",
+      "--dry-run",
+      "--older-than-days",
+      "1",
+      "--prune-parked-worktrees",
+      "--prune-closed-breakers",
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(gcDry.code, gcDry.stderr).toBe(0);
+    expect(JSON.parse(gcDry.stdout)).toMatchObject({
+      dryRun: true,
+      prunedConversations: 1,
+      prunedParkedWorktrees: 1,
+      prunedClosedBreakers: 1,
+    });
+    expect(fs.existsSync(parkedLease.path)).toBe(true);
+
+    // Real GC prunes the parked worktree BEFORE pruning the terminal row, and preserves "global" breaker.
+    const gcRun = await captureCli([
+      "gc",
+      "--older-than-days",
+      "1",
+      "--prune-parked-worktrees",
+      "--prune-closed-breakers",
+      "--json",
+      ...pathFlags,
+    ]);
+    expect(gcRun.code, gcRun.stderr).toBe(0);
+    expect(JSON.parse(gcRun.stdout)).toMatchObject({
+      dryRun: false,
+      prunedConversations: 1,
+      prunedParkedWorktrees: 1,
+      prunedClosedBreakers: 1,
+    });
+    expect(fs.existsSync(parkedLease.path)).toBe(false);
+
+    const statusAfter = await server.status();
+    expect(statusAfter.factory?.parkedWorktrees).toBe(0);
+    const remainingBreakers = await client.factoryListBreakers();
+    expect(remainingBreakers.some((b) => b.scopeKey === "global")).toBe(true);
+    expect(remainingBreakers.some((b) => b.scopeKey === "schedule:stale-s")).toBe(false);
   });
 });
