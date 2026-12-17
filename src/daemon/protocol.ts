@@ -50,6 +50,7 @@ export interface DaemonPaths {
   /** Unix socket path (POSIX) or named pipe (Windows). */
   socketPath: string;
   ownerPath: string;
+  stateOwnerPath: string;
   lockPath: string;
   logPath: string;
   indexDbPath: string;
@@ -69,6 +70,7 @@ export interface DaemonOwnerRecord extends OwnerHeartbeatFields {
   maxShards: number;
   startedAt: number;
   readyAt: number;
+  managed?: string;
 }
 
 export interface DaemonModelSummary {
@@ -903,6 +905,7 @@ export function resolveDaemonPaths(options: {
     stateDir,
     socketPath,
     ownerPath: path.join(runtimeDir, "owner.json"),
+    stateOwnerPath: path.join(stateDir, "owner.json"),
     lockPath: path.join(runtimeDir, "start.lock"),
     logPath: path.join(runtimeDir, "daemon.log"),
     indexDbPath: path.join(stateDir, "index.sqlite"),

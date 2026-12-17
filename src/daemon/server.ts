@@ -91,6 +91,7 @@ import { DaemonFactoryEngine } from "./factory-engine.js";
 import { DaemonFactoryStore } from "./factory-store.js";
 import { DaemonIndexDb } from "./index-db.js";
 import {
+  computeDaemonBuildHash,
   DAEMON_OWNER_FORMAT,
   DAEMON_PROTOCOL_VERSION,
   DAEMON_STATE_SCHEMA_VERSION,
@@ -217,6 +218,8 @@ export interface DaemonServerOptions {
   budgetUsd?: number;
   /** Opt-in: dispatch desktop notifications on Linux when factory jobs settle. */
   desktopNotifications?: boolean;
+  /** Override whether starting against a stateDir owned by a different build supersedes the older daemon via graceful IPC shutdown. */
+  supersedeOlderBuild?: boolean;
 }
 
 interface ShardHandle {
@@ -849,6 +852,137 @@ const isLiveUnixSocket = (socketPath: string): Promise<boolean> =>
     });
   });
 
+const LEGACY_RUNTIME_PREFIX_RE = /^(pf-[^-]+-[0-9a-f]{8}-)[0-9a-f]+$/;
+const STATE_OWNER_SHUTDOWN_POLL_MS = 50;
+const STATE_OWNER_SHUTDOWN_TIMEOUT_MS = 5_000;
+const STATE_OWNER_IPC_TIMEOUT_MS = 2_000;
+
+const isOwnerAlive = async (owner: DaemonOwnerRecord): Promise<boolean> => {
+  if (owner.pid === process.pid) {
+    return isLiveUnixSocket(owner.socketPath);
+  }
+  return recordOwnerLiveness(owner, { legacyAlive: processAlive }) !== "dead";
+};
+
+const findConflictingStateOwner = async (
+  paths: DaemonPaths,
+): Promise<{ owner: DaemonOwnerRecord; ownerFile: string } | undefined> => {
+  const direct = readJson<DaemonOwnerRecord>(paths.stateOwnerPath);
+  if (direct?.format === DAEMON_OWNER_FORMAT && (await isOwnerAlive(direct))) {
+    return { owner: direct, ownerFile: paths.stateOwnerPath };
+  }
+
+  const runtimeName = path.basename(paths.runtimeDir);
+  const match = LEGACY_RUNTIME_PREFIX_RE.exec(runtimeName);
+  if (!match) return undefined;
+
+  const runtimeParent = path.dirname(paths.runtimeDir);
+  const prefix = match[1]!;
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(runtimeParent);
+  } catch {
+    return undefined;
+  }
+  for (const entry of entries) {
+    if (entry === runtimeName || !entry.startsWith(prefix)) continue;
+    const candidateFile = path.join(runtimeParent, entry, "owner.json");
+    const rec = readJson<DaemonOwnerRecord>(candidateFile);
+    if (
+      rec?.format === DAEMON_OWNER_FORMAT &&
+      typeof rec.stateDir === "string" &&
+      path.resolve(rec.stateDir) === paths.stateDir &&
+      (await isOwnerAlive(rec))
+    ) {
+      return { owner: rec, ownerFile: candidateFile };
+    }
+  }
+  return undefined;
+};
+
+const sendIpcShutdown = (owner: DaemonOwnerRecord): Promise<boolean> =>
+  new Promise((resolve) => {
+    const socket = net.createConnection(owner.socketPath);
+    const decoder = new NdjsonDecoder();
+    let settled = false;
+    let helloSent = false;
+    let shutdownSent = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(STATE_OWNER_IPC_TIMEOUT_MS, () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.once("connect", () => {
+      helloSent = true;
+      socket.write(
+        encodeWireMessage({
+          type: "req",
+          id: 1,
+          method: "hello",
+          params: {
+            token: owner.token,
+            protocolVersion: owner.protocolVersion ?? DAEMON_PROTOCOL_VERSION,
+          },
+        }),
+      );
+    });
+    socket.on("data", (chunk) => {
+      let messages: DaemonWireMessage[];
+      try {
+        messages = decoder.push(chunk);
+      } catch {
+        finish(false);
+        return;
+      }
+      for (const msg of messages) {
+        if (msg.type !== "res") continue;
+        if (msg.id === 1 && helloSent && !shutdownSent) {
+          if (!msg.ok) {
+            finish(false);
+            return;
+          }
+          shutdownSent = true;
+          socket.write(encodeWireMessage({ type: "req", id: 2, method: "shutdown", params: {} }));
+        } else if (msg.id === 2 && shutdownSent) {
+          finish(msg.ok);
+          return;
+        }
+      }
+    });
+    socket.once("close", () => finish(shutdownSent));
+  });
+
+const requestGracefulDaemonShutdown = async (
+  owner: DaemonOwnerRecord,
+  ownerFile: string,
+): Promise<boolean> => {
+  const ipcOk = await sendIpcShutdown(owner);
+  if (
+    !ipcOk &&
+    owner.pid !== process.pid &&
+    recordOwnerLiveness(owner, { legacyAlive: processAlive }) !== "dead"
+  ) {
+    try {
+      process.kill(owner.pid, "SIGTERM");
+    } catch {
+      // Ignore races where the process already exited.
+    }
+  }
+  const deadline = Date.now() + STATE_OWNER_SHUTDOWN_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const stillAlive = await isOwnerAlive(owner);
+    const ownerFileCurrent = readJson<DaemonOwnerRecord>(ownerFile);
+    if (!stillAlive && ownerFileCurrent?.token !== owner.token) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, STATE_OWNER_SHUTDOWN_POLL_MS));
+  }
+  return !(await isOwnerAlive(owner)) && readJson<DaemonOwnerRecord>(ownerFile)?.token !== owner.token;
+};
+
 const isTerminalConversationStatus = (status: DaemonConversationSummary["status"]): boolean =>
   status === "completed" || status === "failed" || status === "stopped";
 
@@ -1099,6 +1233,36 @@ export class FabricDaemonServer {
       fs.rmSync(paths.socketPath, { force: true });
     }
 
+    const conflictingState = await findConflictingStateOwner(paths);
+    if (conflictingState) {
+      const { owner: conflictingOwner, ownerFile } = conflictingState;
+      if (conflictingOwner.buildHash === paths.buildHash) {
+        throw new Error(
+          `Fabric daemon is already running for stateDir ${paths.stateDir} (pid ${conflictingOwner.pid}, socket ${conflictingOwner.socketPath})`,
+        );
+      }
+      const incomingManaged = Boolean(process.env.PI_FABRIC_DAEMON_MANAGED?.trim());
+      const existingManaged = Boolean(conflictingOwner.managed?.trim());
+      const isCurrentInstalledBuild = paths.buildHash === computeDaemonBuildHash();
+      const canSupersede =
+        options.supersedeOlderBuild === true
+          ? true
+          : options.supersedeOlderBuild === false
+            ? false
+            : (incomingManaged && !existingManaged) || (isCurrentInstalledBuild && !existingManaged);
+      if (!canSupersede) {
+        throw new Error(
+          `Another Fabric daemon (build ${conflictingOwner.buildHash}, pid ${conflictingOwner.pid}) already owns stateDir ${paths.stateDir}`,
+        );
+      }
+      const released = await requestGracefulDaemonShutdown(conflictingOwner, ownerFile);
+      if (!released) {
+        throw new Error(
+          `Timed out waiting for older Fabric daemon (build ${conflictingOwner.buildHash}, pid ${conflictingOwner.pid}) to release stateDir ${paths.stateDir}`,
+        );
+      }
+    }
+
     const indexDb = await DaemonIndexDb.open(paths.indexDbPath);
     indexDb.reconcileStaleActive();
     let factoryStore: DaemonFactoryStore;
@@ -1206,6 +1370,7 @@ export class FabricDaemonServer {
       server.on("connection", (socket) => daemon.#handleConnection(socket));
 
       const readyAt = Date.now();
+      const managedEnv = process.env.PI_FABRIC_DAEMON_MANAGED?.trim();
       const ownerRecord: DaemonOwnerRecord = {
         format: DAEMON_OWNER_FORMAT,
         protocolVersion: DAEMON_PROTOCOL_VERSION,
@@ -1219,13 +1384,17 @@ export class FabricDaemonServer {
         startedAt: daemon.startedAt,
         readyAt,
         ...ownerHeartbeatFields(readyAt),
+        ...(managedEnv ? { managed: managedEnv } : {}),
       };
       writeJsonAtomic(paths.ownerPath, ownerRecord, { space: 2 });
+      writeJsonAtomic(paths.stateOwnerPath, ownerRecord, { space: 2 });
 
       daemon.#stopHeartbeat = startOwnerHeartbeat((heartbeatAt) => {
-        const current = readJson<DaemonOwnerRecord>(paths.ownerPath);
-        if (current?.token === token) {
-          writeJsonAtomic(paths.ownerPath, { ...current, heartbeatAt }, { space: 2 });
+        for (const ownerFile of [paths.ownerPath, paths.stateOwnerPath]) {
+          const current = readJson<DaemonOwnerRecord>(ownerFile);
+          if (current?.token === token) {
+            writeJsonAtomic(ownerFile, { ...current, heartbeatAt }, { space: 2 });
+          }
         }
       });
 
@@ -4561,13 +4730,15 @@ export class FabricDaemonServer {
       this.#factoryStore.close();
       this.#indexDb.close();
 
-      try {
-        const current = readJson<DaemonOwnerRecord>(this.paths.ownerPath);
-        if (current?.token === this.token) {
-          fs.rmSync(this.paths.ownerPath, { force: true });
+      for (const ownerFile of [this.paths.ownerPath, this.paths.stateOwnerPath]) {
+        try {
+          const current = readJson<DaemonOwnerRecord>(ownerFile);
+          if (current?.token === this.token) {
+            fs.rmSync(ownerFile, { force: true });
+          }
+        } catch {
+          // Best-effort owner cleanup.
         }
-      } catch {
-        // Best-effort owner cleanup.
       }
       if (process.platform !== "win32" && ownsSocket) {
         try { fs.rmSync(this.paths.socketPath, { force: true }); } catch {}

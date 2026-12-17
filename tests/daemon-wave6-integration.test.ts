@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { FabricDaemonClient, FabricDaemonServer } from "../src/daemon.js";
 import { DaemonFactoryStore } from "../src/daemon/factory-store.js";
-import { DAEMON_STATE_SCHEMA_VERSION, type DaemonFactoryEvent } from "../src/daemon/protocol.js";
+import { DAEMON_STATE_SCHEMA_VERSION, resolveDaemonPaths, type DaemonFactoryEvent } from "../src/daemon/protocol.js";
 import { WorktreeManager } from "../src/agents/worktree-manager.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { MeshStore } from "../src/mesh/store.js";
@@ -1230,5 +1230,169 @@ describe("FabricDaemonServer Wave 6 integration", () => {
     await new Promise((r) => setTimeout(r, 100));
     const { events: decisionCreated } = await h.client.factoryEventsList({ topic: "factory.decision.created", limit: 20 });
     expect(decisionCreated.filter((e) => (e.payload as { id?: string }).id === raised.id)).toHaveLength(1);
+  });
+
+  it("enforces exclusive stateDir ownership across build generations, supersedes older daemons cleanly, and clears stateDir owner on close", async () => {
+    const root = makeTempDir("pf-w6-state-owner-");
+    const agentDir = path.join(root, "agent");
+    const stateDir = path.join(root, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION);
+    const runtime1 = path.join(root, "run-old");
+    const runtime2 = path.join(root, "run-new");
+    const fixture = createOfflineModels(() => fauxAssistantMessage("post-supersede ok"));
+
+    const server1 = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: runtime1,
+      stateDir,
+      buildHash: "oldbuild0001",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: fixture.models,
+      listModels: fixture.listModels,
+      defaultModel: fixture.defaultModel,
+    });
+    cleanups.push(() => server1.close());
+
+    const stateOwnerPath = path.join(stateDir, "owner.json");
+    expect(fs.existsSync(stateOwnerPath)).toBe(true);
+    const owner1 = JSON.parse(fs.readFileSync(stateOwnerPath, "utf8")) as { buildHash: string; token: string };
+    expect(owner1.buildHash).toBe("oldbuild0001");
+
+    // Unmanaged non-current synthetic second build without supersedeOlderBuild must fail closed.
+    await expect(
+      FabricDaemonServer.start({
+        agentDir,
+        runtimeDir: runtime2,
+        stateDir,
+        buildHash: "newbuild0002",
+        maxShards: 1,
+        idleExitMs: 0,
+        inProcessShards: true,
+        models: fixture.models,
+        listModels: fixture.listModels,
+        defaultModel: fixture.defaultModel,
+      }),
+    ).rejects.toThrow(/already owns stateDir/);
+
+    // First daemon stays healthy and retains stateDir/owner.json.
+    const client1 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: runtime1,
+      stateDir,
+      buildHash: "oldbuild0001",
+    });
+    expect(client1).toBeDefined();
+    expect((await client1!.status()).buildHash).toBe("oldbuild0001");
+    client1!.close();
+
+    // Enqueue a factory job right before supersede so server2 takes over cleanly with no dual SQLite writers.
+    const c1 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: runtime1,
+      stateDir,
+      buildHash: "oldbuild0001",
+    });
+    const preJob = await c1!.factoryEnqueueJob({
+      kind: "prompt",
+      cwd: root,
+      prompt: "run across supersede",
+      runAt: Date.now() + 60_000,
+    });
+    c1!.close();
+
+    // Superseding build gracefully shuts down server1 via IPC and acquires stateDir/owner.json.
+    const server2 = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: runtime2,
+      stateDir,
+      buildHash: "newbuild0002",
+      supersedeOlderBuild: true,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: fixture.models,
+      listModels: fixture.listModels,
+      defaultModel: fixture.defaultModel,
+    });
+    cleanups.push(() => server2.close());
+
+    const owner2 = JSON.parse(fs.readFileSync(stateOwnerPath, "utf8")) as { buildHash: string; token: string };
+    expect(owner2.buildHash).toBe("newbuild0002");
+    expect(owner2.token).not.toBe(owner1.token);
+
+    // Old runtime socket/owner is gone and new daemon is serving cleanly.
+    const deadClient1 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: runtime1,
+      stateDir,
+      buildHash: "oldbuild0001",
+    });
+    expect(deadClient1).toBeUndefined();
+
+    const client2 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: runtime2,
+      stateDir,
+      buildHash: "newbuild0002",
+    });
+    expect(client2).toBeDefined();
+    expect((await client2!.factoryGetJob(preJob.id))?.id).toBe(preJob.id);
+    await client2!.factoryCancelJob(preJob.id);
+    client2!.close();
+
+    // Clean close removes stateDir/owner.json.
+    await server2.close();
+    expect(fs.existsSync(stateOwnerPath)).toBe(false);
+  });
+
+  it("discovers and supersedes a legacy daemon via sibling runtime directory fallback when stateDir/owner.json is absent", async () => {
+    const root = makeTempDir("pf-w6-legacy-owner-");
+    const agentDir = path.join(root, "agent");
+    const stateDir = path.join(root, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION);
+    const oldPaths = resolveDaemonPaths({ agentDir, stateDir, buildHash: "aaaa1111bbbb" });
+    const newPaths = resolveDaemonPaths({ agentDir, stateDir, buildHash: "cccc2222dddd" });
+    cleanups.push(() => fs.rmSync(oldPaths.runtimeDir, { recursive: true, force: true }));
+    cleanups.push(() => fs.rmSync(newPaths.runtimeDir, { recursive: true, force: true }));
+
+    const fixture = createOfflineModels(() => fauxAssistantMessage("legacy fallback ok"));
+    const legacyServer = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: oldPaths.runtimeDir,
+      stateDir,
+      buildHash: oldPaths.buildHash,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: fixture.models,
+      listModels: fixture.listModels,
+      defaultModel: fixture.defaultModel,
+    });
+    cleanups.push(() => legacyServer.close());
+
+    // Simulate a pre-fix legacy daemon that never wrote stateDir/owner.json.
+    fs.rmSync(path.join(stateDir, "owner.json"), { force: true });
+
+    const newServer = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: newPaths.runtimeDir,
+      stateDir,
+      buildHash: newPaths.buildHash,
+      supersedeOlderBuild: true,
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: fixture.models,
+      listModels: fixture.listModels,
+      defaultModel: fixture.defaultModel,
+    });
+    cleanups.push(() => newServer.close());
+
+    expect(fs.existsSync(oldPaths.ownerPath)).toBe(false);
+    expect(fs.existsSync(path.join(stateDir, "owner.json"))).toBe(true);
+    const activeOwner = JSON.parse(fs.readFileSync(path.join(stateDir, "owner.json"), "utf8")) as { buildHash: string };
+    expect(activeOwner.buildHash).toBe("cccc2222dddd");
+
+    await newServer.close();
   });
 });
