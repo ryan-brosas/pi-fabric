@@ -86,6 +86,11 @@ import {
   type DaemonConversationMeta,
 } from "./policy-extension.js";
 import { createDaemonCodingExtensions, DAEMON_CODING_TOOL_NAMES } from "./tools.js";
+import type { FabricModelAliases } from "../core/model-aliases.js";
+import { createDaemonMemoryProvider } from "./memory-bridge.js";
+import { resolveDaemonModelSelection } from "./model-failover.js";
+import { createDaemonExecutionEnv } from "./sandbox-env.js";
+import type { DaemonBashSandboxMode } from "./protocol.js";
 import { DaemonWorkspaceCache } from "./repo-index.js";
 
 export interface DaemonShardCoordinatorBridge {
@@ -199,8 +204,23 @@ export interface DaemonShardOptions {
   piExtensionFactories?: readonly PiExtensionFactoryEntry[];
   /** Explicit native `pi-durable` extension module paths to load directly. */
   durableExtensionPaths?: readonly string[];
+  /** OS sandbox for model `bash` tool calls and `execBash` (default "off"; per-conversation meta wins). */
+  bashSandbox?: DaemonBashSandboxMode;
+  /** Default hashline read/edit mode for conversations whose meta does not set `hashline`. */
+  defaultHashline?: boolean;
+  /** Fabric model aliases used to resolve model selectors on create/configure. */
+  modelAliases?: FabricModelAliases;
   bridge: DaemonShardCoordinatorBridge;
 }
+
+const BASH_SANDBOX_MODES: readonly DaemonBashSandboxMode[] = ["off", "auto", "bwrap", "sandbox-exec"];
+
+const assertBashSandboxMode = (value: unknown): DaemonBashSandboxMode => {
+  if (typeof value === "string" && (BASH_SANDBOX_MODES as readonly string[]).includes(value)) {
+    return value as DaemonBashSandboxMode;
+  }
+  throw new Error(`Invalid bashSandbox: ${JSON.stringify(value)} (expected one of ${BASH_SANDBOX_MODES.join("|")})`);
+};
 
 export interface DaemonWatchCallbacks {
   onSnapshot(view: ConversationView): void;
@@ -360,6 +380,9 @@ export class DaemonShard {
   readonly #meshStores = new Map<string, MeshStore>();
   readonly #workspaceCache: DaemonWorkspaceCache;
   #closed = false;
+  readonly #modelAliases: FabricModelAliases;
+  readonly #bashSandbox: DaemonBashSandboxMode;
+  readonly #defaultCwd: string;
 
   private constructor(
     shardId: number,
@@ -376,7 +399,11 @@ export class DaemonShard {
     durableToExternal: Map<ConversationId, string>,
     interactiveUiConversations: Set<string>,
     workspaceCache: DaemonWorkspaceCache,
+    runtime: { modelAliases: FabricModelAliases; bashSandbox: DaemonBashSandboxMode; defaultCwd: string },
   ) {
+    this.#modelAliases = runtime.modelAliases;
+    this.#bashSandbox = runtime.bashSandbox;
+    this.#defaultCwd = runtime.defaultCwd;
     this.shardId = shardId;
     this.#harness = harness;
     this.#storage = storage;
@@ -1014,9 +1041,13 @@ export class DaemonShard {
 
     const workspaceCache = new DaemonWorkspaceCache();
     const registry = createRegistry();
-    const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions({ workspaceCache });
+    const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions({
+          workspaceCache,
+          ...(options.defaultHashline !== undefined ? { defaultHashline: options.defaultHashline } : {}),
+        });
     const policyExtension = createDaemonPolicyExtension({
       workspaceCache,
+      agentDir: options.agentDir,
       onApprovalRequested: (approval) => {
         options.bridge.onApprovalRequested(approval);
         const durableId = externalToDurable.get(approval.conversationId);
@@ -1046,6 +1077,7 @@ export class DaemonShard {
         state: stateProvider,
         agents: agentsProvider,
         factory: factoryProvider,
+        memory: createDaemonMemoryProvider({ agentDir: options.agentDir, defaultCwd: options.defaultCwd ?? process.cwd() }),
         ...(options.providers ?? {}),
       },
       onError: (error, info) => {
@@ -1205,7 +1237,20 @@ export class DaemonShard {
       {
         models,
         registry,
-        env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? defaultCwd }),
+        env: async (target, context) => {
+          const envCwd = target.cwd ?? defaultCwd;
+          let meta: DaemonConversationMeta | undefined;
+          try {
+            meta = readFabricMeta(await target.read.snapshot(FabricMetaDoc, target.conversationId, context));
+          } catch {
+            meta = undefined;
+          }
+          return createDaemonExecutionEnv({
+            cwd: envCwd,
+            mode: meta?.bashSandbox ?? options.bashSandbox ?? "off",
+            ...(meta?.writePolicy ? { writePolicy: meta.writePolicy } : {}),
+          });
+        },
         settings: {
           toolExecution: "parallel",
           contextRetentionMs: options.contextRetentionMs ?? DEFAULT_DAEMON_CONTEXT_RETENTION_MS,
@@ -1234,6 +1279,11 @@ export class DaemonShard {
       durableToExternal,
       interactiveUiConversations,
       workspaceCache,
+      {
+        modelAliases: options.modelAliases ?? {},
+        bashSandbox: options.bashSandbox ?? "off",
+        defaultCwd,
+      },
     );
     for (const [k, v] of meshStores) shard.#meshStores.set(k, v);
     await shard.#rehydrateIndex();
@@ -1285,7 +1335,23 @@ export class DaemonShard {
     return { tools, modelTools: null };
   }
 
-  #resolveModelRef(model?: string, provider?: string): ModelRef | undefined {
+  #resolveModelRef(model?: string, provider?: string, modelMatch?: "exact" | "fallback"): ModelRef | undefined {
+    const selector = model?.trim();
+    const aliasKeys = Object.keys(this.#modelAliases);
+    if (selector && aliasKeys.length > 0 && aliasKeys.some((key) => key.toLowerCase() === selector.toLowerCase())) {
+      try {
+        const selection = resolveDaemonModelSelection({
+          selector,
+          ...(modelMatch ? { modelMatch } : {}),
+          aliases: this.#modelAliases,
+          available: this.#listModels().map((m) => ({ provider: m.provider, id: m.id, name: m.name })),
+        });
+        const parsedSelection = parseModelRef(selection.model);
+        if (parsedSelection) return parsedSelection;
+      } catch {
+        // Unresolvable alias: fall through to the literal provider/id behavior.
+      }
+    }
     const parsed = parseModelRef(model, provider);
     if (parsed) return parsed;
     if (model?.trim()) {
@@ -1363,6 +1429,8 @@ export class DaemonShard {
           schema: params.schema ?? null,
           modelMatch: params.modelMatch ?? null,
           maxTurns: params.maxTurns && params.maxTurns > 0 ? params.maxTurns : null,
+          ...(params.hashline !== undefined ? { hashline: params.hashline } : {}),
+          ...(params.bashSandbox !== undefined ? { bashSandbox: params.bashSandbox } : {}),
           ...(params.compaction !== undefined ? { compaction: params.compaction } : {}),
         });
       }
@@ -1374,7 +1442,7 @@ export class DaemonShard {
     const name = params.name?.trim() || (kind === "session" ? path.basename(cwd) || "session" : externalId.slice(0, 12));
     const fullCodeMode = params.fullCodeMode ?? true;
     const piExtensionsEnabled = params.piExtensionsEnabled ?? true;
-    const modelRef = this.#resolveModelRef(params.model, params.provider);
+    const modelRef = this.#resolveModelRef(params.model, params.provider, params.modelMatch);
     const formattedModel = formatModelRef(modelRef);
     const { tools, modelTools } = this.#resolveTools(
       params.tools,
@@ -1384,6 +1452,7 @@ export class DaemonShard {
       piExtensionsEnabled,
     );
     const now = Date.now();
+    const bashSandbox = params.bashSandbox !== undefined ? assertBashSandboxMode(params.bashSandbox) : undefined;
 
     const meta: DaemonConversationMeta = {
       externalId,
@@ -1412,6 +1481,8 @@ export class DaemonShard {
             },
           }
         : {}),
+      ...(params.hashline !== undefined ? { hashline: params.hashline } : {}),
+      ...(bashSandbox ? { bashSandbox } : {}),
       ...(params.systemPrompt ? { systemPrompt: params.systemPrompt } : {}),
       ...(params.appendSystemPrompt ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
       ...(params.schema ? { schema: params.schema } : {}),
@@ -1715,7 +1786,7 @@ export class DaemonShard {
       params.model === null
         ? null
         : params.model !== undefined
-          ? this.#resolveModelRef(params.model) ?? null
+          ? this.#resolveModelRef(params.model, undefined, params.modelMatch ?? meta.modelMatch) ?? null
           : undefined;
 
     let toolChange: { tools?: ToolRegistration[]; modelTools?: ToolRegistration[] | null } = {};
@@ -1772,7 +1843,13 @@ export class DaemonShard {
       params.lineage !== undefined ||
       params.childSkills !== undefined ||
       params.schema !== undefined ||
+      params.hashline !== undefined ||
+      params.bashSandbox !== undefined ||
       params.modelMatch !== undefined;
+    const nextBashSandbox =
+      params.bashSandbox === undefined || params.bashSandbox === null
+        ? params.bashSandbox
+        : assertBashSandboxMode(params.bashSandbox);
 
     if (hasMetaUpdates) {
       const formattedRef = formatModelRef(modelRef ?? undefined);
@@ -1801,6 +1878,8 @@ export class DaemonShard {
         assignOrClear("childSkills", params.childSkills);
         assignOrClear("schema", params.schema);
         assignOrClear("modelMatch", params.modelMatch);
+        assignOrClear("hashline", params.hashline);
+        assignOrClear("bashSandbox", nextBashSandbox);
       }, BACKGROUND_CONTEXT);
     }
 
@@ -2041,7 +2120,24 @@ export class DaemonShard {
         // Conversation lookup failed or on another shard; run bash directly.
       }
     }
-    const env = new NodeExecutionEnv({ cwd: path.resolve(params.cwd) });
+    let bashMode: DaemonBashSandboxMode = this.#bashSandbox;
+    let bashPolicy: DaemonConversationMeta["writePolicy"] | undefined;
+    if (params.conversationId) {
+      try {
+        const { meta } = await this.#resolveConversation(params.conversationId);
+        bashMode = meta.bashSandbox ?? this.#bashSandbox;
+        bashPolicy = meta.writePolicy;
+      } catch {
+        // Conversation lookup failed or on another shard; use the shard default.
+      }
+    }
+    const env = params.conversationId
+      ? createDaemonExecutionEnv({
+          cwd: path.resolve(params.cwd),
+          mode: bashMode,
+          ...(bashPolicy ? { writePolicy: bashPolicy } : {}),
+        })
+      : new NodeExecutionEnv({ cwd: path.resolve(params.cwd) });
     const controller = new AbortController();
     const timer = params.timeoutMs
       ? setTimeout(() => controller.abort(new Error(`Command timed out after ${params.timeoutMs}ms`)), params.timeoutMs)
