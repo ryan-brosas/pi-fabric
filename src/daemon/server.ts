@@ -7,9 +7,13 @@ import { fileURLToPath } from "node:url";
 import type { Models } from "@earendil-works/pi-ai";
 import type { Extension, ModelRef, Storage } from "@earendil-works/pi-durable";
 import {
+  formatShortLockOwner,
   ownerHeartbeatFields,
+  reapStaleShortLock,
   recordOwnerLiveness,
+  releaseShortLock,
   startOwnerHeartbeat,
+  tryAcquireShortLock,
   writeJsonAtomic,
 } from "../core/atomic-write.js";
 import {
@@ -91,7 +95,6 @@ import { DaemonFactoryEngine } from "./factory-engine.js";
 import { DaemonFactoryStore } from "./factory-store.js";
 import { DaemonIndexDb } from "./index-db.js";
 import {
-  computeDaemonBuildHash,
   DAEMON_OWNER_FORMAT,
   DAEMON_PROTOCOL_VERSION,
   DAEMON_STATE_SCHEMA_VERSION,
@@ -856,6 +859,8 @@ const LEGACY_RUNTIME_PREFIX_RE = /^(pf-[^-]+-[0-9a-f]{8}-)[0-9a-f]+$/;
 const STATE_OWNER_SHUTDOWN_POLL_MS = 50;
 const STATE_OWNER_SHUTDOWN_TIMEOUT_MS = 5_000;
 const STATE_OWNER_IPC_TIMEOUT_MS = 2_000;
+const STATE_OWNER_LOCK_TIMEOUT_MS = 12_000;
+const STATE_OWNER_LOCK_STALE_MS = 15_000;
 
 const isOwnerAlive = async (owner: DaemonOwnerRecord): Promise<boolean> => {
   if (owner.pid === process.pid) {
@@ -1073,6 +1078,7 @@ export class FabricDaemonServer {
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
   #closing = false;
   readonly #activeGcRuns = new Set<Promise<unknown>>();
+  readonly #pipelineTasks = new Set<Promise<void>>();
   #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
   #desktopNotificationsEnabled = false;
@@ -1221,196 +1227,214 @@ export class FabricDaemonServer {
       try { fs.chmodSync(paths.stateDir, 0o700); } catch {}
     }
 
-    const existingOwner = readJson<DaemonOwnerRecord>(paths.ownerPath);
-    if (existingOwner && recordOwnerLiveness(existingOwner, { legacyAlive: processAlive }) !== "dead") {
-      throw new Error(`Fabric daemon is already running (pid ${existingOwner.pid}, socket ${existingOwner.socketPath})`);
-    }
-
-    if (process.platform !== "win32" && fs.existsSync(paths.socketPath)) {
-      if (await isLiveUnixSocket(paths.socketPath)) {
-        throw new Error(`Fabric daemon is already running (socket ${paths.socketPath})`);
+    const stateLockPath = path.join(paths.stateDir, "start.lock");
+    const stateLockToken = `state-start-${process.pid}-${Date.now()}-${randomUUID()}`;
+    const lockDeadline = Date.now() + STATE_OWNER_LOCK_TIMEOUT_MS;
+    let stateLocked = false;
+    while (Date.now() < lockDeadline) {
+      reapStaleShortLock(stateLockPath, { staleMs: STATE_OWNER_LOCK_STALE_MS });
+      if (tryAcquireShortLock(stateLockPath, formatShortLockOwner(stateLockToken))) {
+        stateLocked = true;
+        break;
       }
-      fs.rmSync(paths.socketPath, { force: true });
+      await new Promise((resolve) => setTimeout(resolve, STATE_OWNER_SHUTDOWN_POLL_MS));
     }
-
-    const conflictingState = await findConflictingStateOwner(paths);
-    if (conflictingState) {
-      const { owner: conflictingOwner, ownerFile } = conflictingState;
-      if (conflictingOwner.buildHash === paths.buildHash) {
-        throw new Error(
-          `Fabric daemon is already running for stateDir ${paths.stateDir} (pid ${conflictingOwner.pid}, socket ${conflictingOwner.socketPath})`,
-        );
-      }
-      const incomingManaged = Boolean(process.env.PI_FABRIC_DAEMON_MANAGED?.trim());
-      const existingManaged = Boolean(conflictingOwner.managed?.trim());
-      const isCurrentInstalledBuild = paths.buildHash === computeDaemonBuildHash();
-      const canSupersede =
-        options.supersedeOlderBuild === true
-          ? true
-          : options.supersedeOlderBuild === false
-            ? false
-            : (incomingManaged && !existingManaged) || (isCurrentInstalledBuild && !existingManaged);
-      if (!canSupersede) {
-        throw new Error(
-          `Another Fabric daemon (build ${conflictingOwner.buildHash}, pid ${conflictingOwner.pid}) already owns stateDir ${paths.stateDir}`,
-        );
-      }
-      const released = await requestGracefulDaemonShutdown(conflictingOwner, ownerFile);
-      if (!released) {
-        throw new Error(
-          `Timed out waiting for older Fabric daemon (build ${conflictingOwner.buildHash}, pid ${conflictingOwner.pid}) to release stateDir ${paths.stateDir}`,
-        );
-      }
+    if (!stateLocked) {
+      throw new Error(`Timed out waiting for Fabric daemon stateDir startup lock at ${paths.stateDir}`);
     }
-
-    const indexDb = await DaemonIndexDb.open(paths.indexDbPath);
-    indexDb.reconcileStaleActive();
-    let factoryStore: DaemonFactoryStore;
-    try {
-      factoryStore = await DaemonFactoryStore.open(path.join(paths.stateDir, "factory.sqlite"));
-    } catch (error) {
-      indexDb.close();
-      throw error;
-    }
-    let startupConfig: ReturnType<typeof loadFabricConfigForScope> | undefined;
-    try {
-      startupConfig = loadFabricConfigForScope(
-        { cwd: process.cwd(), agentDir: paths.agentDir, projectTrusted: false },
-        "global",
-      );
-    } catch (error) {
-      process.stderr.write(
-        `[pi-fabric] daemon failed to load global config: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
-    }
-
-    const token = randomBytes(24).toString("hex");
-    const server = net.createServer();
-    const daemon = new FabricDaemonServer(
-      paths,
-      token,
-      indexDb,
-      factoryStore,
-      server,
-      options,
-      startupConfig?.agents.factory,
-    );
 
     try {
-      // Preload global agents.runnerModules so custom runners are available
-      // inside the shared daemon without manual in-process registration.
-      if (startupConfig) {
-        try {
-          if (startupConfig.agents.runnerModules?.length) {
-            // Isolated: a broken runner module must not skip the config-derived defaults below.
-            try {
-              await loadRunnerModules(startupConfig.agents.runnerModules);
-            } catch (error) {
-              process.stderr.write(
-                `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
-              );
-            }
-          }
-          if (
-            options.desktopNotifications === undefined &&
-            process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === undefined &&
-            startupConfig.agents.sharedDaemon?.desktopNotifications === true
-          ) {
-            daemon.#desktopNotificationsEnabled = true;
-          }
-          if (startupConfig.agents.codingPipeline) {
-            const { defaultAutoRebase, ...restPipeline } = startupConfig.agents.codingPipeline;
-            daemon.#codingPipelineDefaults = {
-              ...restPipeline,
-              ...(defaultAutoRebase !== undefined ? { autoRebase: defaultAutoRebase } : {}),
-            };
-          }
-          {
-            const bashSandbox = startupConfig.agents.sharedDaemon?.bashSandbox ?? startupConfig.agents.osSandbox;
-            const aliases = startupConfig.models?.aliases;
-            daemon.#shardRuntime = {
-              modelAliases: aliases && typeof aliases === "object" ? { ...aliases } : {},
-              ...(typeof startupConfig.executor?.hashline === "boolean"
-                ? { defaultHashline: startupConfig.executor.hashline }
-                : {}),
-              ...(bashSandbox ? { bashSandbox } : {}),
-            };
-          }
-          if (startupConfig.agents.worktree) {
-            daemon.#worktreeDefaults = {
-              ...(startupConfig.agents.worktree.root ? { root: startupConfig.agents.worktree.root } : {}),
-              ...(startupConfig.agents.worktree.branch ? { branch: startupConfig.agents.worktree.branch } : {}),
-              ...(startupConfig.agents.worktree.setup ? { setup: startupConfig.agents.worktree.setup } : {}),
-              ...(startupConfig.agents.worktree.backend ? { backend: startupConfig.agents.worktree.backend } : {}),
-            };
-          }
-        } catch (error) {
-          process.stderr.write(
-            `[pi-fabric] daemon failed to apply startup config: ${error instanceof Error ? error.message : String(error)}\n`,
+      const existingOwner = readJson<DaemonOwnerRecord>(paths.ownerPath);
+      if (existingOwner && recordOwnerLiveness(existingOwner, { legacyAlive: processAlive }) !== "dead") {
+        throw new Error(`Fabric daemon is already running (pid ${existingOwner.pid}, socket ${existingOwner.socketPath})`);
+      }
+
+      if (process.platform !== "win32" && fs.existsSync(paths.socketPath)) {
+        if (await isLiveUnixSocket(paths.socketPath)) {
+          throw new Error(`Fabric daemon is already running (socket ${paths.socketPath})`);
+        }
+        fs.rmSync(paths.socketPath, { force: true });
+      }
+
+      const conflictingState = await findConflictingStateOwner(paths);
+      if (conflictingState) {
+        const { owner: conflictingOwner, ownerFile } = conflictingState;
+        if (conflictingOwner.buildHash === paths.buildHash) {
+          throw new Error(
+            `Fabric daemon is already running for stateDir ${paths.stateDir} (pid ${conflictingOwner.pid}, socket ${conflictingOwner.socketPath})`,
+          );
+        }
+        const incomingManaged = Boolean(process.env.PI_FABRIC_DAEMON_MANAGED?.trim());
+        const canSupersede =
+          options.supersedeOlderBuild === true
+            ? true
+            : options.supersedeOlderBuild === false
+              ? false
+              : incomingManaged;
+        if (!canSupersede) {
+          throw new Error(
+            `Another Fabric daemon (build ${conflictingOwner.buildHash}, pid ${conflictingOwner.pid}) already owns stateDir ${paths.stateDir}`,
+          );
+        }
+        const released = await requestGracefulDaemonShutdown(conflictingOwner, ownerFile);
+        if (!released) {
+          throw new Error(
+            `Timed out waiting for older Fabric daemon (build ${conflictingOwner.buildHash}, pid ${conflictingOwner.pid}) to release stateDir ${paths.stateDir}`,
           );
         }
       }
 
-      // Open Shard 0 eagerly in-process so model resolution and first submit are instant.
-      await daemon.#ensureShard(0);
-
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(paths.socketPath, () => {
-          server.off("error", reject);
-          daemon.#ownsSocket = true;
-          resolve();
-        });
-      });
-
-      if (process.platform !== "win32") {
-        try { fs.chmodSync(paths.socketPath, 0o600); } catch {}
+      const indexDb = await DaemonIndexDb.open(paths.indexDbPath);
+      indexDb.reconcileStaleActive();
+      let factoryStore: DaemonFactoryStore;
+      try {
+        factoryStore = await DaemonFactoryStore.open(path.join(paths.stateDir, "factory.sqlite"));
+      } catch (error) {
+        indexDb.close();
+        throw error;
+      }
+      let startupConfig: ReturnType<typeof loadFabricConfigForScope> | undefined;
+      try {
+        startupConfig = loadFabricConfigForScope(
+          { cwd: process.cwd(), agentDir: paths.agentDir, projectTrusted: false },
+          "global",
+        );
+      } catch (error) {
+        process.stderr.write(
+          `[pi-fabric] daemon failed to load global config: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
       }
 
-      server.on("connection", (socket) => daemon.#handleConnection(socket));
-
-      const readyAt = Date.now();
-      const managedEnv = process.env.PI_FABRIC_DAEMON_MANAGED?.trim();
-      const ownerRecord: DaemonOwnerRecord = {
-        format: DAEMON_OWNER_FORMAT,
-        protocolVersion: DAEMON_PROTOCOL_VERSION,
-        pid: process.pid,
+      const token = randomBytes(24).toString("hex");
+      const server = net.createServer();
+      const daemon = new FabricDaemonServer(
+        paths,
         token,
-        socketPath: paths.socketPath,
-        stateDir: paths.stateDir,
-        buildHash: paths.buildHash,
-        agentDir: paths.agentDir,
-        maxShards: daemon.maxShards,
-        startedAt: daemon.startedAt,
-        readyAt,
-        ...ownerHeartbeatFields(readyAt),
-        ...(managedEnv ? { managed: managedEnv } : {}),
-      };
-      writeJsonAtomic(paths.ownerPath, ownerRecord, { space: 2 });
-      writeJsonAtomic(paths.stateOwnerPath, ownerRecord, { space: 2 });
+        indexDb,
+        factoryStore,
+        server,
+        options,
+        startupConfig?.agents.factory,
+      );
 
-      daemon.#stopHeartbeat = startOwnerHeartbeat((heartbeatAt) => {
-        for (const ownerFile of [paths.ownerPath, paths.stateOwnerPath]) {
-          const current = readJson<DaemonOwnerRecord>(ownerFile);
-          if (current?.token === token) {
-            writeJsonAtomic(ownerFile, { ...current, heartbeatAt }, { space: 2 });
+      try {
+        // Preload global agents.runnerModules so custom runners are available
+        // inside the shared daemon without manual in-process registration.
+        if (startupConfig) {
+          try {
+            if (startupConfig.agents.runnerModules?.length) {
+              // Isolated: a broken runner module must not skip the config-derived defaults below.
+              try {
+                await loadRunnerModules(startupConfig.agents.runnerModules);
+              } catch (error) {
+                process.stderr.write(
+                  `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+                );
+              }
+            }
+            if (
+              options.desktopNotifications === undefined &&
+              process.env.PI_FABRIC_DESKTOP_NOTIFICATIONS === undefined &&
+              startupConfig.agents.sharedDaemon?.desktopNotifications === true
+            ) {
+              daemon.#desktopNotificationsEnabled = true;
+            }
+            if (startupConfig.agents.codingPipeline) {
+              const { defaultAutoRebase, ...restPipeline } = startupConfig.agents.codingPipeline;
+              daemon.#codingPipelineDefaults = {
+                ...restPipeline,
+                ...(defaultAutoRebase !== undefined ? { autoRebase: defaultAutoRebase } : {}),
+              };
+            }
+            {
+              const bashSandbox = startupConfig.agents.sharedDaemon?.bashSandbox ?? startupConfig.agents.osSandbox;
+              const aliases = startupConfig.models?.aliases;
+              daemon.#shardRuntime = {
+                modelAliases: aliases && typeof aliases === "object" ? { ...aliases } : {},
+                ...(typeof startupConfig.executor?.hashline === "boolean"
+                  ? { defaultHashline: startupConfig.executor.hashline }
+                  : {}),
+                ...(bashSandbox ? { bashSandbox } : {}),
+              };
+            }
+            if (startupConfig.agents.worktree) {
+              daemon.#worktreeDefaults = {
+                ...(startupConfig.agents.worktree.root ? { root: startupConfig.agents.worktree.root } : {}),
+                ...(startupConfig.agents.worktree.branch ? { branch: startupConfig.agents.worktree.branch } : {}),
+                ...(startupConfig.agents.worktree.setup ? { setup: startupConfig.agents.worktree.setup } : {}),
+                ...(startupConfig.agents.worktree.backend ? { backend: startupConfig.agents.worktree.backend } : {}),
+              };
+            }
+          } catch (error) {
+            process.stderr.write(
+              `[pi-fabric] daemon failed to apply startup config: ${error instanceof Error ? error.message : String(error)}\n`,
+            );
           }
         }
-      });
 
-      if (daemon.idleExitMs > 0) {
-        const pollMs = Math.min(5_000, Math.max(100, daemon.idleExitMs));
-        daemon.#idleTimer = setInterval(() => void daemon.#checkIdle(), pollMs);
-        daemon.#idleTimer.unref();
+        // Open Shard 0 eagerly in-process so model resolution and first submit are instant.
+        await daemon.#ensureShard(0);
+
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(paths.socketPath, () => {
+            server.off("error", reject);
+            daemon.#ownsSocket = true;
+            resolve();
+          });
+        });
+
+        if (process.platform !== "win32") {
+          try { fs.chmodSync(paths.socketPath, 0o600); } catch {}
+        }
+
+        server.on("connection", (socket) => daemon.#handleConnection(socket));
+
+        const readyAt = Date.now();
+        const managedEnv = process.env.PI_FABRIC_DAEMON_MANAGED?.trim();
+        const ownerRecord: DaemonOwnerRecord = {
+          format: DAEMON_OWNER_FORMAT,
+          protocolVersion: DAEMON_PROTOCOL_VERSION,
+          pid: process.pid,
+          token,
+          socketPath: paths.socketPath,
+          stateDir: paths.stateDir,
+          buildHash: paths.buildHash,
+          agentDir: paths.agentDir,
+          maxShards: daemon.maxShards,
+          startedAt: daemon.startedAt,
+          readyAt,
+          ...ownerHeartbeatFields(readyAt),
+          ...(managedEnv ? { managed: managedEnv } : {}),
+        };
+        writeJsonAtomic(paths.ownerPath, ownerRecord, { space: 2 });
+        writeJsonAtomic(paths.stateOwnerPath, ownerRecord, { space: 2 });
+
+        daemon.#stopHeartbeat = startOwnerHeartbeat((heartbeatAt) => {
+          for (const ownerFile of [paths.ownerPath, paths.stateOwnerPath]) {
+            const current = readJson<DaemonOwnerRecord>(ownerFile);
+            if (current?.token === token) {
+              writeJsonAtomic(ownerFile, { ...current, heartbeatAt }, { space: 2 });
+            }
+          }
+        });
+
+        if (daemon.idleExitMs > 0) {
+          const pollMs = Math.min(5_000, Math.max(100, daemon.idleExitMs));
+          daemon.#idleTimer = setInterval(() => void daemon.#checkIdle(), pollMs);
+          daemon.#idleTimer.unref();
+        }
+
+        await daemon.#pruneStaleMergeTrials().catch(() => undefined);
+        daemon.#factoryEngine.start();
+
+        return daemon;
+      } catch (error) {
+        await daemon.close().catch(() => undefined);
+        throw error;
       }
-
-      await daemon.#pruneStaleMergeTrials().catch(() => undefined);
-      daemon.#factoryEngine.start();
-
-      return daemon;
-    } catch (error) {
-      await daemon.close().catch(() => undefined);
-      throw error;
+    } finally {
+      releaseShortLock(stateLockPath, stateLockToken);
     }
   }
 
@@ -2315,17 +2339,19 @@ export class FabricDaemonServer {
         ...(currentCheckpoint.firstTurn.text !== undefined ? { text: currentCheckpoint.firstTurn.text } : {}),
         ...(currentCheckpoint.firstTurn.usage ? { usage: currentCheckpoint.firstTurn.usage } : {}),
       };
-      void this.#continueConversationPipeline({
-        ...opts,
-        ...(oracleBaseline ? { oracleBaseline } : {}),
-        ...(currentCheckpoint ? { existingCheckpoint: currentCheckpoint } : {}),
-        ...(currentCheckpoint.totalUsage ? { initialTotalUsage: currentCheckpoint.totalUsage } : {}),
-        skipInitialTurn: true,
-        persistCheckpoint,
-        initialSubmissionId: 0,
-        abortCtrl,
-        firstTurnPromise: Promise.resolve(cachedFirstTurn),
-      });
+      this.#trackPipelineTask(
+        this.#continueConversationPipeline({
+          ...opts,
+          ...(oracleBaseline ? { oracleBaseline } : {}),
+          ...(currentCheckpoint ? { existingCheckpoint: currentCheckpoint } : {}),
+          ...(currentCheckpoint.totalUsage ? { initialTotalUsage: currentCheckpoint.totalUsage } : {}),
+          skipInitialTurn: true,
+          persistCheckpoint,
+          initialSubmissionId: 0,
+          abortCtrl,
+          firstTurnPromise: Promise.resolve(cachedFirstTurn),
+        }),
+      );
       return { submissionId: 0, conversationId: opts.conversationId };
     }
 
@@ -2355,17 +2381,26 @@ export class FabricDaemonServer {
       ? Promise.resolve(early)
       : this.#waitForTurnSettlement(opts.conversationId, submitted.submissionId);
 
-    void this.#continueConversationPipeline({
-      ...opts,
-      ...(oracleBaseline ? { oracleBaseline } : {}),
-      ...(currentCheckpoint ? { existingCheckpoint: currentCheckpoint } : {}),
-      persistCheckpoint,
-      initialSubmissionId: submitted.submissionId,
-      abortCtrl,
-      firstTurnPromise,
-    });
+    this.#trackPipelineTask(
+      this.#continueConversationPipeline({
+        ...opts,
+        ...(oracleBaseline ? { oracleBaseline } : {}),
+        ...(currentCheckpoint ? { existingCheckpoint: currentCheckpoint } : {}),
+        persistCheckpoint,
+        initialSubmissionId: submitted.submissionId,
+        abortCtrl,
+        firstTurnPromise,
+      }),
+    );
 
     return submitted;
+  }
+
+  #trackPipelineTask(task: Promise<void>): void {
+    this.#pipelineTasks.add(task);
+    void task.finally(() => {
+      this.#pipelineTasks.delete(task);
+    });
   }
 
   async #continueConversationPipeline(opts: {
@@ -2394,6 +2429,7 @@ export class FabricDaemonServer {
     const cp = opts.existingCheckpoint;
     const persistCheckpoint = opts.persistCheckpoint;
     let totalUsage: AgentUsage | undefined;
+    let activeWorktree = opts.worktreeMeta;
     try {
       const firstTurn = await opts.firstTurnPromise;
       totalUsage = opts.skipInitialTurn ? (opts.initialTotalUsage ?? firstTurn.usage) : firstTurn.usage;
@@ -2421,7 +2457,6 @@ export class FabricDaemonServer {
       }
 
       const alreadyMerged = Boolean(cp && stageAtLeast(cp.stage, "merged") && cp.merge);
-      let activeWorktree = opts.worktreeMeta;
       if (alreadyMerged && cp?.merge) {
         if (opts.verifyCfg && cp.verify) {
           pipeline.verify = {
@@ -2495,7 +2530,7 @@ export class FabricDaemonServer {
               fixSub = await this.#submitRaw({
                 conversationId,
                 content: repairPrompt,
-                requestId: `${conversationId}:fix:${round}`,
+                requestId: `${conversationId}:a${opts.checkpointAttempt ?? 0}:fix:${round}:${randomUUID().slice(0, 8)}`,
               });
             } catch {
               this.#earlyTurnSettlements.delete(conversationId);
@@ -2569,10 +2604,14 @@ export class FabricDaemonServer {
         }
       }
 
-      let activeWorktree = opts.worktreeMeta;
       if (opts.hasWorktree && opts.autoMergeCfg) {
         if (cp && stageAtLeast(cp.stage, "merged") && cp.merge) {
           pipeline.merge = cp.merge;
+          if (cp.merge.cleanedUp) {
+            activeWorktree = undefined;
+          } else if (cp.worktree) {
+            activeWorktree = cp.worktree;
+          }
         } else {
           const cpCfg = this.#codingPipelineDefaults;
           const shouldVerifyAfterMerge =
@@ -2657,7 +2696,7 @@ export class FabricDaemonServer {
         error: error instanceof Error ? error.message : String(error),
         ...(totalUsage ? { usage: totalUsage } : {}),
         ...(hasPartialPipeline ? { pipeline } : {}),
-        ...(opts.worktreeMeta ? { worktree: opts.worktreeMeta } : {}),
+        ...(activeWorktree ? { worktree: activeWorktree } : {}),
       });
     }
   }
@@ -2999,6 +3038,9 @@ export class FabricDaemonServer {
       if (costUsd !== undefined) err.costUsd = costUsd;
       throw err;
     }
+    const finalWorktree =
+      settled.worktree ??
+      (settled.pipeline?.merge?.cleanedUp ? undefined : this.#indexDb.get(conversation.id)?.worktree);
     return {
       conversationId: conversation.id,
       ...(costUsd !== undefined ? { costUsd } : {}),
@@ -3008,7 +3050,7 @@ export class FabricDaemonServer {
         ...(settled.structured !== undefined ? { structured: settled.structured } : {}),
         ...(settled.usage ? { usage: settled.usage } : {}),
         ...(settled.pipeline ? { pipeline: settled.pipeline } : {}),
-        ...(settled.worktree ? { worktree: settled.worktree } : worktreeMeta ? { worktree: worktreeMeta } : {}),
+        ...(finalWorktree ? { worktree: finalWorktree } : {}),
       },
     };
   }
@@ -4469,7 +4511,10 @@ export class FabricDaemonServer {
         };
       case "factory.actors.setEnabled": {
         if (!actorKey) throw new Error("factory.actors.setEnabled requires id or name");
-        const actor = this.#factoryEngine.setActorEnabled(actorKey, Boolean(params.enabled), cwd);
+        if (typeof params.enabled !== "boolean") {
+          throw new Error("factory.actors.setEnabled requires boolean enabled");
+        }
+        const actor = this.#factoryEngine.setActorEnabled(actorKey, params.enabled, cwd);
         if (!actor) throw new Error(`Unknown daemon factory actor: ${actorKey}`);
         return { handled: true, result: { actor } };
       }
@@ -4723,6 +4768,20 @@ export class FabricDaemonServer {
       });
 
       await this.#factoryEngine.stop().catch(() => undefined);
+      if (this.#pipelineTasks.size > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...this.#pipelineTasks]),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 2_000);
+              timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
       this.#factoryStore.requeueInflightForShutdown(Date.now());
       await Promise.allSettled([...this.#activeGcRuns]);
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));

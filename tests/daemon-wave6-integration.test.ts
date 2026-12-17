@@ -1395,4 +1395,247 @@ describe("FabricDaemonServer Wave 6 integration", () => {
 
     await newServer.close();
   });
+
+  it("resumes mid-repair-turn crashes with a fresh requestId so repair turns run instead of replaying prior settlement", async () => {
+    const root = makeTempDir("pf-w6-mid-repair-");
+    let repairRuns1 = 0;
+    let repairRuns2 = 0;
+
+    const fixture1 = createOfflineModels((ctx) => {
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt.includes("Verification failed (repair round")) {
+        if (ctx.messages.at(-1)?.role === "toolResult") {
+          return fauxAssistantMessage("repair turn 1 finished");
+        }
+        repairRuns1 += 1;
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("fabric_exec", {
+              code: `await pi.write({ path: "repair-started.flag", content: "1" }); await new Promise((r) => setTimeout(r, 1200)); return "waiting";`,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }
+      if (ctx.messages.at(-1)?.role === "toolResult") {
+        return fauxAssistantMessage("initial turn done");
+      }
+      return fauxAssistantMessage(
+        [
+          fauxToolCall("fabric_exec", {
+            code: `return await pi.write({ path: "feature.txt", content: "v1\\n" });`,
+          }),
+        ],
+        { stopReason: "toolUse" },
+      );
+    });
+
+    const h1 = await startHarness(fixture1, { root });
+    const verifyCmd =
+      "node -e \"const fs=require('fs'); process.exit(fs.existsSync('feature.txt') && fs.existsSync('gate.ok') ? 0 : 1);\"";
+    const job = await h1.client.factoryEnqueueJob({
+      prompt: "build and fix",
+      cwd: h1.repoDir,
+      worktree: true,
+      autoCommit: true,
+      maxAttempts: 2,
+      verify: { command: verifyCmd, maxFixRounds: 2, timeoutMs: 10_000 },
+    });
+
+    const inRepair = await waitFor(async () => {
+      const j = await h1.client.factoryGetJob(job.id);
+      const wtPath = j?.checkpoint?.worktree?.path;
+      if (
+        j?.checkpoint?.stage === "verify_repair" &&
+        j.checkpoint.verify?.activeRepairRound === 1 &&
+        wtPath &&
+        fs.existsSync(path.join(wtPath, "repair-started.flag"))
+      ) {
+        return j;
+      }
+      return undefined;
+    }, 15_000, "mid-repair-turn checkpoint");
+
+    expect(repairRuns1).toBe(1);
+    expect(inRepair.checkpoint?.verify?.repairTurnDoneRound).toBeUndefined();
+
+    h1.client.close();
+    await h1.server.close();
+
+    let rssBytes = 500 * 1024 * 1024;
+    vi.spyOn(process, "memoryUsage").mockImplementation(() => ({
+      rss: rssBytes,
+      heapTotal: 64 * 1024 * 1024,
+      heapUsed: 32 * 1024 * 1024,
+      external: 0,
+      arrayBuffers: 0,
+    }));
+
+    const fixture2 = createOfflineModels((ctx) => {
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt.includes("Verification failed (repair round")) {
+        if (ctx.messages.at(-1)?.role === "toolResult") {
+          return fauxAssistantMessage("gate fixed");
+        }
+        repairRuns2 += 1;
+        return fauxAssistantMessage(
+          [
+            fauxToolCall("fabric_exec", {
+              code: `return await pi.write({ path: "gate.ok", content: "ok\\n" });`,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        );
+      }
+      return fauxAssistantMessage("unexpected repeat");
+    });
+
+    const h2 = await startHarness(fixture2, { root, factoryMaxRssMb: 100 });
+    const recovered = await h2.client.factoryGetJob(job.id);
+    expect(recovered?.checkpoint?.resumable).toBe(true);
+    expect(recovered?.checkpoint?.verify?.activeRepairRound).toBe(1);
+    expect(recovered?.checkpoint?.verify?.repairTurnDoneRound).toBeUndefined();
+
+    rssBytes = 20 * 1024 * 1024;
+    const completed = await waitFor(async () => {
+      const j = await h2.client.factoryGetJob(job.id);
+      if (j?.status === "Completed") return j;
+      if (j?.status === "DeadLetter") throw new Error(`Job dead-lettered: ${j.error}`);
+      return undefined;
+    }, 15_000, "resumed repair completion");
+
+    expect(repairRuns2).toBe(1);
+    expect(completed.checkpoint).toBeUndefined();
+  }, 60_000);
+
+  it("propagates updated post-merge worktree metadata on autoMerge cleanup and conflict park", async () => {
+    const cleanRoot = makeTempDir("pf-w6-automerge-clean-");
+    const cleanFixture = createOfflineModels((ctx) => {
+      if (ctx.messages.at(-1)?.role === "toolResult") {
+        return fauxAssistantMessage("clean done");
+      }
+      return fauxAssistantMessage(
+        [
+          fauxToolCall("fabric_exec", {
+            code: `return await pi.write({ path: "clean.txt", content: "clean\\n" });`,
+          }),
+        ],
+        { stopReason: "toolUse" },
+      );
+    });
+    const cleanH = await startHarness(cleanFixture, { root: cleanRoot });
+    const cleanJob = await cleanH.client.factoryEnqueueJob({
+      prompt: "clean automerge",
+      cwd: cleanH.repoDir,
+      worktree: true,
+      autoCommit: true,
+      autoMerge: { strategy: "merge", cleanup: true },
+    });
+    const cleanDone = await waitFor(async () => {
+      const j = await cleanH.client.factoryGetJob(cleanJob.id);
+      return j?.status === "Completed" ? j : undefined;
+    }, 15_000, "clean automerge completion");
+    const cleanRes = cleanDone.result as {
+      pipeline?: { merge?: { merged?: boolean; cleanedUp?: boolean } };
+      worktree?: { parkReason?: string };
+    };
+    expect(cleanRes.pipeline?.merge?.merged).toBe(true);
+    expect(cleanRes.pipeline?.merge?.cleanedUp).toBe(true);
+    expect(cleanRes.worktree).toBeUndefined();
+
+    const parkRoot = makeTempDir("pf-w6-automerge-park-");
+    let conflictInjected = false;
+    const parkRepoDir = path.join(parkRoot, "repo");
+    const parkFixture = createOfflineModels((ctx) => {
+      if (ctx.messages.at(-1)?.role === "toolResult") {
+        if (!conflictInjected) {
+          conflictInjected = true;
+          fs.writeFileSync(path.join(parkRepoDir, "shared.txt"), "main-conflict\n", "utf8");
+          git(parkRepoDir, "add", "shared.txt");
+          git(parkRepoDir, "commit", "-m", "main conflict");
+        }
+        return fauxAssistantMessage("conflict branch done");
+      }
+      return fauxAssistantMessage(
+        [
+          fauxToolCall("fabric_exec", {
+            code: `return await pi.write({ path: "shared.txt", content: "branch-conflict\\n" });`,
+          }),
+        ],
+        { stopReason: "toolUse" },
+      );
+    });
+    const parkH = await startHarness(parkFixture, { root: parkRoot });
+    const parkJob = await parkH.client.factoryEnqueueJob({
+      prompt: "conflict automerge",
+      cwd: parkH.repoDir,
+      worktree: true,
+      autoCommit: true,
+      autoMerge: { strategy: "merge", autoRebase: false, cleanup: true },
+    });
+    const parkDone = await waitFor(async () => {
+      const j = await parkH.client.factoryGetJob(parkJob.id);
+      return j?.status === "Completed" ? j : undefined;
+    }, 15_000, "conflict automerge settlement");
+    const parkRes = parkDone.result as {
+      pipeline?: { merge?: { merged?: boolean; parked?: boolean; parkReason?: string } };
+      worktree?: { parkReason?: string };
+    };
+    expect(parkRes.pipeline?.merge?.merged).toBe(false);
+    expect(parkRes.pipeline?.merge?.parked).toBe(true);
+    expect(parkRes.pipeline?.merge?.parkReason).toBe("conflicts");
+    expect(parkRes.worktree?.parkReason).toBe("conflicts");
+  }, 45_000);
+
+  it("serializes concurrent multi-build FabricDaemonServer.start calls with a stateDir startup lock", async () => {
+    const root = makeTempDir("pf-w6-race-owner-");
+    const agentDir = path.join(root, "agent");
+    const stateDir = path.join(root, "fabric-daemon", DAEMON_STATE_SCHEMA_VERSION);
+    const runtime1 = path.join(root, "run-race-a");
+    const runtime2 = path.join(root, "run-race-b");
+    const fixture1 = createOfflineModels(() => fauxAssistantMessage("a"));
+    const fixture2 = createOfflineModels(() => fauxAssistantMessage("b"));
+
+    const results = await Promise.allSettled([
+      FabricDaemonServer.start({
+        agentDir,
+        runtimeDir: runtime1,
+        stateDir,
+        buildHash: "racebuild001",
+        maxShards: 1,
+        idleExitMs: 0,
+        inProcessShards: true,
+        models: fixture1.models,
+        listModels: fixture1.listModels,
+        defaultModel: fixture1.defaultModel,
+      }),
+      FabricDaemonServer.start({
+        agentDir,
+        runtimeDir: runtime2,
+        stateDir,
+        buildHash: "racebuild002",
+        maxShards: 1,
+        idleExitMs: 0,
+        inProcessShards: true,
+        models: fixture2.models,
+        listModels: fixture2.listModels,
+        defaultModel: fixture2.defaultModel,
+      }),
+    ]);
+
+    const fulfilled = results.filter((r): r is PromiseFulfilledResult<FabricDaemonServer> => r.status === "fulfilled");
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    for (const f of fulfilled) cleanups.push(() => f.value.close());
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String(rejected[0]!.reason)).toMatch(/already owns stateDir/);
+
+    const winner = fulfilled[0]!.value;
+    const owner = JSON.parse(fs.readFileSync(path.join(stateDir, "owner.json"), "utf8")) as { buildHash: string };
+    expect(owner.buildHash).toBe(winner.paths.buildHash);
+
+    await winner.close();
+    expect(fs.existsSync(path.join(stateDir, "owner.json"))).toBe(false);
+  }, 30_000);
 });

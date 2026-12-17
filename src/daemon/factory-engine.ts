@@ -6,6 +6,7 @@ import { MeshStore, type MeshEvent } from "../mesh/store.js";
 import { defaultRssLowWatermark, stepDaemonRssBackpressure } from "../verified/daemon.js";
 import {
   formatFactoryEventPrompt,
+  matchFactoryTopic,
   nextHopDepth,
   shouldDispatchFactoryEventToActor,
 } from "./factory-events.js";
@@ -63,19 +64,6 @@ const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_TICK_MS = 500;
 const MAX_BACKOFF_MS = 60_000;
 const AUTO_GC_PRESSURE_COOLDOWN_MS = 60_000;
-
-function topicMatches(patterns: readonly string[], topic: string): boolean {
-  for (const raw of patterns) {
-    const pattern = raw.trim();
-    if (!pattern) continue;
-    if (pattern === "*" || pattern === topic) return true;
-    if (pattern.endsWith("*")) {
-      const prefix = pattern.slice(0, -1);
-      if (topic.startsWith(prefix)) return true;
-    }
-  }
-  return false;
-}
 
 function resolveGlobalBreakerPolicy(input?: DaemonFactoryBreakerLimits): ResolvedFactoryBreakerPolicy {
   const defaults = DEFAULT_FABRIC_CONFIG.agents.factory!;
@@ -991,7 +979,7 @@ export class DaemonFactoryEngine {
     for (const actor of actors) {
       if (!actor.enabled || !actor.definition.topics?.length) continue;
       if (event.from.id === actor.id || event.from.id === `actor:${actor.id}`) continue;
-      if (!topicMatches(actor.definition.topics, event.topic)) continue;
+      if (!actor.definition.topics.some((pattern) => matchFactoryTopic(pattern, event.topic))) continue;
       const scopeKey = `mesh:${actor.id}`;
       const currentActor = this.#store.getActor(actor.id) ?? actor;
       if (currentActor.cursorSeq !== undefined && event.sequence <= currentActor.cursorSeq) {
