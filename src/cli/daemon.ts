@@ -770,7 +770,7 @@ async function runSchedulesUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOp
       jobKind,
       payload,
       ...(opts.pool ? { pool: opts.pool } : {}),
-      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      cwd: opts.cwd ?? process.cwd(),
       ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
     });
     if (opts.json) {

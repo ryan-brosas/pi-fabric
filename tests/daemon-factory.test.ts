@@ -1795,6 +1795,29 @@ describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed br
     expect(store.pruneTerminalJobs(0, false, t0 + 10_000)).toBe(2);
   });
 
+  it("drops dangling dependency edges when a Completed upstream is pruned so the child can still retry", async () => {
+    const dir = makeTempDir("pf-factory-dag-dangling-edge-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const t0 = 1_701_000_000_000;
+    const parent = store.enqueueJob({ prompt: "parent", cwd: dir }, t0);
+    const child = store.enqueueJob({ prompt: "child", maxAttempts: 1, dependsOn: [parent.id], cwd: dir }, t0 + 1);
+    store.claimNextDueJobs(1, t0 + 100);
+    store.markJobRunning(parent.id, undefined, t0 + 150);
+    store.completeJobWithDag(parent.id, { ok: true }, undefined, t0 + 200);
+    expect(store.getJob(child.id)?.status).toBe("Queued");
+    store.claimNextDueJobs(1, t0 + 300);
+    store.markJobRunning(child.id, undefined, t0 + 350);
+    store.failJobWithDag(child.id, "boom", () => 0, t0 + 10_000);
+    expect(store.getJob(child.id)?.status).toBe("DeadLetter");
+
+    expect(store.pruneTerminalJobs(5_000, false, t0 + 12_000)).toBe(1);
+    expect(store.getJob(parent.id)).toBeUndefined();
+    const retried = store.retryJobWithDag(child.id, { cascade: false }, t0 + 13_000);
+    expect(retried.job.status).toBe("Queued");
+  });
+
   it("preserves explicit future runAt when promoting a WaitingDeps job to Queued", async () => {
     const dir = makeTempDir("pf-factory-dag-runat-");
     const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));

@@ -203,6 +203,21 @@ describe("DaemonIndexDb worktree park metadata", () => {
     expect(gcTargets.map((row) => row.id)).toEqual(["idle-parked-wt", "terminal-wt"]);
 
     db.upsert(
+      makeSummary("running-parked-wt", dir, {
+        kind: "session",
+        status: "running",
+        updatedAt: 1_700_000_000_040,
+        worktree: makeWorktree(dir, "running-parked-wt", {
+          parkReason: "conflicts",
+          parkedAt: 1_700_000_000_045,
+        }),
+      }),
+    );
+    expect(
+      db.listWorktreesForGc({ maxAgeMs: 1_000, now: 1_700_000_002_000 }).map((row) => row.id),
+    ).toEqual(["idle-parked-wt", "terminal-wt"]);
+
+    db.upsert(
       makeSummary("old-agent-with-wt", dir, {
         kind: "agent",
         status: "completed",

@@ -338,7 +338,10 @@ export class DaemonIndexDb {
           item.status === "completed" ||
           item.status === "failed" ||
           item.status === "stopped" ||
-          item.worktree?.parkReason !== undefined,
+          (item.worktree?.parkReason !== undefined &&
+            item.status !== "running" &&
+            item.status !== "waiting" &&
+            item.status !== "sleeping"),
       );
   }
 

@@ -2076,6 +2076,7 @@ export class DaemonFactoryStore {
       const deleted = Number(res.changes ?? 0);
       if (deleted > 0) {
         this.#db.exec("DELETE FROM factory_job_deps WHERE job_id NOT IN (SELECT id FROM factory_jobs)");
+        this.#db.exec("DELETE FROM factory_job_deps WHERE depends_on_job_id NOT IN (SELECT id FROM factory_jobs)");
       }
       return deleted;
     });

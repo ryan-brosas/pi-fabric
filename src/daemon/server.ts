@@ -522,7 +522,7 @@ async function spawnRemoteShard(options: {
           case "factoryListJobs":
             return options.bridge.factoryListJobs?.(p as DaemonFactoryJobsFilter);
           case "factoryRetryJob":
-            return options.bridge.factoryRetryJob?.(String(p.id));
+            return options.bridge.factoryRetryJob?.(String(p.id), p.cascade === true ? { cascade: true } : undefined);
           case "factoryCancelJob":
             return options.bridge.factoryCancelJob?.(String(p.id));
           case "factoryDiffJob":
@@ -787,6 +787,7 @@ export class FabricDaemonServer {
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
   #closing = false;
+  readonly #activeGcRuns = new Set<Promise<unknown>>();
   #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
   #desktopNotificationsEnabled = false;
@@ -1660,7 +1661,14 @@ export class FabricDaemonServer {
     deleteBranch = false,
   ): Promise<{ cleanedUp: boolean }> {
     const resolved = this.#resolveWorktreeLease(idOrPrefix);
-    if (!resolved) return { cleanedUp: false };
+    if (!resolved) {
+      const summary = this.#indexDb.resolve(idOrPrefix);
+      if (summary?.worktree && !fs.existsSync(summary.worktree.path)) {
+        this.#indexDb.setWorktree(summary.id, null);
+        return { cleanedUp: true };
+      }
+      return { cleanedUp: false };
+    }
     const cleanedUp = await this.#worktrees.cleanup(resolved.conversationId, deleteBranch);
     if (cleanedUp) {
       this.#indexDb.setWorktree(resolved.conversationId, null);
@@ -2453,7 +2461,17 @@ export class FabricDaemonServer {
     return total;
   }
 
-  async runGc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
+  runGc(params: DaemonGcParams = {}): Promise<DaemonGcResult> {
+    const run = this.#runGcInner(params);
+    this.#activeGcRuns.add(run);
+    const untrack = (): void => {
+      this.#activeGcRuns.delete(run);
+    };
+    run.then(untrack, untrack);
+    return run;
+  }
+
+  async #runGcInner(params: DaemonGcParams): Promise<DaemonGcResult> {
     if (this.#closing) {
       return {
         dryRun: params.dryRun === true,
@@ -2488,6 +2506,7 @@ export class FabricDaemonServer {
           } else {
             this.#worktrees.rehydrateLease(summary.id, summary.worktree);
             const cleaned = await this.#worktrees.cleanup(summary.id, true).catch(() => false);
+            if (this.#closing) break;
             if (cleaned) {
               this.#indexDb.setWorktree(summary.id, null, { preserveUpdatedAt: true });
               prunedParkedWorktrees += 1;
@@ -3469,6 +3488,7 @@ export class FabricDaemonServer {
       });
 
       await this.#factoryEngine.stop().catch(() => undefined);
+      await Promise.allSettled([...this.#activeGcRuns]);
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));
       this.#shards.clear();
       this.#factoryStore.close();
