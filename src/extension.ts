@@ -134,7 +134,32 @@ const createLazyFabricUi = (
   const load = (): Promise<FabricUiControllerType> => {
     if (loaded) return Promise.resolve(loaded);
     return (pending ??= import("./ui/controller.js").then(({ FabricUiController }) => {
-      const instance = new FabricUiController(state, codePreviewSettings, conversationRenderers);
+      const instance = new FabricUiController(state, codePreviewSettings, conversationRenderers, undefined, {
+        fetch: async () => {
+          try {
+            const { FabricDaemonClient } = await import("./daemon/client.js");
+            const client = await FabricDaemonClient.connectExisting({ requestTimeoutMs: 1500 });
+            if (!client) return undefined;
+            try {
+              const factory = await client.factoryStatus();
+              return {
+                openBreakers: factory.openBreakers ?? 0,
+                rollingSpendUsd: factory.rollingSpendUsd ?? 0,
+                parkedWorktrees: factory.parkedWorktrees ?? 0,
+                waitingDepsJobs: factory.jobs?.WaitingDeps ?? 0,
+              };
+            } finally {
+              try {
+                client.close();
+              } catch {
+                // Ignore close errors during best-effort daemon polling.
+              }
+            }
+          } catch {
+            return undefined;
+          }
+        },
+      });
       loaded = instance;
       return instance;
     }));

@@ -150,14 +150,24 @@ export class FabricUiController {
   readonly #parkedAgentReasons = new Map<string, string>();
   #daemonFactorySummary: FabricUiDaemonFactorySummary | undefined;
   readonly #daemonFactoryProvider: (() => FabricUiDaemonFactorySummary | undefined) | undefined;
+  readonly #daemonFactoryPoller:
+    | { fetch: () => Promise<FabricUiDaemonFactorySummary | undefined>; intervalMs?: number }
+    | undefined;
+  #daemonFactoryTimer: NodeJS.Timeout | undefined;
+  #daemonFactoryPollInFlight = false;
 
   constructor(
     readonly state: FabricState,
     readonly codePreviewSettings?: CodePreviewSettings,
     readonly conversationRenderers?: FabricConversationTranscriptRendererOptions,
     daemonFactorySummary?: () => FabricUiDaemonFactorySummary | undefined,
+    daemonFactoryPoller?: {
+      fetch: () => Promise<FabricUiDaemonFactorySummary | undefined>;
+      intervalMs?: number;
+    },
   ) {
     this.#daemonFactoryProvider = daemonFactorySummary;
+    this.#daemonFactoryPoller = daemonFactoryPoller;
   }
 
   setDaemonFactorySummary(summary: FabricUiDaemonFactorySummary | undefined): void {
@@ -209,6 +219,9 @@ export class FabricUiController {
     if (this.#scheduledRefresh) clearTimeout(this.#scheduledRefresh);
     this.#timer = undefined;
     this.#scheduledRefresh = undefined;
+    this.#stopDaemonFactoryPolling();
+    this.#daemonFactoryPollInFlight = false;
+    this.#daemonFactorySummary = undefined;
     // Hand focus back before the widget goes away, and drop the editor of this session.
     this.#releaseWidget();
     this.#undockWidget();
@@ -629,21 +642,27 @@ export class FabricUiController {
     // must be true before this refresh so the first dashboard frame renders
     // from full activity runs rather than stripped summaries.
     this.#dashboardOpen = true;
+    const epoch = this.#epoch;
     this.#refresh();
-    const [{ FabricDashboard }, { buildClaudeModelSource, buildModelSource }, { imageSafeCustom }] =
-      await Promise.all([import("./dashboard.js"), import("./model-picker.js"), import("./image-overlays.js")]);
-    const modelSource = buildModelSource(context.modelRegistry, resolveAgentDir());
-    let claudeModelSource: ModelSource | undefined;
-    if (this.#snapshot.actors.some((actor) => actor.runner === "claude")) {
-      try {
-        claudeModelSource = buildClaudeModelSource(await this.state.agents.claudeModels());
-      } catch (error) {
-        context.ui.notify(
-          `Claude model discovery failed: ${error instanceof Error ? error.message : String(error)}`,
-          "warning",
-        );
+    this.#startDaemonFactoryPolling();
+    let conversationTarget: string | undefined;
+    try {
+      const [{ FabricDashboard }, { buildClaudeModelSource, buildModelSource }, { imageSafeCustom }] =
+        await Promise.all([import("./dashboard.js"), import("./model-picker.js"), import("./image-overlays.js")]);
+      if (epoch !== this.#epoch) return;
+      const modelSource = buildModelSource(context.modelRegistry, resolveAgentDir());
+      let claudeModelSource: ModelSource | undefined;
+      if (this.#snapshot.actors.some((actor) => actor.runner === "claude")) {
+        try {
+          claudeModelSource = buildClaudeModelSource(await this.state.agents.claudeModels());
+        } catch (error) {
+          context.ui.notify(
+            `Claude model discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+            "warning",
+          );
+        }
+        if (epoch !== this.#epoch) return;
       }
-    }
     const reportUpdate = (message: string, update: Promise<unknown>): void => {
       void update
         .then(() => {
@@ -825,10 +844,7 @@ export class FabricUiController {
         context.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }
     };
-    this.#schedulePoll(true);
-    let conversationTarget: string | undefined;
-    const epoch = this.#epoch;
-    try {
+      this.#schedulePoll(true);
       await imageSafeCustom<void>(context.ui,
         (tui, theme, keybindings, done) => {
           this.#dashboardTui = tui;
@@ -886,6 +902,7 @@ export class FabricUiController {
     } finally {
       if (epoch === this.#epoch) {
         this.#dashboardOpen = false;
+        this.#stopDaemonFactoryPolling();
         this.#dashboardTui = undefined;
         this.#refresh();
         this.#schedulePoll(true);
@@ -898,6 +915,46 @@ export class FabricUiController {
 
   snapshot(): FabricDashboardSnapshot {
     return structuredClone(this.#snapshot);
+  }
+
+  #startDaemonFactoryPolling(): void {
+    this.#stopDaemonFactoryPolling();
+    if (!this.#daemonFactoryPoller) return;
+    void this.#pollDaemonFactorySummary();
+  }
+
+  #stopDaemonFactoryPolling(): void {
+    if (this.#daemonFactoryTimer) {
+      clearTimeout(this.#daemonFactoryTimer);
+      this.#daemonFactoryTimer = undefined;
+    }
+  }
+
+  async #pollDaemonFactorySummary(): Promise<void> {
+    const poller = this.#daemonFactoryPoller;
+    if (!poller || !this.#dashboardOpen || this.#daemonFactoryPollInFlight) return;
+    this.#daemonFactoryPollInFlight = true;
+    const epoch = this.#epoch;
+    try {
+      const summary = await poller.fetch();
+      if (epoch === this.#epoch && this.#dashboardOpen) {
+        this.setDaemonFactorySummary(summary);
+      }
+    } catch {
+      // Keep last known summary silently if daemon polling fails.
+    } finally {
+      if (epoch === this.#epoch) {
+        this.#daemonFactoryPollInFlight = false;
+      }
+    }
+    if (epoch === this.#epoch && this.#dashboardOpen && !this.#daemonFactoryTimer) {
+      const delayMs = Math.max(250, poller.intervalMs ?? 10_000);
+      this.#daemonFactoryTimer = setTimeout(() => {
+        this.#daemonFactoryTimer = undefined;
+        void this.#pollDaemonFactorySummary();
+      }, delayMs);
+      this.#daemonFactoryTimer.unref();
+    }
   }
 
   #schedulePoll(reset = false): void {
