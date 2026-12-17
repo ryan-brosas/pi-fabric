@@ -3070,6 +3070,24 @@ describe("AgentsProvider switchModel", () => {
     }
   });
 
+  it("enqueue accepts modelMatch fallback with or without a model and forwards it", async () => {
+    const factoryEnqueueJob = vi.fn(async (params: Record<string, unknown>) => ({ id: "job-1", ...params }));
+    const connect = vi
+      .spyOn(FabricDaemonClient, "ensureConnected")
+      .mockResolvedValue({ factoryEnqueueJob, close: vi.fn() } as never);
+    try {
+      const { provider } = setup();
+      await provider.invoke("enqueue", { prompt: "p", modelMatch: "fallback" }, context);
+      expect(factoryEnqueueJob).toHaveBeenLastCalledWith(expect.objectContaining({ modelMatch: "fallback" }));
+      await provider.invoke("enqueue", { prompt: "p", model: "provider/model-a", modelMatch: "fallback" }, context);
+      expect(factoryEnqueueJob).toHaveBeenLastCalledWith(
+        expect.objectContaining({ model: "provider/model-a", modelMatch: "fallback" }),
+      );
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("offers modelMatch only on run and spawn, restricted to exact", async () => {
     const { provider } = setup();
     for (const action of ["run", "spawn"]) {

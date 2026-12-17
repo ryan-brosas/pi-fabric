@@ -284,7 +284,13 @@ const gitToplevel = (cwd: string): Promise<string | undefined> =>
   new Promise((resolve) => {
     execFileCb("git", ["rev-parse", "--show-toplevel"], { cwd }, (error, stdout) => {
       const root = error ? "" : String(stdout).trim();
-      resolve(root || undefined);
+      if (!root) return resolve(undefined);
+      // WorktreeManager canonicalizes lease.gitRoot with realpath; compare like with like.
+      try {
+        resolve(fs.realpathSync(root));
+      } catch {
+        resolve(root);
+      }
     });
   });
 
@@ -2589,7 +2595,10 @@ export class FabricDaemonServer {
     }
     if (upstreams.length === 0 && !explicitBaseRef) return undefined;
     const targetGitRoot = await gitToplevel(job.cwd);
-    if (!targetGitRoot) return undefined;
+    if (!targetGitRoot) {
+      if (useBaseJob) throw new Error(`baseJobId ${baseJobId} cannot be chained: ${job.cwd} is not inside a git repository`);
+      return undefined;
+    }
     for (const entry of upstreams) {
       const wt = entry.fallbackWorktree;
       if (wt?.backend !== "ovnfs" || !wt.path || !fs.existsSync(wt.path)) continue;
@@ -2606,6 +2615,13 @@ export class FabricDaemonServer {
       }
       // The upstream was merged and its branch deleted: start from HEAD instead.
       return undefined;
+    }
+    if (useBaseJob && !startPoint) {
+      // An explicit baseJobId must never silently degrade to HEAD.
+      throw new Error(
+        `baseJobId ${baseJobId} has no worktree branch to start from in ${targetGitRoot} ` +
+          "(it ran with worktree:false, in another repository, or has not produced a worktree yet)",
+      );
     }
     return startPoint;
   }

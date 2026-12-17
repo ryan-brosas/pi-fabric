@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   calls: [] as Array<{ command: string; args: string[] }>,
   failOvnfsRm: false,
   failGitCheckout: false,
+  failGitFetchFromRoot: undefined as string | undefined,
   afterFork: undefined as ((dest: string) => void) | undefined,
 }));
 
@@ -76,6 +77,9 @@ vi.mock("../src/agents/transports/process-utils.js", async (importOriginal) => {
       if (command === "git" && state.failGitCheckout && args[0] === "checkout") {
         throw Object.assign(new Error("stubbed git checkout failure"), { stderr: "checkout failed" });
       }
+      if (command === "git" && state.failGitFetchFromRoot && args[0] === "fetch" && args[2] === state.failGitFetchFromRoot) {
+        throw Object.assign(new Error("stubbed git fetch failure"), { stderr: "fetch refused" });
+      }
       return actual.executeFile(command, args, options);
     },
   };
@@ -114,6 +118,7 @@ afterEach(() => {
   state.fusermountAvailable = true;
   state.failOvnfsRm = false;
   state.failGitCheckout = false;
+  state.failGitFetchFromRoot = undefined;
   state.afterFork = undefined;
   state.checkouts.clear();
   state.calls.length = 0;
@@ -241,6 +246,51 @@ describe("ovnfs worktree backend", () => {
     expect(fs.existsSync(lease.path)).toBe(false);
     // Parent repo now has the preserved branch with the worker's commit.
     expect(git(repo, "rev-parse", `refs/heads/${lease.branch}`).trim()).toBe(workerSha);
+  });
+
+  it("fetches the advanced target tip into the ovnfs checkout before auto-rebasing", async () => {
+    const repo = initRepo();
+    const manager = new WorktreeManager();
+    const lease = await manager.create(ID, repo, "worker", false, { backend: "ovnfs" });
+    git(lease.path, "config", "user.name", "Test");
+    git(lease.path, "config", "user.email", "test@example.invalid");
+    fs.writeFileSync(path.join(lease.path, "worker.txt"), "worker\n");
+    git(lease.path, "add", "worker.txt");
+    git(lease.path, "commit", "-qm", "worker commit");
+    // The parent advances after the checkout copied its object store.
+    fs.writeFileSync(path.join(repo, "root.txt"), "root\n");
+    git(repo, "add", "root.txt");
+    git(repo, "commit", "-qm", "parent advance");
+    const targetHead = git(repo, "rev-parse", "HEAD").trim();
+    expect(() => git(lease.path, "cat-file", "-e", `${targetHead}^{commit}`)).toThrow();
+
+    const result = await manager.merge(ID, { strategy: "ff-only", autoRebase: true });
+    expect(result).toMatchObject({ merged: true, rebased: true, rebasedOnto: targetHead });
+    const targetBranch = git(repo, "symbolic-ref", "--short", "HEAD").trim();
+    const fetchCall = state.calls.find((c) => c.command === "git" && c.args[0] === "fetch" && c.args[2] === repo);
+    // Fetched by the advertised ref name, not a bare sha.
+    expect(fetchCall?.args).toEqual(["fetch", "--no-tags", repo, `refs/heads/${targetBranch}`]);
+    expect(git(repo, "rev-parse", "HEAD~1").trim()).toBe(targetHead);
+  });
+
+  it("parks like a failed rebase when the target tip cannot be fetched into the checkout", async () => {
+    const repo = initRepo();
+    const manager = new WorktreeManager();
+    const lease = await manager.create(ID, repo, "worker", false, { backend: "ovnfs" });
+    git(lease.path, "config", "user.name", "Test");
+    git(lease.path, "config", "user.email", "test@example.invalid");
+    fs.writeFileSync(path.join(lease.path, "worker.txt"), "worker\n");
+    git(lease.path, "add", "worker.txt");
+    git(lease.path, "commit", "-qm", "worker commit");
+    fs.writeFileSync(path.join(repo, "root.txt"), "root\n");
+    git(repo, "add", "root.txt");
+    git(repo, "commit", "-qm", "parent advance");
+    state.failGitFetchFromRoot = repo;
+
+    const result = await manager.merge(ID, { strategy: "ff-only", autoRebase: true });
+    expect(result.rebased).toBeUndefined();
+    expect(result).toMatchObject({ merged: false, parked: true, parkReason: "diverged" });
+    expect(git(lease.path, "status", "--porcelain").trim()).toBe("");
   });
 
   it("refuses cleanup when branch ownership changed and rolls back on checkout failure", async () => {

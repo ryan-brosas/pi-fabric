@@ -610,6 +610,33 @@ describe("Wave 5 daemon integration", () => {
     expect(goneDead.error).toContain(upstream.id);
   }, 90_000);
 
+  it("fails loudly when an explicit baseJobId has no worktree branch to chain from", async () => {
+    const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }));
+    const plain = await h.client.factoryEnqueueJob({ prompt: "NO_WT", cwd: h.repoDir, worktree: false, autoMerge: false });
+    await settled(h, plain.id);
+    const child = await h.client.factoryEnqueueJob({
+      prompt: "CHILD_OF_NO_WT",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      maxAttempts: 1,
+      baseJobId: plain.id,
+    });
+    const dead = await settled(h, child.id, "DeadLetter");
+    expect(dead.error).toContain(`baseJobId ${plain.id} has no worktree branch`);
+
+    // chainWorktree:false and an explicit baseRef still opt out without an error.
+    const optOut = await h.client.factoryEnqueueJob({
+      prompt: "OPT_OUT",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      baseJobId: plain.id,
+      chainWorktree: false,
+    });
+    expect(worktreeOf(await settled(h, optOut.id)).baseRef).toBe(git(h.repoDir, "rev-parse", "HEAD"));
+  }, 90_000);
+
   it("falls back to HEAD when a chained upstream branch was merged and deleted", async () => {
     const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }));
     const upstream = await h.client.factoryEnqueueJob({ prompt: "UP", cwd: h.repoDir, worktree: true, autoMerge: false });

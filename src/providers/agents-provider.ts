@@ -1697,15 +1697,20 @@ export class AgentsProvider implements FabricProvider {
       case "enqueue": {
         // Daemon jobs run on the pi-durable runner, so resolve against the Pi registry:
         // aliases, alias thinking and failover targets reach the queue already resolved.
+        // Factory jobs accept modelMatch "exact" | "fallback"; only "exact" needs strict
+        // Pi-registry admission. Anything else is refused rather than silently dropped.
+        if (args.modelMatch !== undefined && args.modelMatch !== "exact" && args.modelMatch !== "fallback") {
+          throw new Error(`Invalid Fabric agent modelMatch: ${JSON.stringify(args.modelMatch)}`);
+        }
+        const exactMatch = args.modelMatch === "exact";
         const resolved =
-          args.modelMatch !== undefined || (typeof args.model === "string" && args.model.trim())
+          exactMatch || (typeof args.model === "string" && args.model.trim())
             ? this.#resolvePiModelArgs(
                 {
                   model: args.model,
                   ...(args.thinking !== undefined ? { thinking: args.thinking } : {}),
                   ...(Array.isArray(args.fallbackModels) ? { fallbackModels: args.fallbackModels } : {}),
-                  // Forwarded verbatim so an invalid mode is rejected, not silently dropped.
-                  ...(args.modelMatch !== undefined ? { modelMatch: args.modelMatch } : {}),
+                  ...(exactMatch ? { modelMatch: "exact" } : {}),
                 },
                 context,
                 "pi-durable",

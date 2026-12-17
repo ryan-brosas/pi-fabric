@@ -6,6 +6,7 @@ import { decideDaemonMergeQueue } from "../verified/daemon.js";
 import { addCloneFirstWorktree, removeWorktree, worktreeRollbackError } from "./clone-first-worktree.js";
 import {
   addOvnfsWorktree,
+  fetchCommitFromGitRoot,
   ovnfsCheckoutName,
   preserveOvnfsBranch,
   removeOvnfsWorktree,
@@ -774,6 +775,15 @@ export class WorktreeManager {
         );
         if (checkedOutBranch === lease.branch) {
           try {
+            if (lease.backend === "ovnfs") {
+              // An ovnfs checkout has its own object store: bring the target tip over by ref name
+              // (always advertised) before rebasing onto it. A failed fetch parks like a failed rebase.
+              await fetchCommitFromGitRoot(currentLease.path, lease.gitRoot, targetHeadBefore, [
+                ...(targetBranch !== "HEAD" ? [`refs/heads/${targetBranch}`] : []),
+                "HEAD",
+                targetHeadBefore,
+              ]);
+            }
             const rebaseIdentity = await this.#gitIdentityPrefix(currentLease.path);
             await executeFile("git", [...rebaseIdentity, "rebase", targetHeadBefore], {
               cwd: currentLease.path,

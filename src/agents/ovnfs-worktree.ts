@@ -140,11 +140,10 @@ export const addOvnfsWorktree = async (
           timeoutMs: OVNFS_TIMEOUT_MS,
         });
       } else {
-        await executeFile("git", ["fetch", "--no-tags", options.gitRoot, startPoint], {
-          cwd: checkoutPath,
-          timeoutMs: OVNFS_TIMEOUT_MS,
-        });
-        await executeFile("git", ["checkout", "-qb", options.branch, "FETCH_HEAD"], {
+        // A bare sha may be refused by an upload-pack that does not allow unadvertised wants;
+        // HEAD of the parent repo is the fallback ref that usually contains the start point.
+        await fetchCommitFromGitRoot(checkoutPath, options.gitRoot, startPoint, [startPoint, "HEAD"]);
+        await executeFile("git", ["checkout", "-qb", options.branch, startPoint], {
           cwd: checkoutPath,
           timeoutMs: OVNFS_TIMEOUT_MS,
         });
@@ -164,6 +163,36 @@ export const addOvnfsWorktree = async (
     }
     throw error;
   }
+};
+
+/**
+ * Make `commit` available in an ovnfs checkout, which owns an object store separate from `gitRoot`.
+ * Tries each fetch spec in order (ref names are always advertised; a bare sha may be refused by
+ * upload-pack) and verifies the commit actually arrived before returning. Throws when none did.
+ */
+export const fetchCommitFromGitRoot = async (
+  checkoutPath: string,
+  gitRoot: string,
+  commit: string,
+  candidates: readonly string[],
+): Promise<void> => {
+  let lastError: unknown;
+  for (const spec of new Set(candidates)) {
+    try {
+      await executeFile("git", ["fetch", "--no-tags", gitRoot, spec], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      });
+      await executeFile("git", ["cat-file", "-e", `${commit}^{commit}`], {
+        cwd: checkoutPath,
+        timeoutMs: OVNFS_TIMEOUT_MS,
+      });
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw new Error(`Could not fetch commit ${commit} from ${gitRoot} into ${checkoutPath}`, { cause: lastError });
 };
 
 /**
