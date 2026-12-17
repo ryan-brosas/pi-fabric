@@ -80,6 +80,7 @@ describe("buildVerifyEnv", () => {
       PROCESSOR_ARCHITECTURE: "AMD64",
       HOME: "/home/alice",
       XDG_CONFIG_HOME: "/home/alice/.config",
+      BUN_INSTALL_CACHE_DIR: "/home/alice/.bun/install/cache",
       XDG_API_KEY: "should-strip-secret-xdg",
       NODE_ENV: "test",
       OPENAI_API_KEY: "sk-proj-secret",
@@ -99,6 +100,7 @@ describe("buildVerifyEnv", () => {
     expect(env["ProgramFiles(x86)"]).toBe("C:\\Program Files (x86)");
     expect(env.HOME).toBe("/home/alice");
     expect(env.XDG_CONFIG_HOME).toBe("/home/alice/.config");
+    expect(env.BUN_INSTALL_CACHE_DIR).toBe("/home/alice/.bun/install/cache");
     expect(env.NODE_ENV).toBe("test");
 
     expect(env.XDG_API_KEY).toBeUndefined();
@@ -143,6 +145,64 @@ describe("buildVerifyEnv", () => {
     expect(networked.HTTPS_PROXY).toBe("http://127.0.0.1:8443");
     expect(networked.NO_PROXY).toBe("localhost");
     expect(networked.ALL_PROXY).toBe("socks5://127.0.0.1:1080");
+  });
+
+  it("injects ephemeral bwrap /tmp cache and temp defaults without clobbering explicit allowlist overrides or leaking secrets", () => {
+    const base = {
+      PATH: "/usr/bin",
+      HOME: "/home/alice",
+      TMPDIR: "/var/tmp/alice",
+      Temp: "/var/tmp/alice-temp",
+      BUN_INSTALL_CACHE_DIR: "/home/alice/.bun/install/cache",
+      npm_config_cache: "/home/alice/.npm",
+      XDG_CACHE_HOME: "/home/alice/.cache",
+      UV_CACHE_DIR: "/home/alice/.cache/uv",
+      OPENAI_API_KEY: "sk-proj-secret",
+      GITHUB_TOKEN: "ghp_secret",
+    };
+
+    const bwrapDefault = buildVerifyEnv(base, { sandbox: "bwrap" });
+    expect(bwrapDefault.HOME).toBe("/tmp/.pi-verify-home");
+    expect(bwrapDefault.TMPDIR).toBe("/tmp");
+    expect(bwrapDefault.TMP).toBe("/tmp");
+    expect(bwrapDefault.TEMP).toBe("/tmp");
+    expect(bwrapDefault.Temp).toBeUndefined();
+    expect(bwrapDefault.BUN_INSTALL_CACHE_DIR).toBe("/tmp/.pi-verify-cache/bun");
+    expect(bwrapDefault.npm_config_cache).toBe("/tmp/.pi-verify-cache/npm");
+    expect(bwrapDefault.XDG_CACHE_HOME).toBe("/tmp/.pi-verify-cache/xdg");
+    expect(bwrapDefault.UV_CACHE_DIR).toBe("/tmp/.pi-verify-cache/uv");
+    expect(bwrapDefault.OPENAI_API_KEY).toBeUndefined();
+    expect(bwrapDefault.GITHUB_TOKEN).toBeUndefined();
+
+    const bwrapWithOverrides = buildVerifyEnv(base, {
+      sandbox: "bwrap",
+      allowlist: ["BUN_INSTALL_CACHE_DIR", "npm_config_cache", "TMPDIR", "MISSING_VAR"],
+    });
+    expect(bwrapWithOverrides.BUN_INSTALL_CACHE_DIR).toBe("/home/alice/.bun/install/cache");
+    expect(bwrapWithOverrides.npm_config_cache).toBe("/home/alice/.npm");
+    expect(bwrapWithOverrides.TMPDIR).toBe("/var/tmp/alice");
+    expect(bwrapWithOverrides.TMP).toBe("/tmp");
+    expect(bwrapWithOverrides.TEMP).toBe("/tmp");
+    expect(bwrapWithOverrides.HOME).toBe("/tmp/.pi-verify-home");
+    expect(bwrapWithOverrides.XDG_CACHE_HOME).toBe("/tmp/.pi-verify-cache/xdg");
+    expect(bwrapWithOverrides.UV_CACHE_DIR).toBe("/tmp/.pi-verify-cache/uv");
+    expect(bwrapWithOverrides.OPENAI_API_KEY).toBeUndefined();
+
+    const bwrapMissingAllowlisted = buildVerifyEnv(
+      { PATH: "/usr/bin" },
+      { sandbox: "bwrap", allowlist: ["BUN_INSTALL_CACHE_DIR"] },
+    );
+    expect(bwrapMissingAllowlisted.BUN_INSTALL_CACHE_DIR).toBe("/tmp/.pi-verify-cache/bun");
+
+    const seatbeltEnv = buildVerifyEnv(base, { sandbox: "sandbox-exec" });
+    expect(seatbeltEnv.HOME).toBe("/home/alice");
+    expect(seatbeltEnv.TMPDIR).toBe("/var/tmp/alice");
+    expect(seatbeltEnv.BUN_INSTALL_CACHE_DIR).toBe("/home/alice/.bun/install/cache");
+    expect(seatbeltEnv.npm_config_cache).toBeUndefined();
+
+    const offEnv = buildVerifyEnv(base, { sandbox: "off" });
+    expect(offEnv.HOME).toBe("/home/alice");
+    expect(offEnv.BUN_INSTALL_CACHE_DIR).toBe("/home/alice/.bun/install/cache");
   });
 });
 
@@ -200,6 +260,10 @@ describe("buildOsSandboxPrefix extensions and sandbox resolution", () => {
 
   it("handles off, auto fallback, and explicit sandbox fail-closed checks", () => {
     expect(resolveVerifySandbox("off")).toEqual({ applied: "off" });
+    expect(resolveVerifySandbox("auto", { platform: "win32" })).toEqual({
+      applied: "env-only",
+      reason: "no OS sandbox binary available in auto mode (platform: win32)",
+    });
     expect(defaultDeniedVerifyReadRoots("/home/u")).toEqual([
       path.join("/home/u", ".ssh"),
       path.join("/home/u", ".gnupg"),
@@ -247,7 +311,24 @@ describe("buildOsSandboxPrefix extensions and sandbox resolution", () => {
     expect(result.exitCode).toBe(126);
     expect(result.durationMs).toBe(0);
     expect(result.sandbox).toBe("off");
+    expect(result.sandboxDowngradeReason).toBeUndefined();
     expect(result.outputTail.length).toBeGreaterThan(0);
+  });
+
+  it("records sandboxDowngradeReason when sandbox: auto falls back without an OS sandbox binary", async () => {
+    const dir = makeTempDir("pi-fabric-auto-downgrade-");
+    const result = await executeVerifyProcess({
+      cwd: dir,
+      command: "node -e \"console.log('fallback-ok')\"",
+      sandbox: "auto",
+      sandboxOptions: { platform: "win32" },
+    });
+    expect(result.passed).toBe(true);
+    expect(result.sandbox).toBe("env-only");
+    expect(result.sandboxDowngradeReason).toBe(
+      "no OS sandbox binary available in auto mode (platform: win32)",
+    );
+    expect(result.outputTail).toContain("fallback-ok");
   });
 });
 
@@ -268,6 +349,7 @@ describe("executeVerifyProcess without OS sandbox", () => {
     });
     expect(result.passed).toBe(true);
     expect(result.sandbox).toBe("off");
+    expect(result.sandboxDowngradeReason).toBeUndefined();
     expect(result.outputTail).toContain("key=missing");
     expect(result.outputTail).toContain("allow=yes");
     expect(result.outputTail).toContain("Bearer [redacted]");
@@ -324,6 +406,7 @@ describe.skipIf(!hasLiveBwrap)("executeVerifyProcess live bwrap sandbox", () => 
 
       expect(result.passed).toBe(true);
       expect(result.sandbox).toBe("bwrap");
+      expect(result.sandboxDowngradeReason).toBeUndefined();
       expect(fs.readFileSync(path.join(workDir, "written.txt"), "utf8")).toBe("ok");
       expect(result.outputTail).toContain("NET=blocked:");
       expect(result.outputTail).toContain("SSH_BLOCKED=true");
@@ -352,7 +435,88 @@ describe.skipIf(!hasLiveBwrap)("executeVerifyProcess live bwrap sandbox", () => 
 
     expect(result.passed).toBe(true);
     expect(result.sandbox).toBe("bwrap");
+    expect(result.sandboxDowngradeReason).toBeUndefined();
     expect(result.outputTail).toContain("true");
+  });
+
+  it("provides writable ephemeral /tmp caches and HOME under bwrap without weakening / read-only isolation", async () => {
+    const dir = makeTempDir("pi-fabric-bwrap-cache-");
+    const cmd = [
+      "const fs = require('fs');",
+      "const path = require('path');",
+      "for (const key of ['HOME', 'TMPDIR', 'TMP', 'TEMP', 'BUN_INSTALL_CACHE_DIR', 'npm_config_cache', 'XDG_CACHE_HOME', 'UV_CACHE_DIR']) {",
+      "  const val = process.env[key];",
+      "  if (!val) throw new Error('missing ' + key);",
+      "  fs.writeFileSync(path.join(val, 'probe-' + key + '.txt'), 'ok');",
+      "}",
+      "let roBlocked = false;",
+      "try { fs.writeFileSync('/pi-verify-ro-test', 'nope'); } catch { roBlocked = true; }",
+      "console.log(JSON.stringify({ home: process.env.HOME, tmpdir: process.env.TMPDIR, bun: process.env.BUN_INSTALL_CACHE_DIR, npm: process.env.npm_config_cache, xdg: process.env.XDG_CACHE_HOME, uv: process.env.UV_CACHE_DIR, roBlocked, hasSecret: Boolean(process.env.OPENAI_API_KEY) }));",
+    ].join(" ");
+
+    const result = await executeVerifyProcess({
+      cwd: dir,
+      command: `node -e ${JSON.stringify(cmd)}`,
+      sandbox: "auto",
+      baseEnv: {
+        ...process.env,
+        HOME: "/home/nonexistent-ro-user",
+        TMPDIR: "/var/tmp/nonexistent-host-dir",
+        BUN_INSTALL_CACHE_DIR: "/home/nonexistent-ro-user/.bun/cache",
+        OPENAI_API_KEY: "sk-secret-do-not-leak",
+      },
+    });
+
+    expect(result.passed).toBe(true);
+    expect(result.sandbox).toBe("bwrap");
+    expect(result.sandboxDowngradeReason).toBeUndefined();
+    const parsed = JSON.parse(result.outputTail.trim()) as {
+      home: string;
+      tmpdir: string;
+      bun: string;
+      npm: string;
+      xdg: string;
+      uv: string;
+      roBlocked: boolean;
+      hasSecret: boolean;
+    };
+    expect(parsed).toEqual({
+      home: "/tmp/.pi-verify-home",
+      tmpdir: "/tmp",
+      bun: "/tmp/.pi-verify-cache/bun",
+      npm: "/tmp/.pi-verify-cache/npm",
+      xdg: "/tmp/.pi-verify-cache/xdg",
+      uv: "/tmp/.pi-verify-cache/uv",
+      roBlocked: true,
+      hasSecret: false,
+    });
+
+    const probeDowngrade = await executeVerifyProcess({
+      cwd: dir,
+      command: "node -e \"console.log('probe-fallback')\"",
+      sandbox: "auto",
+      sandboxOptions: {
+        platform: "linux",
+        probe: () => ({ ok: false, reason: "userns disabled" }),
+      },
+    });
+    expect(probeDowngrade.passed).toBe(true);
+    expect(probeDowngrade.sandbox).toBe("env-only");
+    expect(probeDowngrade.sandboxDowngradeReason).toBe("userns disabled");
+
+    const explicitFail = await executeVerifyProcess({
+      cwd: dir,
+      command: "node -e \"console.log('should-not-run')\"",
+      sandbox: "bwrap",
+      sandboxOptions: {
+        platform: "linux",
+        probe: () => ({ ok: false, reason: "userns disabled" }),
+      },
+    });
+    expect(explicitFail.passed).toBe(false);
+    expect(explicitFail.exitCode).toBe(126);
+    expect(explicitFail.sandbox).toBe("off");
+    expect(explicitFail.sandboxDowngradeReason).toBeUndefined();
   });
 });
 

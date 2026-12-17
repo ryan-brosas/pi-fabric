@@ -11,6 +11,7 @@ export interface CodingPipelineVerifyAttempt {
   outputTail: string;
   timedOut?: boolean;
   sandbox?: VerifyAppliedSandbox;
+  sandboxDowngradeReason?: string;
   oracleTampered?: boolean;
   tamperedFiles?: string[];
 }
