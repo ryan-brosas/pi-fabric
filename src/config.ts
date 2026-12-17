@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS } from "./agents/constants.js";
 export { MAX_AGENT_TIMEOUT_MS };
-import type { VerifyOraclePolicy, VerifySandboxMode } from "./agents/types.js";
+import type { VerifyOraclePolicy, VerifySandboxMode } from "./core/verify-types.js";
 import { DEFAULT_JEV_CONFIG, normalizeJevConfig, type FabricJevConfig } from "./jev/config.js";
 import { normalizeJevApprovalModel } from "./jev/model-key.js";
 export type { FabricJevConfig } from "./jev/config.js";

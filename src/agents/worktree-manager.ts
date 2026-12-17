@@ -14,7 +14,7 @@ import {
   type WorktreeBackend,
 } from "./ovnfs-worktree.js";
 import { executeFile } from "./transports/process-utils.js";
-import type { CodingPipelineVerifyAttempt, VerifySandboxMode } from "./types.js";
+import type { CodingPipelineVerifyAttempt, VerifySandboxMode } from "../core/verify-types.js";
 import { executeVerifyProcess } from "./verify-security.js";
 import {
   assertWorktreeNotDockerMounted,

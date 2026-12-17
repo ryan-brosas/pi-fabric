@@ -112,10 +112,10 @@ import type {
   AgentWaitResult,
   CodingPipelineAutoMergeInput,
   CodingPipelineSettlement,
-  CodingPipelineVerifyAttempt,
   CodingPipelineVerifyInput,
   CodingPipelineVerifyResult,
 } from "./types.js";
+import type { CodingPipelineVerifyAttempt } from "../core/verify-types.js";
 import {
   WorktreeManager,
   type AgentWorktreeDiffResult,

@@ -5,6 +5,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { FabricAgentRunner, FabricAgentTransport, FabricPythonRuntime } from "../config.js";
 import type { FabricModelMatch } from "../core/model-resolution.js";
+import type {
+  CodingPipelineVerifyAttempt,
+  VerifyOraclePolicy,
+  VerifySandboxMode,
+} from "../core/verify-types.js";
 import type { FabricKernel } from "../runtime/kernel.js";
 import type { FabricScope, FabricScopeGrant } from "../protocol.js";
 import type { ThinkingTransferInput } from "./thinking-transfer.js";
@@ -512,10 +517,6 @@ export interface AgentSteerResult {
   messageId: string;
 }
 
-export type VerifySandboxMode = "off" | "auto" | "bwrap" | "sandbox-exec";
-export type VerifyAppliedSandbox = "bwrap" | "sandbox-exec" | "env-only" | "off";
-export type VerifyOraclePolicy = boolean | "existing" | "strict";
-
 interface CodingPipelineVerifyConfig {
   command?: string;
   maxFixRounds?: number;
@@ -529,19 +530,6 @@ interface CodingPipelineVerifyConfig {
 }
 
 export type CodingPipelineVerifyInput = boolean | string | CodingPipelineVerifyConfig;
-
-export interface CodingPipelineVerifyAttempt {
-  round: number;
-  command: string;
-  exitCode: number;
-  passed: boolean;
-  durationMs: number;
-  outputTail: string;
-  timedOut?: boolean;
-  sandbox?: VerifyAppliedSandbox;
-  oracleTampered?: boolean;
-  tamperedFiles?: string[];
-}
 
 export interface CodingPipelineVerifyResult {
   command: string;
