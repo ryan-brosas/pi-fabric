@@ -265,7 +265,7 @@ export const shouldShowFabricWidget = (
  * every animation frame — which reads as flicker inside tmux. Half the pane
  * keeps the transcript and editor visible and bounds the box on short panes.
  */
-export const WIDGET_TERMINAL_ROW_SHARE = 0.5;
+const WIDGET_TERMINAL_ROW_SHARE = 0.5;
 
 /** Effective row budget: the configured maximum, bounded by the live pane. */
 export const widgetRowLimit = (maxRows: number, terminalRows?: number): number => {
@@ -278,7 +278,7 @@ export const widgetRowLimit = (maxRows: number, terminalRows?: number): number =
 };
 
 /** Keyboard focus must not resize the footer or move the transcript. */
-export const widgetFocusedRowLimit = (maxRows: number, terminalRows?: number): number =>
+const widgetFocusedRowLimit = (maxRows: number, terminalRows?: number): number =>
   widgetRowLimit(maxRows, terminalRows);
 
 /** Keep the viewport height fixed, replacing the overflow cue with content at the bottom. */

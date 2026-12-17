@@ -102,7 +102,7 @@ export interface FabricExecutionRenderDetails {
   omittedCalls?: FabricOmittedCalls;
 }
 
-export interface FabricOmittedCalls {
+interface FabricOmittedCalls {
   count: number;
   /** How many of the omitted calls had finished. */
   done: number;
@@ -552,7 +552,7 @@ const omittedCalls = (value: unknown): { omittedCalls: FabricOmittedCalls } | un
 };
 
 /** Byte budget for the call audits in one fabric_exec progress update. */
-export const FABRIC_PARTIAL_AUDITS_MAX_BYTES = 128 * 1024;
+const FABRIC_PARTIAL_AUDITS_MAX_BYTES = 128 * 1024;
 /** Complete onUpdate envelope, including the second copy of progress in content. */
 export const FABRIC_PARTIAL_UPDATE_MAX_BYTES = 256 * 1024;
 // The expanded live card shows the first 30 calls; the collapsed one shows

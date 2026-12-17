@@ -318,7 +318,7 @@ function state(): WindowScopeState {
 }
 
 /** The window scope the current async context runs in, if any. */
-export function currentWindowScope(): WindowScope | undefined {
+function currentWindowScope(): WindowScope | undefined {
   return existingState()?.storage.getStore();
 }
 

@@ -39,7 +39,7 @@ export const captureLoadedFileIdentity = (
   }
 };
 
-export const loadedFileIdentityStatus = (
+const loadedFileIdentityStatus = (
   identity: FabricLoadedFileIdentity,
 ): FabricLoadedFileIdentityStatus => {
   let diskSha256: string;

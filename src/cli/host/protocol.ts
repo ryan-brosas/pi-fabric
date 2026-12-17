@@ -11,17 +11,17 @@ export const INTERACTIVE_HOST_BINARY_PROTOCOL_VERSION = 2 as const;
 export const INTERACTIVE_HOST_BINARY_MAGIC = Buffer.from("PFU2", "ascii");
 export const INTERACTIVE_HOST_OWNER_FORMAT = 1 as const;
 export const INTERACTIVE_HOST_ENV_SHARED = "PI_FABRIC_SHARED_HOST";
-export const INTERACTIVE_HOST_ENV_RUNTIME_DIR = "PI_FABRIC_UI_HOST_DIR";
+const INTERACTIVE_HOST_ENV_RUNTIME_DIR = "PI_FABRIC_UI_HOST_DIR";
 export const INTERACTIVE_HOST_ENV_IDLE_MS = "PI_FABRIC_UI_HOST_IDLE_MS";
-export const INTERACTIVE_HOST_ENV_MAX_SHARDS = "PI_FABRIC_UI_HOST_SHARDS";
-export const INTERACTIVE_HOST_ENV_MAX_WINDOWS = "PI_FABRIC_UI_HOST_MAX_WINDOWS";
+const INTERACTIVE_HOST_ENV_MAX_SHARDS = "PI_FABRIC_UI_HOST_SHARDS";
+const INTERACTIVE_HOST_ENV_MAX_WINDOWS = "PI_FABRIC_UI_HOST_MAX_WINDOWS";
 /** Keep the warm interactive host daemon alive for 10 minutes after the last window closes. */
 export const DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS = 10 * 60_000;
 /** Default max lazy UI host shards (shard 0 serves normal usage; shards 1..7 boot only under heavy scale). */
-export const DEFAULT_INTERACTIVE_HOST_MAX_SHARDS = 8;
+const DEFAULT_INTERACTIVE_HOST_MAX_SHARDS = 8;
 /** Default soft window cap per UI host shard before spilling new windows to the next shard. */
-export const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 256;
-export const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
+const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 256;
+const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
 /**
  * Version byte of the optional window-identity section at the end of a Binary v2
  * ATTACH frame (`native/pi-fabric-tty.c` sends it). Layout:
@@ -30,9 +30,9 @@ export const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
  * builds it), and its forwarded variables. A frame that ends before the section
  * carries no identity; a section with another version is ignored.
  */
-export const BINARY_WINDOW_IDENTITY_VERSION = 1;
+const BINARY_WINDOW_IDENTITY_VERSION = 1;
 
-export const BinaryClientTag = {
+const BinaryClientTag = {
   AUTH: 0x01,
   ATTACH: 0x02,
   INPUT: 0x03,
@@ -43,7 +43,7 @@ export const BinaryClientTag = {
   DETACH: 0x08,
 } as const;
 
-export const BinaryHostTag = {
+const BinaryHostTag = {
   AUTH_OK: 0x81,
   READY: 0x82,
   OUTPUT: 0x83,
@@ -294,7 +294,7 @@ export function parseWindowShardIndex(windowId: string | undefined): number | un
  * installs automatically start a fresh host daemon rather than talking to stale
  * compiled code.
  */
-export function computeInteractiveHostBuildHash(moduleUrl = import.meta.url): string {
+function computeInteractiveHostBuildHash(moduleUrl = import.meta.url): string {
   try {
     const file = fileURLToPath(moduleUrl);
     let current = path.dirname(file);

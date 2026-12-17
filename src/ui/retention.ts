@@ -1,8 +1,8 @@
 import { isActiveStatus, type FabricDashboardSnapshot, type FabricUiAgent } from "./types.js";
 
-export const WIDGET_FINISHED_RETENTION_MS = 30_000;
+const WIDGET_FINISHED_RETENTION_MS = 30_000;
 
-export const isResidentWidgetAgent = (agent: FabricUiAgent): boolean =>
+const isResidentWidgetAgent = (agent: FabricUiAgent): boolean =>
   agent.status === "idle" || agent.status === "state";
 
 export const isRecentWidgetCompletion = (finishedAt: number, now: number): boolean =>

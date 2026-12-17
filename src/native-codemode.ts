@@ -25,7 +25,7 @@ const descriptors: FabricActionDescriptor[] = [
   { name: "store", description: "Stage branch-local JSON state; committed only after successful execution.", inputSchema: object({ values: { type: "object", additionalProperties: true } }), risk: "write" },
 ];
 
-export const CODEMODE_STORE_ENTRY = "fabric-codemode-store";
+const CODEMODE_STORE_ENTRY = "fabric-codemode-store";
 export const STORE_VALUE_LIMIT = 262_144;
 export const STORE_TOTAL_LIMIT = 1_048_576;
 export function validateScriptStore(values: Record<string, unknown>): Record<string, unknown> {

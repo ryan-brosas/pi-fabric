@@ -4,7 +4,6 @@ export { MAX_AGENT_TIMEOUT_MS };
 import type { VerifyOraclePolicy, VerifySandboxMode } from "./core/verify-types.js";
 import { DEFAULT_JEV_CONFIG, normalizeJevConfig, type FabricJevConfig } from "./jev/config.js";
 import { normalizeJevApprovalModel } from "./jev/model-key.js";
-export type { FabricJevConfig } from "./jev/config.js";
 import os from "node:os";
 import path from "node:path";
 import { renameAtomic } from "./core/atomic-write.js";
@@ -54,7 +53,7 @@ export type FabricAgentRunner = "pi-durable" | "pi" | "claude" | "veda" | (strin
  * Strict fails the run on a mismatch. Permissive records the reported
  * attribution instead, so virtual provider keys can resolve to a concrete
  * backend at stream time. */
-export type FabricModelAdmission = "strict" | "permissive";
+type FabricModelAdmission = "strict" | "permissive";
 export type FabricUiWidgetMode = "auto" | "always" | "hidden";
 type FabricToolDisplayMode = "full" | "compact";
 export type FabricResultFormat = "auto" | "yaml" | "json" | "text";
@@ -154,7 +153,7 @@ interface FabricMcpCacheConfig {
   revalidateBudgetMs: number;
 }
 
-export interface FabricMcpJevConfig {
+interface FabricMcpJevConfig {
   /** Opt-in Jev ranking for tools.search({ searchMode: "semantic" }). */
   semanticSearch: boolean;
   /** MCP servers whose tool metadata must not be sent to Jev. Empty allows every server, including ones not yet cached. */
@@ -180,7 +179,7 @@ const MAX_LAUNCH_WRAPPER_ENTRIES = 32;
  * child unsandboxed. The first entry is the wrapper executable: an absolute
  * path without "=", so `env NAME=value <wrapper>` cannot read it as a variable.
  */
-export const launchWrapperValue = (value: unknown): string[] | undefined => {
+const launchWrapperValue = (value: unknown): string[] | undefined => {
   if (value === undefined) return undefined;
   if (
     !Array.isArray(value) || value.length === 0 || value.length > MAX_LAUNCH_WRAPPER_ENTRIES ||
@@ -308,9 +307,9 @@ interface FabricPrewalkConfig {
   compactOnReturnMinTokens?: number;
 }
 
-export type FabricSharedDaemonMode = "auto" | "always" | "off";
+type FabricSharedDaemonMode = "auto" | "always" | "off";
 
-export interface FabricSharedDaemonConfig {
+interface FabricSharedDaemonConfig {
   /** "auto" (default): prioritize shared pi-durable daemon when eligible; "always": force daemon; "off": per-agent worker processes. */
   mode: FabricSharedDaemonMode;
   /** Lazily start the user-scoped daemon on first eligible pi-durable spawn. */
@@ -483,7 +482,7 @@ interface FabricUiConfig {
   sessionLabel?: unknown;
 }
 
-export interface FabricCompactionPressureBands {
+interface FabricCompactionPressureBands {
   warn: number;
   urgent: number;
 }
@@ -643,7 +642,7 @@ export interface FabricModelsConfig {
   aliases: FabricModelAliases;
 }
 
-export interface FabricThinkingConfig {
+interface FabricThinkingConfig {
   /** Inclusive host/child thinking bounds; empty means the model's levels. */
   bounds: FabricThinkingBounds;
 }

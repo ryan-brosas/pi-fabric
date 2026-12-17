@@ -182,7 +182,7 @@ export type FabricHeadlessApproval = (
 ) => Promise<boolean>;
 
 /** One saved program run nested inside an active execution (`programs.run`). */
-export interface FabricNestedProgramRun {
+interface FabricNestedProgramRun {
   /** `name@digest`, recorded on the `fabric.program.run` trace operation. */
   program: string;
   /** Guest source in the execution's kernel language. */
@@ -192,7 +192,7 @@ export interface FabricNestedProgramRun {
 }
 
 /** Program text a host caller supplied, with the SHA-256 Fabric computed for it. Never saved. */
-export interface FabricCallerProgram {
+interface FabricCallerProgram {
   code: string;
   sha256: string;
 }
@@ -210,7 +210,7 @@ export interface FabricNestedProgramRunner {
 }
 
 /** Bounds recursive `programs.run` chains within one outer execution. */
-export const MAX_NESTED_PROGRAM_RUNS = 16;
+const MAX_NESTED_PROGRAM_RUNS = 16;
 
 export interface FabricExecutionAuthorizer {
   authorize(ref: string, parentToolCallId: string): Promise<void>;
