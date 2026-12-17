@@ -1755,4 +1755,72 @@ describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed br
       ]),
     );
   });
+
+  it("protects Completed upstream jobs referenced by WaitingDeps children during GC", async () => {
+    const dir = makeTempDir("pf-factory-dag-gc-guard-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const t0 = 1_700_700_000_000;
+    const upDone = store.enqueueJob({ prompt: "done-upstream", priority: 10, cwd: dir }, t0);
+    const upPending = store.enqueueJob({ prompt: "slow-upstream", cwd: dir }, t0);
+    const child = store.enqueueJob({
+      prompt: "waiting-child",
+      cwd: dir,
+      dependsOn: [upDone.id, upPending.id],
+      onDependencyFailure: "fail",
+    }, t0);
+    expect(child.status).toBe("WaitingDeps");
+
+    const claimedDone = store.claimNextDueJobs(1, t0 + 100);
+    expect(claimedDone.map((j) => j.id)).toEqual([upDone.id]);
+    store.markJobRunning(upDone.id, undefined, t0 + 150);
+    store.completeJobWithDag(upDone.id, { ok: true }, undefined, t0 + 200);
+
+    // WaitingDeps child still awaits upPending, so GC must preserve Completed upDone.
+    expect(store.pruneTerminalJobs(0, true, t0 + 10_000)).toBe(0);
+    expect(store.pruneTerminalJobs(0, false, t0 + 10_000)).toBe(0);
+    expect(store.getJob(upDone.id)?.status).toBe("Completed");
+    expect(store.getJob(child.id)?.status).toBe("WaitingDeps");
+
+    // Once upPending completes, child promotes cleanly and both upstreams become prunable.
+    const claimedPending = store.claimNextDueJobs(1, t0 + 300);
+    expect(claimedPending.map((j) => j.id)).toEqual([upPending.id]);
+    store.markJobRunning(upPending.id, undefined, t0 + 350);
+    const res = store.completeJobWithDag(upPending.id, { ok: true }, undefined, t0 + 400);
+    expect(res.dag.promoted.map((j) => j.id)).toEqual([child.id]);
+    expect(store.getJob(child.id)?.status).toBe("Queued");
+
+    expect(store.pruneTerminalJobs(0, true, t0 + 10_000)).toBe(2);
+    expect(store.pruneTerminalJobs(0, false, t0 + 10_000)).toBe(2);
+  });
+
+  it("preserves explicit future runAt when promoting a WaitingDeps job to Queued", async () => {
+    const dir = makeTempDir("pf-factory-dag-runat-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+
+    const t0 = 1_700_800_000_000;
+    const futureRunAt = t0 + 60_000;
+    const parent = store.enqueueJob({ prompt: "parent", cwd: dir }, t0);
+    const delayedChild = store.enqueueJob({
+      prompt: "delayed-child",
+      cwd: dir,
+      dependsOn: [parent.id],
+      runAt: futureRunAt,
+    }, t0);
+    expect(delayedChild.status).toBe("WaitingDeps");
+
+    const claimedParent = store.claimNextDueJobs(1, t0 + 10);
+    expect(claimedParent.map((j) => j.id)).toEqual([parent.id]);
+    store.markJobRunning(parent.id, undefined, t0 + 15);
+    const settled = store.completeJobWithDag(parent.id, { ok: true }, undefined, t0 + 20);
+    expect(settled.dag.promoted.map((j) => j.id)).toEqual([delayedChild.id]);
+
+    const promotedChild = store.getJob(delayedChild.id)!;
+    expect(promotedChild.status).toBe("Queued");
+    expect(promotedChild.nextRunAt).toBe(futureRunAt);
+    expect(store.claimNextDueJobs(1, t0 + 1_000)).toHaveLength(0);
+    expect(store.claimNextDueJobs(1, futureRunAt).map((j) => j.id)).toEqual([delayedChild.id]);
+  });
 });

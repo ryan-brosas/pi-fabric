@@ -175,6 +175,26 @@ const sanitizeBreakerLimits = (limits: DaemonFactoryBreakerLimits | undefined): 
 const normalizeDepPolicy = (value: unknown): DaemonFactoryDependencyFailurePolicy | undefined =>
   value === "fail" || value === "block" || value === "skip" ? value : undefined;
 
+const normalizeDependsOn = (dependsOn: readonly string[] | undefined): string[] => {
+  if (dependsOn === undefined) return [];
+  if (!Array.isArray(dependsOn)) {
+    throw new Error("dependsOn must be an array of job IDs");
+  }
+  const depIds: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of dependsOn) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw new Error("dependsOn entries must be non-empty job IDs");
+    }
+    const depId = raw.trim();
+    if (!seen.has(depId)) {
+      seen.add(depId);
+      depIds.push(depId);
+    }
+  }
+  return depIds;
+};
+
 type VerifiedJobPhase = VerifiedFactoryJobState["phase"];
 const asVerifiedJobPhase = (status: string): VerifiedJobPhase | undefined =>
   status === "Queued" ||
@@ -505,24 +525,7 @@ export class DaemonFactoryStore {
       throw new Error(`Invalid onDependencyFailure policy: ${String(params.onDependencyFailure)}`);
     }
 
-    const depIds: string[] = [];
-    if (params.dependsOn !== undefined) {
-      if (!Array.isArray(params.dependsOn)) {
-        throw new Error("dependsOn must be an array of job IDs");
-      }
-      const seen = new Set<string>();
-      for (const raw of params.dependsOn) {
-        if (typeof raw !== "string" || !raw.trim()) {
-          throw new Error("dependsOn entries must be non-empty job IDs");
-        }
-        const depId = raw.trim();
-        if (!seen.has(depId)) {
-          seen.add(depId);
-          depIds.push(depId);
-        }
-      }
-    }
-
+    const depIds = normalizeDependsOn(params.dependsOn);
     const id = `job-${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     if (depIds.includes(id)) {
       throw new Error(`Factory job ${id} cannot depend on itself`);
@@ -542,49 +545,12 @@ export class DaemonFactoryStore {
         ? params.parentJobId.trim()
         : null;
 
-    let initialStatus: DaemonFactoryJobStatus = "Queued";
-    let initialError: string | null = null;
-    let initialFinishedAt: number | null = null;
     const onDepFailure: DaemonFactoryDependencyFailurePolicy | null =
       depIds.length > 0 ? (params.onDependencyFailure ?? "fail") : (params.onDependencyFailure ?? null);
-
-    if (depIds.length > 0) {
-      const upstreamStatus = this.#loadJobStatusesInTx(depIds);
-      for (const depId of depIds) {
-        if (!upstreamStatus.has(depId)) {
-          throw new Error(`Unknown dependency factory job: ${depId}`);
-        }
-      }
-      this.#assertNoDependencyCycleInTx(id, depIds);
-
-      let pendingDeps = 0;
-      let failedDepId: string | undefined;
-      for (const depId of depIds) {
-        const st = upstreamStatus.get(depId)!;
-        if (st === "DeadLetter" || st === "Cancelled") {
-          failedDepId ??= depId;
-        } else if (st !== "Completed") {
-          pendingDeps++;
-        }
-      }
-      const policy = onDepFailure ?? "fail";
-      const decision = decideDaemonFactoryDag({
-        phase: "WaitingDeps",
-        pendingDeps,
-        event: "Evaluate",
-        onFailure: policy,
-        hasFailedDep: failedDepId !== undefined,
-      });
-      if (decision.action === "CascadeFail") {
-        initialStatus = policy === "block" ? "Cancelled" : "DeadLetter";
-        initialError = `Upstream dependency ${failedDepId ?? depIds[0]} failed/cancelled`;
-        initialFinishedAt = now;
-      } else if (decision.action === "PromoteQueued") {
-        initialStatus = "Queued";
-      } else {
-        initialStatus = "WaitingDeps";
-      }
-    }
+    const initialPlan = this.#planInitialDagStateInTx(id, depIds, onDepFailure ?? "fail", now);
+    const initialStatus = initialPlan.status;
+    const initialError = initialPlan.error;
+    const initialFinishedAt = initialPlan.finishedAt;
 
     const jobSeq = this.#nextJobSeqInTx();
 
@@ -1024,6 +990,54 @@ export class DaemonFactoryStore {
     });
   }
 
+  #planInitialDagStateInTx(
+    id: string,
+    depIds: readonly string[],
+    policy: DaemonFactoryDependencyFailurePolicy,
+    now: number,
+  ): { status: DaemonFactoryJobStatus; error: string | null; finishedAt: number | null } {
+    if (depIds.length === 0) {
+      return { status: "Queued", error: null, finishedAt: null };
+    }
+    const upstreamStatus = this.#loadJobStatusesInTx(depIds);
+    for (const depId of depIds) {
+      if (!upstreamStatus.has(depId)) {
+        throw new Error(`Unknown dependency factory job: ${depId}`);
+      }
+    }
+    this.#assertNoDependencyCycleInTx(id, depIds);
+
+    let pendingDeps = 0;
+    let failedDepId: string | undefined;
+    for (const depId of depIds) {
+      const st = upstreamStatus.get(depId)!;
+      if (st === "DeadLetter" || st === "Cancelled") {
+        failedDepId ??= depId;
+      } else if (st !== "Completed") {
+        pendingDeps++;
+      }
+    }
+    const decision = decideDaemonFactoryDag({
+      phase: "WaitingDeps",
+      pendingDeps,
+      event: "Evaluate",
+      onFailure: policy,
+      hasFailedDep: failedDepId !== undefined,
+    });
+    if (decision.action === "CascadeFail") {
+      return {
+        status: policy === "block" ? "Cancelled" : "DeadLetter",
+        error: `Upstream dependency ${failedDepId ?? depIds[0]} failed/cancelled`,
+        finishedAt: now,
+      };
+    }
+    return {
+      status: decision.action === "PromoteQueued" ? "Queued" : "WaitingDeps",
+      error: null,
+      finishedAt: null,
+    };
+  }
+
   reconcileWaitingDeps(now = Date.now()): DaemonFactoryDagResolution {
     return this.#transaction(() => this.#reconcileWaitingDepsInTx(now));
   }
@@ -1062,14 +1076,14 @@ export class DaemonFactoryStore {
       { upstreamId: rootUpstreamId, succeeded: rootSucceeded },
     ];
     const findDependentsStmt = this.#db.prepare(
-      `SELECT j.id, j.next_run_at, j.on_dep_failure
+      `SELECT j.id, j.on_dep_failure
        FROM factory_jobs j
        INNER JOIN factory_job_deps d ON d.job_id = j.id
        WHERE d.depends_on_job_id = ? AND j.status = 'WaitingDeps'
        ORDER BY j.created_at ASC, j.id ASC`,
     );
     const promoteStmt = this.#db.prepare(
-      "UPDATE factory_jobs SET status = 'Queued', next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'WaitingDeps'",
+      "UPDATE factory_jobs SET status = 'Queued', updated_at = ? WHERE id = ? AND status = 'WaitingDeps'",
     );
     const cascadeStmt = this.#db.prepare(
       "UPDATE factory_jobs SET status = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status = 'WaitingDeps'",
@@ -1079,7 +1093,6 @@ export class DaemonFactoryStore {
       const current = queue.shift()!;
       const dependents = findDependentsStmt.all(current.upstreamId) as unknown as Array<{
         id: string;
-        next_run_at: number;
         on_dep_failure: string | null;
       }>;
       for (const dep of dependents) {
@@ -1093,8 +1106,7 @@ export class DaemonFactoryStore {
           hasFailedDep: failedDepId !== undefined,
         });
         if (decision.action === "PromoteQueued") {
-          const nextRunAt = Math.min(dep.next_run_at, now);
-          const changes = Number(promoteStmt.run(nextRunAt, now, dep.id).changes ?? 0);
+          const changes = Number(promoteStmt.run(now, dep.id).changes ?? 0);
           if (changes > 0) {
             const updated = this.getJob(dep.id);
             if (updated) promoted.push(updated);
@@ -1123,10 +1135,10 @@ export class DaemonFactoryStore {
     const cascaded: DaemonFactoryJob[] = [];
     const visited = new Set<string>();
     const listWaitingStmt = this.#db.prepare(
-      "SELECT id, next_run_at, on_dep_failure FROM factory_jobs WHERE status = 'WaitingDeps' ORDER BY created_at ASC, id ASC",
+      "SELECT id, on_dep_failure FROM factory_jobs WHERE status = 'WaitingDeps' ORDER BY created_at ASC, id ASC",
     );
     const promoteStmt = this.#db.prepare(
-      "UPDATE factory_jobs SET status = 'Queued', next_run_at = ?, updated_at = ? WHERE id = ? AND status = 'WaitingDeps'",
+      "UPDATE factory_jobs SET status = 'Queued', updated_at = ? WHERE id = ? AND status = 'WaitingDeps'",
     );
     const cascadeStmt = this.#db.prepare(
       "UPDATE factory_jobs SET status = ?, error = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status = 'WaitingDeps'",
@@ -1135,7 +1147,6 @@ export class DaemonFactoryStore {
     for (;;) {
       const waiting = listWaitingStmt.all() as unknown as Array<{
         id: string;
-        next_run_at: number;
         on_dep_failure: string | null;
       }>;
       if (waiting.length === 0) break;
@@ -1153,7 +1164,7 @@ export class DaemonFactoryStore {
         });
         if (decision.action === "PromoteQueued") {
           visited.add(row.id);
-          const changes = Number(promoteStmt.run(Math.min(row.next_run_at, now), now, row.id).changes ?? 0);
+          const changes = Number(promoteStmt.run(now, row.id).changes ?? 0);
           if (changes > 0) {
             progressed = true;
             const updated = this.getJob(row.id);
@@ -1930,20 +1941,24 @@ export class DaemonFactoryStore {
 
   pruneTerminalJobs(olderThanMs: number, dryRun = false, now = Date.now()): number {
     const cutoff = now - Math.max(0, olderThanMs);
+    const where = `
+      status IN ('Completed', 'DeadLetter', 'Cancelled')
+      AND updated_at < ?
+      AND id NOT IN (
+        SELECT d.depends_on_job_id
+        FROM factory_job_deps d
+        INNER JOIN factory_jobs child ON child.id = d.job_id
+        WHERE child.status = 'WaitingDeps'
+      )
+    `;
     if (dryRun) {
       const row = this.#db
-        .prepare(
-          "SELECT COUNT(*) as cnt FROM factory_jobs WHERE status IN ('Completed', 'DeadLetter', 'Cancelled') AND updated_at < ?",
-        )
+        .prepare(`SELECT COUNT(*) as cnt FROM factory_jobs WHERE ${where}`)
         .get(cutoff) as { cnt: number } | undefined;
       return Number(row?.cnt ?? 0);
     }
     return this.#transaction(() => {
-      const res = this.#db
-        .prepare(
-          "DELETE FROM factory_jobs WHERE status IN ('Completed', 'DeadLetter', 'Cancelled') AND updated_at < ?",
-        )
-        .run(cutoff);
+      const res = this.#db.prepare(`DELETE FROM factory_jobs WHERE ${where}`).run(cutoff);
       const deleted = Number(res.changes ?? 0);
       if (deleted > 0) {
         this.#db.exec("DELETE FROM factory_job_deps WHERE job_id NOT IN (SELECT id FROM factory_jobs)");
