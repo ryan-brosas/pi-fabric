@@ -4,6 +4,7 @@ import path from "node:path";
 import { isFabricThinking } from "../thinking.js";
 import { validateCron } from "./cron.js";
 import { resolveCanonicalPath, type DaemonFactoryStore } from "./factory-store.js";
+import { sanitizePipelineFields } from "./pipeline-validation.js";
 import type {
   DaemonFactoryActorDefinition,
   DaemonFactoryActorUpsertParams,
@@ -102,7 +103,7 @@ function sanitizePayloadObject(rawPayload: unknown, label: string): Record<strin
     if (STRIPPED_INTERNAL_KEYS.has(key)) continue;
     sanitized[key] = structuredClone(value);
   }
-  return sanitized;
+  return sanitizePipelineFields(sanitized);
 }
 
 function parseBreakerLimits(raw: unknown, label: string): DaemonFactoryBreakerLimits | undefined {
@@ -219,6 +220,7 @@ function parseScheduleEntry(
   const label = `schedules[${index}]`;
   const entry = asRecord(rawEntry, label);
   assertSafeSecuritySurface(entry, label);
+  sanitizePipelineFields(entry);
   const slug = readEntrySlug(entry, label);
   if (seenSlugs.has(slug)) {
     throw new Error(`Duplicate manifest schedule slug: ${slug}`);
@@ -332,6 +334,7 @@ function parseActorEntry(
   const label = `actors[${index}]`;
   const entry = asRecord(rawEntry, label);
   assertSafeSecuritySurface(entry, label);
+  sanitizePipelineFields(entry);
   const slug = readEntrySlug(entry, label);
   if (seenSlugs.has(slug)) {
     throw new Error(`Duplicate manifest actor slug: ${slug}`);
@@ -411,11 +414,12 @@ function parseFactoryManifest(rawText: string, repoRoot: string): ParsedManifest
 export function removeRepoManifestEntries(
   store: DaemonFactoryStore,
   repoRoot: string,
-  options: { onActorRemoved?: (actorId: string) => void } = {},
-): { schedulesRemoved: number; actorsRemoved: number } {
+  options: { onActorRemoved?: (actorId: string) => void; deleteRepo?: boolean } = {},
+): { schedulesRemoved: number; actorsRemoved: number; repoRemoved: boolean } {
   const prefix = repoHashPrefix(repoRoot);
   let schedulesRemoved = 0;
   let actorsRemoved = 0;
+  let repoRemoved = false;
   const removedActorIds: string[] = [];
   store.runInTransaction(() => {
     for (const sched of store.listSchedules()) {
@@ -430,11 +434,14 @@ export function removeRepoManifestEntries(
         removedActorIds.push(removed.id);
       }
     }
+    if (options.deleteRepo) {
+      repoRemoved = store.deleteRepo(repoRoot);
+    }
   });
   for (const id of removedActorIds) {
     options.onActorRemoved?.(id);
   }
-  return { schedulesRemoved, actorsRemoved };
+  return { schedulesRemoved, actorsRemoved, repoRemoved };
 }
 
 /**

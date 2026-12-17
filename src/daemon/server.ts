@@ -23,7 +23,6 @@ import {
 import type {
   AgentUsage,
   CodingPipelineAutoMergeConfig,
-  CodingPipelineAutoMergeInput,
   CodingPipelineSettlement,
   CodingPipelineVerifyInput,
 } from "../agents/types.js";
@@ -88,6 +87,11 @@ import {
   stageAtLeast,
   type CheckpointPatch,
 } from "./pipeline-checkpoint.js";
+import {
+  sanitizeAutoMergeInput,
+  sanitizePipelineFields,
+  sanitizeVerifyInput,
+} from "./pipeline-validation.js";
 import {
   SHARD_BASH_SANDBOX_FLAG,
   SHARD_DEFAULT_HASHLINE_FLAG,
@@ -354,120 +358,6 @@ const leaseToWorktreeMeta = (lease: WorktreeLease): DaemonConversationWorktreeMe
   ...(lease.ovnfsName ? { ovnfsName: lease.ovnfsName } : {}),
 });
 
-const isVerifySandboxMode = (value: unknown): value is VerifySandboxMode =>
-  value === "off" || value === "auto" || value === "bwrap" || value === "sandbox-exec";
-
-const isVerifyOraclePolicy = (value: unknown): value is VerifyOraclePolicy =>
-  typeof value === "boolean" || value === "existing" || value === "strict";
-
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every((item) => typeof item === "string");
-
-const sanitizeVerifyInput = (raw: unknown): CodingPipelineVerifyInput | undefined => {
-  if (raw === undefined) return undefined;
-  if (typeof raw === "boolean") return raw;
-  if (typeof raw === "string") {
-    if (!raw.trim()) throw new Error("verify command must be a non-empty string");
-    return raw;
-  }
-  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    if (obj.command !== undefined && (typeof obj.command !== "string" || !obj.command.trim())) {
-      throw new Error("verify.command must be a non-empty string");
-    }
-    if (
-      obj.maxFixRounds !== undefined &&
-      (typeof obj.maxFixRounds !== "number" || !Number.isFinite(obj.maxFixRounds))
-    ) {
-      throw new Error("verify.maxFixRounds must be a finite number");
-    }
-    if (obj.timeoutMs !== undefined && (typeof obj.timeoutMs !== "number" || !Number.isFinite(obj.timeoutMs))) {
-      throw new Error("verify.timeoutMs must be a finite number");
-    }
-    if (
-      obj.maxOutputChars !== undefined &&
-      (typeof obj.maxOutputChars !== "number" || !Number.isFinite(obj.maxOutputChars))
-    ) {
-      throw new Error("verify.maxOutputChars must be a finite number");
-    }
-    if (obj.sandbox !== undefined && !isVerifySandboxMode(obj.sandbox)) {
-      throw new Error(`Invalid verify.sandbox: ${String(obj.sandbox)}`);
-    }
-    if (obj.allowNetwork !== undefined && typeof obj.allowNetwork !== "boolean") {
-      throw new Error("verify.allowNetwork must be a boolean");
-    }
-    if (obj.envAllowlist !== undefined && !isStringArray(obj.envAllowlist)) {
-      throw new Error("verify.envAllowlist must be an array of strings");
-    }
-    if (obj.protectTests !== undefined && !isVerifyOraclePolicy(obj.protectTests)) {
-      throw new Error(`Invalid verify.protectTests: ${String(obj.protectTests)}`);
-    }
-    if (obj.protectedTestPatterns !== undefined && !isStringArray(obj.protectedTestPatterns)) {
-      throw new Error("verify.protectedTestPatterns must be an array of strings");
-    }
-    return {
-      ...(typeof obj.command === "string" ? { command: obj.command } : {}),
-      ...(typeof obj.maxFixRounds === "number" ? { maxFixRounds: obj.maxFixRounds } : {}),
-      ...(typeof obj.timeoutMs === "number" ? { timeoutMs: obj.timeoutMs } : {}),
-      ...(typeof obj.maxOutputChars === "number" ? { maxOutputChars: obj.maxOutputChars } : {}),
-      ...(obj.sandbox !== undefined ? { sandbox: obj.sandbox } : {}),
-      ...(typeof obj.allowNetwork === "boolean" ? { allowNetwork: obj.allowNetwork } : {}),
-      ...(obj.envAllowlist !== undefined ? { envAllowlist: obj.envAllowlist } : {}),
-      ...(obj.protectTests !== undefined ? { protectTests: obj.protectTests } : {}),
-      ...(obj.protectedTestPatterns !== undefined
-        ? { protectedTestPatterns: obj.protectedTestPatterns }
-        : {}),
-    };
-  }
-  throw new Error("Invalid verify configuration");
-};
-
-const AUTO_MERGE_BOOLEAN_FIELDS = [
-  "cleanup",
-  "deleteBranch",
-  "parkOnDirtyParent",
-  "verifyAfterMerge",
-  "autoRebase",
-] as const;
-
-const sanitizeAutoMergeInput = (raw: unknown): CodingPipelineAutoMergeInput | undefined => {
-  if (raw === undefined || typeof raw === "boolean") return raw;
-  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    if (
-      obj.strategy !== undefined &&
-      obj.strategy !== "ff-only" &&
-      obj.strategy !== "merge" &&
-      obj.strategy !== "squash"
-    ) {
-      throw new Error(`Invalid autoMerge strategy: ${String(obj.strategy)}`);
-    }
-    for (const field of AUTO_MERGE_BOOLEAN_FIELDS) {
-      if (obj[field] !== undefined && typeof obj[field] !== "boolean") {
-        throw new Error(`autoMerge.${field} must be a boolean`);
-      }
-    }
-    if (obj.commitMessage !== undefined && typeof obj.commitMessage !== "string") {
-      throw new Error("autoMerge.commitMessage must be a string");
-    }
-    return {
-      ...(obj.strategy !== undefined ? { strategy: obj.strategy } : {}),
-      ...(typeof obj.cleanup === "boolean" ? { cleanup: obj.cleanup } : {}),
-      ...(typeof obj.deleteBranch === "boolean" ? { deleteBranch: obj.deleteBranch } : {}),
-      ...(typeof obj.parkOnDirtyParent === "boolean" ? { parkOnDirtyParent: obj.parkOnDirtyParent } : {}),
-      ...(typeof obj.commitMessage === "string" ? { commitMessage: obj.commitMessage } : {}),
-      ...(typeof obj.verifyAfterMerge === "boolean" ? { verifyAfterMerge: obj.verifyAfterMerge } : {}),
-      ...(typeof obj.autoRebase === "boolean" ? { autoRebase: obj.autoRebase } : {}),
-    };
-  }
-  throw new Error("Invalid autoMerge configuration");
-};
-
-const validatePipelineFields = (record: Record<string, unknown>): void => {
-  if ("verify" in record) sanitizeVerifyInput(record.verify);
-  if ("autoMerge" in record) sanitizeAutoMergeInput(record.autoMerge);
-};
-
 const gitToplevel = (cwd: string): Promise<string | undefined> =>
   new Promise((resolve) => {
     execFileCb("git", ["rev-parse", "--show-toplevel"], { cwd }, (error, stdout) => {
@@ -513,17 +403,16 @@ const stripInternalHealerKeys = <T extends object>(obj: T): T => {
 const sanitizeExternalScheduleParams = (
   rawParams: DaemonFactoryScheduleUpsertParams,
 ): DaemonFactoryScheduleUpsertParams => {
-  validatePipelineFields(rawParams as unknown as Record<string, unknown>);
+  const cleanTop = sanitizePipelineFields(
+    stripInternalHealerKeys(rawParams) as unknown as Record<string, unknown>,
+  ) as unknown as DaemonFactoryScheduleUpsertParams;
   const payload = rawParams.payload;
   const cleanPayload =
     payload && typeof payload === "object" && !Array.isArray(payload)
-      ? stripInternalHealerKeys(payload)
+      ? sanitizePipelineFields(stripInternalHealerKeys(payload))
       : payload;
-  if (cleanPayload && typeof cleanPayload === "object" && !Array.isArray(cleanPayload)) {
-    validatePipelineFields(cleanPayload as Record<string, unknown>);
-  }
   return {
-    ...stripInternalHealerKeys(rawParams),
+    ...cleanTop,
     ...(cleanPayload !== undefined ? { payload: cleanPayload } : {}),
   };
 };
@@ -1259,6 +1148,7 @@ export class FabricDaemonServer {
   >();
   readonly #activeActorTurnByConv = new Map<string, { actorId: string; hopDepth: number }>();
   readonly #childActorHopByConv = new Map<string, { actorId: string; hopDepth: number }>();
+  readonly #repoOpChains = new Map<string, Promise<void>>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, factoryPins: 0, idleSince: 0 };
@@ -1822,7 +1712,7 @@ export class FabricDaemonServer {
         for (const repo of daemon.#factoryStore.listRepos()) {
           if (!repo.enabled) continue;
           try {
-            await daemon.#syncSingleFactoryRepo(repo.repoRoot);
+            await daemon.#syncWatchedRepoIfEnabled(repo.repoRoot);
           } catch (error) {
             process.stderr.write(
               `[pi-fabric] factory repo sync failed (${repo.repoRoot}): ${error instanceof Error ? error.message : String(error)}\n`,
@@ -2051,8 +1941,24 @@ export class FabricDaemonServer {
     };
   }
 
-  async #syncSingleFactoryRepo(repoRoot: string): Promise<DaemonFactoryRepoSyncResult> {
-    const resolvedRoot = path.resolve(repoRoot);
+  #withRepoLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+    const key = path.resolve(repoRoot);
+    const prev = this.#repoOpChains.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    this.#repoOpChains.set(key, chained);
+    return prev.then(fn).finally(() => {
+      release();
+      if (this.#repoOpChains.get(key) === chained) {
+        this.#repoOpChains.delete(key);
+      }
+    });
+  }
+
+  async #syncSingleFactoryRepoUnlocked(resolvedRoot: string): Promise<DaemonFactoryRepoSyncResult> {
     this.#projectPipelineCache.delete(resolvedRoot);
     this.#decisionSweeper.pinRoot(resolvedRoot);
     const removedActorIds: string[] = [];
@@ -2085,6 +1991,15 @@ export class FabricDaemonServer {
     return sync;
   }
 
+  #syncWatchedRepoIfEnabled(repoRoot: string): Promise<DaemonFactoryRepoSyncResult | undefined> {
+    const resolvedRoot = path.resolve(repoRoot);
+    return this.#withRepoLock(resolvedRoot, async () => {
+      const current = this.#factoryStore.getRepo(resolvedRoot);
+      if (!current || !current.enabled) return undefined;
+      return this.#syncSingleFactoryRepoUnlocked(current.repoRoot);
+    });
+  }
+
   async watchFactoryRepo(repoRootInput: string): Promise<{
     repo: DaemonFactoryRepoRecord;
     sync: DaemonFactoryRepoSyncResult;
@@ -2095,47 +2010,57 @@ export class FabricDaemonServer {
     if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
       throw new Error(`Watched repo root does not exist: ${resolvedRoot}`);
     }
-    this.#factoryStore.upsertRepo(resolvedRoot, { enabled: true });
-    const sync = await this.#syncSingleFactoryRepo(resolvedRoot);
-    const repo = this.#factoryStore.getRepo(resolvedRoot)!;
-    return { repo, sync };
+    return this.#withRepoLock(resolvedRoot, async () => {
+      this.#factoryStore.upsertRepo(resolvedRoot, { enabled: true });
+      const sync = await this.#syncSingleFactoryRepoUnlocked(resolvedRoot);
+      const repo = this.#factoryStore.getRepo(resolvedRoot);
+      if (!repo) {
+        throw new Error(`Watched repo was removed during sync: ${resolvedRoot}`);
+      }
+      return { repo, sync };
+    });
   }
 
   async unwatchFactoryRepo(repoRootInput: string): Promise<{ removed: boolean }> {
     const raw = String(repoRootInput ?? "").trim();
     if (!raw) throw new Error("factory.repos.unwatch requires repoRoot");
     const resolvedRoot = path.resolve(raw);
-    this.#projectPipelineCache.delete(resolvedRoot);
-    this.#decisionSweeper.unpinRoot(resolvedRoot);
-    const removedActorIds: string[] = [];
-    removeRepoManifestEntries(this.#factoryStore, resolvedRoot, {
-      onActorRemoved: (actorId) => {
-        removedActorIds.push(actorId);
-      },
+    return this.#withRepoLock(resolvedRoot, async () => {
+      this.#projectPipelineCache.delete(resolvedRoot);
+      this.#decisionSweeper.unpinRoot(resolvedRoot);
+      const removedActorIds: string[] = [];
+      const res = removeRepoManifestEntries(this.#factoryStore, resolvedRoot, {
+        deleteRepo: true,
+        onActorRemoved: (actorId) => {
+          removedActorIds.push(actorId);
+        },
+      });
+      if (removedActorIds.length > 0) {
+        await Promise.all(
+          removedActorIds.map((actorId) => this.deleteConversation(`actor:${actorId}`).catch(() => undefined)),
+        );
+      }
+      this.#factoryEngine.refreshExternalChanges();
+      return { removed: res.repoRemoved };
     });
-    if (removedActorIds.length > 0) {
-      await Promise.all(
-        removedActorIds.map((actorId) => this.deleteConversation(`actor:${actorId}`).catch(() => undefined)),
-      );
-    }
-    const removed = this.#factoryStore.deleteRepo(resolvedRoot);
-    this.#factoryEngine.refreshExternalChanges();
-    return { removed };
   }
 
   async syncFactoryRepos(repoRootInput?: string): Promise<DaemonFactoryRepoSyncResult[]> {
     if (typeof repoRootInput === "string" && repoRootInput.trim()) {
       const resolvedRoot = path.resolve(repoRootInput.trim());
-      const existing = this.#factoryStore.getRepo(resolvedRoot);
-      if (!existing) {
-        throw new Error(`Repo is not watched: ${resolvedRoot}`);
-      }
-      return [await this.#syncSingleFactoryRepo(resolvedRoot)];
+      return this.#withRepoLock(resolvedRoot, async () => {
+        const existing = this.#factoryStore.getRepo(resolvedRoot);
+        if (!existing) {
+          throw new Error(`Repo is not watched: ${resolvedRoot}`);
+        }
+        return [await this.#syncSingleFactoryRepoUnlocked(resolvedRoot)];
+      });
     }
     const results: DaemonFactoryRepoSyncResult[] = [];
     for (const repo of this.#factoryStore.listRepos()) {
       if (!repo.enabled) continue;
-      results.push(await this.#syncSingleFactoryRepo(repo.repoRoot));
+      const sync = await this.#syncWatchedRepoIfEnabled(repo.repoRoot);
+      if (sync) results.push(sync);
     }
     return results;
   }
@@ -2237,7 +2162,7 @@ export class FabricDaemonServer {
           }
         }
 
-        let created: DaemonConversationSummary;
+        let created: DaemonConversationSummary | undefined;
         try {
           const verifyCfg = normalizeVerifyConfig(sanitizedVerify, childCwd, cpDefaults);
           const autoCommit =
@@ -2322,6 +2247,9 @@ export class FabricDaemonServer {
           this.#childActorHopByConv.delete(childId);
           if (worktreeMeta) {
             await this.#worktrees.cleanup(childId, true).catch(() => undefined);
+          }
+          if (created && this.#indexDb.get(created.id)?.worktree) {
+            this.#indexDb.setWorktree(created.id, null);
           }
           throw error;
         }
@@ -5118,19 +5046,17 @@ export class FabricDaemonServer {
       callerConversationId,
       ...rawRest
     } = rawParams;
-    const params: DaemonFactoryEnqueueParams = stripInternalHealerKeys(rawRest);
-    validatePipelineFields(params as unknown as Record<string, unknown>);
+    const params = sanitizePipelineFields(
+      stripInternalHealerKeys(rawRest) as unknown as Record<string, unknown>,
+    ) as unknown as DaemonFactoryEnqueueParams;
     if (params.cwd) {
       const resolvedCwd = path.resolve(params.cwd);
       this.#decisionSweeper.trackRoot(resolvedCwd);
     }
     const basePayload =
       params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
-        ? stripInternalHealerKeys(params.payload)
+        ? sanitizePipelineFields(stripInternalHealerKeys(params.payload))
         : undefined;
-    if (basePayload) {
-      validatePipelineFields(basePayload);
-    }
     const { originActorId, hopDepth } = this.#resolveActorCallerContext({
       callerConversationId,
       callerActorId,
@@ -5156,15 +5082,25 @@ export class FabricDaemonServer {
     method: string,
     params: Record<string, unknown>,
   ): Promise<{ handled: true; result: unknown } | { handled: false }> {
-    const cwd = typeof params.cwd === "string" ? params.cwd : undefined;
+    const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+    const requireActorCwd = (): string | undefined => {
+      if (params.cwd !== undefined && cwd === undefined) {
+        throw new Error("factory.actors cwd must be a non-empty string");
+      }
+      return cwd;
+    };
     const explicitId = typeof params.id === "string" && params.id.trim() ? params.id.trim() : undefined;
     const explicitName = typeof params.name === "string" && params.name.trim() ? params.name.trim() : undefined;
-    const resolveActorTarget = (): DaemonFactoryActor | undefined =>
-      explicitId
-        ? this.#factoryEngine.getActor(explicitId, cwd)
-        : explicitName
-          ? this.#factoryStore.getActorByName(explicitName, cwd)
-          : undefined;
+    const resolveActorTarget = (): DaemonFactoryActor | undefined => {
+      const actorCwd = requireActorCwd();
+      if (explicitId) {
+        const actor = this.#factoryEngine.getActor(explicitId, actorCwd);
+        if (!actor) return undefined;
+        if (explicitName && actor.name !== explicitName) return undefined;
+        return actor;
+      }
+      return explicitName ? this.#factoryStore.getActorByName(explicitName, actorCwd) : undefined;
+    };
     switch (method) {
       case "factory.status":
         return { handled: true, result: this.#factoryEngine.status() };
@@ -5233,7 +5169,7 @@ export class FabricDaemonServer {
         return { handled: true, result: actor };
       }
       case "factory.actors.list":
-        return { handled: true, result: { actors: this.#factoryEngine.listActors(cwd) } };
+        return { handled: true, result: { actors: this.#factoryEngine.listActors(requireActorCwd()) } };
       case "factory.actors.get":
         return { handled: true, result: resolveActorTarget() ?? null };
       case "factory.actors.delete": {

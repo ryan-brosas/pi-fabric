@@ -385,6 +385,15 @@ export class DaemonFactoryHealer {
       ...(existing.decisionId ? { decisionId: existing.decisionId } : {}),
       lastAction,
     });
+    if (existing.decisionId && this.#options.cancelDecision) {
+      void this.#options
+        .cancelDecision({
+          cwd: existing.repoRoot,
+          id: existing.decisionId,
+          reason: `Target ${targetKey} resolved (${lastAction})`,
+        })
+        .catch(() => undefined);
+    }
     return true;
   }
 

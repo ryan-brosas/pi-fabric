@@ -56,8 +56,8 @@ export const resolveCanonicalPath = (
     current = parsed.root;
     queue = inputPath.slice(parsed.root.length).split(PATH_SEP_RE).filter(Boolean);
   } else {
-    const resolvedBase = path.resolve(options.baseDir ?? process.cwd());
-    current = resolveCanonicalPath(resolvedBase, { label: `${label} base`, maxSymlinks });
+    const rawBase = options.baseDir ?? process.cwd();
+    current = resolveCanonicalPath(rawBase, { label: `${label} base`, maxSymlinks });
     queue = inputPath.split(PATH_SEP_RE).filter(Boolean);
   }
   let symlinkHops = 0;
@@ -1923,10 +1923,9 @@ export class DaemonFactoryStore {
   getActor(idOrName: string, cwd?: string): DaemonFactoryActor | undefined {
     if (cwd) {
       const resolvedCwd = path.resolve(cwd);
-      const byCwdName = this.getActorByName(idOrName, resolvedCwd);
-      if (byCwdName) return byCwdName;
       const byId = this.getActorById(idOrName);
-      return byId && byId.cwd === resolvedCwd ? byId : undefined;
+      if (byId && byId.cwd === resolvedCwd) return byId;
+      return this.getActorByName(idOrName, resolvedCwd);
     }
     const byId = this.getActorById(idOrName);
     if (byId) return byId;

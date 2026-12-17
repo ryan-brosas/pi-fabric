@@ -2369,7 +2369,11 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(storeC.getHealState("worktree:job:race-1")?.status).toBe("resolved");
 
     releaseRaise();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(
+      async () => ((await decisionStoreC.list({ status: "cancelled" })).length === 1 ? true : undefined),
+      5_000,
+      "cancelled race decision",
+    );
     expect(storeC.getHealState("worktree:job:race-1")?.status).toBe("resolved");
     expect(storeC.getHealState("worktree:job:race-1")?.lastAction).toBe("Merged");
     expect(await decisionStoreC.list({ status: "open" })).toEqual([]);
@@ -2545,6 +2549,30 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     );
     expect(incEscalated.deterministicAttempts).toBe(1);
     expect(incEscalated.lastError).toContain("did not complete or park");
+    expect(incEscalated.decisionId).toBeTruthy();
+
+    // 18c-vi. Merging an already-escalated target resolves heal state and cancels its open decision.
+    healerC.handleEvent({
+      seq: 10,
+      id: "ev-post-escalate-merged",
+      topic: "factory.worktree.merged",
+      source: "server",
+      jobId: "inc-1",
+      conversationId: "job:inc-1",
+      cwd: rootC,
+      payload: {},
+      createdAt: Date.now(),
+    });
+    expect(storeC.getHealState("worktree:job:inc-1")?.status).toBe("resolved");
+    await waitFor(
+      async () => {
+        const cancelled = await decisionStoreC.list({ status: "cancelled" });
+        return cancelled.some((d) => d.id === incEscalated.decisionId) ? true : undefined;
+      },
+      5_000,
+      "post-escalation merged decision cancellation",
+    );
+    expect(await decisionStoreC.list({ status: "open" })).toEqual([]);
   });
 
   it("19. catches symlink-.. manifest escapes, matches symlinked repo roots, and matches ..foo child dirs", async () => {
@@ -2656,7 +2684,7 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     expect(actorInBByName.id).not.toBe(actorInBById.id);
     expect(store.getActorByName("reviewer", repoB)?.definition.instructions).toBe("B-manual");
     expect(store.getActor("reviewer", repoA)?.id).toBe(actorInA.id);
-    expect(store.getActor("reviewer", repoB)?.id).toBe(actorInBByName.id);
+    expect(store.getActor("reviewer", repoB)?.id).toBe(actorInBById.id);
     expect(store.getActor(actorInBById.id, repoA)?.id).toBe(actorInA.id);
     expect(store.getActor(actorInBById.id, repoC)).toBeUndefined();
     expect(() =>
@@ -2716,6 +2744,48 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
     const moveC = reconcileRepoManifest(store, repoC);
     expect(moveC.synced).toBe(true);
     expect(store.getActorByName("reviewer", subActorDir)?.id).toBe(initialRevC?.id);
+
+    // Malformed verify/autoMerge fields in .pi/factory.json schedules fail closed into lastError without deleting valid schedules.
+    fs.writeFileSync(
+      path.join(repoC, ".pi", "factory.json"),
+      JSON.stringify({
+        version: 1,
+        schedules: [
+          {
+            slug: "bad-automerge",
+            kind: "interval",
+            intervalMs: 60_000,
+            payload: { prompt: "hi", autoMerge: "false" },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const badAutoMergeSync = reconcileRepoManifest(store, repoC);
+    expect(badAutoMergeSync.synced).toBe(false);
+    expect(badAutoMergeSync.error).toMatch(/Invalid autoMerge configuration/i);
+    expect(store.listSchedules().some((s) => s.name === "keep-c")).toBe(true);
+
+    fs.writeFileSync(
+      path.join(repoC, ".pi", "factory.json"),
+      JSON.stringify({
+        version: 1,
+        schedules: [
+          {
+            slug: "bad-verify",
+            kind: "interval",
+            intervalMs: 60_000,
+            prompt: "hi",
+            verify: { maxFixRounds: "3" },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const badVerifySync = reconcileRepoManifest(store, repoC);
+    expect(badVerifySync.synced).toBe(false);
+    expect(badVerifySync.error).toMatch(/verify\.maxFixRounds must be a finite number/i);
+    expect(store.listSchedules().some((s) => s.name === "keep-c")).toBe(true);
 
     // 20b. Directory at .pi/factory.json fails closed as non-regular file and preserves existing manifest entries.
     fs.rmSync(path.join(repoC, ".pi", "factory.json"));
@@ -2816,8 +2886,28 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
       deleted: true,
     });
     expect((await h.client.call<{ id: string } | null>("factory.actors.get", { id: actorRpcBById.id, cwd: rpcRepoB }))?.id).toBe(
-      actorRpcBByName.id,
+      actorRpcBById.id,
     );
+    expect(
+      await h.client.call<{ id: string } | null>("factory.actors.get", {
+        id: actorRpcBById.id,
+        name: "reviewer",
+        cwd: rpcRepoB,
+      }),
+    ).toBeNull();
+    await expect(h.client.call("factory.actors.get", { id: actorRpcBById.id, cwd: "" })).rejects.toThrow(
+      /non-empty string/i,
+    );
+    const disabledRpcBById = await h.client.factoryActorSetEnabled(actorRpcBById.id, false, rpcRepoB);
+    expect(disabledRpcBById.actor.id).toBe(actorRpcBById.id);
+    expect(disabledRpcBById.actor.enabled).toBe(false);
+    expect((await h.client.factoryGetActor("reviewer", rpcRepoB))?.id).toBe(actorRpcBById.id);
+    expect(
+      (await h.client.call<{ id: string; enabled: boolean } | null>("factory.actors.get", {
+        name: "reviewer",
+        cwd: rpcRepoB,
+      }))?.enabled,
+    ).toBe(true);
     expect((await h.client.call<{ id: string } | null>("factory.actors.get", { name: "triage", cwd: rpcRepoB }))?.id).toBe(
       actorRpcBById.id,
     );
@@ -2848,6 +2938,48 @@ describe("FabricDaemonServer Wave 7 self-sustaining factory integration", () => 
         verify: { maxFixRounds: "3" as unknown as number },
       }),
     ).rejects.toThrow(/verify\.maxFixRounds must be a finite number/i);
+    await expect(
+      h.client.factoryUpsertSchedule({
+        name: "bad-schedule-automerge",
+        kind: "interval",
+        intervalMs: 60_000,
+        cwd: policyRepo,
+        payload: { prompt: "invalid", autoMerge: { cleanup: "false" } },
+      }),
+    ).rejects.toThrow(/autoMerge\.cleanup must be a boolean/i);
+    await expect(
+      h.client.factoryUpsertSchedule({
+        name: "bad-schedule-verify",
+        kind: "interval",
+        intervalMs: 60_000,
+        cwd: policyRepo,
+        payload: { prompt: "invalid", verify: { maxFixRounds: "3" } },
+      }),
+    ).rejects.toThrow(/verify\.maxFixRounds must be a finite number/i);
+
+    // Concurrent unwatch + sync on a watched manifest repo never resurrects the repo or leaves orphaned manifest entries.
+    const raceRepo = path.join(policyRoot, "race-unwatch-sync");
+    fs.mkdirSync(path.join(raceRepo, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(raceRepo, ".pi", "factory.json"),
+      JSON.stringify({
+        version: 1,
+        schedules: [{ slug: "race-sched", kind: "interval", intervalMs: 60_000, prompt: "hi", enabled: false }],
+        actors: [{ slug: "race-actor", name: "race-actor", definition: { instructions: "race" } }],
+      }),
+      "utf8",
+    );
+    await h.client.factoryReposWatch(raceRepo);
+    expect((await h.client.factoryListActors(raceRepo)).actors).toHaveLength(1);
+    const [unwatchRace] = await Promise.all([
+      h.client.factoryReposUnwatch(raceRepo),
+      h.client.factoryReposSync(),
+    ]);
+    expect(unwatchRace.removed).toBe(true);
+    const reposAfterRace = (await h.client.factoryReposList()).repos;
+    expect(reposAfterRace.some((r) => r.repoRoot === path.resolve(raceRepo))).toBe(false);
+    expect((await h.client.factoryListActors(raceRepo)).actors).toEqual([]);
+    expect((await h.client.factoryListSchedules()).schedules.some((s) => s.cwd === path.resolve(raceRepo))).toBe(false);
     expect(fs.existsSync(path.join(policyRepo, "tests", "added.test.ts"))).toBe(false);
 
     // Unresolvable exact model fails in #runFactoryPromptJob after worktree creation without leaking git worktree or branch.
