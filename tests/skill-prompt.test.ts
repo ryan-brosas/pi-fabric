@@ -1,6 +1,13 @@
-import { type Skill } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createExtensionRuntime, ExtensionRunner, type ExtensionAPI, type Skill } from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { resolveChildSkills, sessionSkills } from "../src/agents/child-skills.js";
+import { CapturedToolCatalog } from "../src/capture/catalog.js";
+import { normalizeFabricConfig } from "../src/config.js";
 import { restoreSkillsForFullCodePrompt } from "../src/core/skill-prompt.js";
+import { FabricState } from "../src/fabric-state.js";
 
 const makeSkill = (
   input: Pick<Skill, "name" | "description" | "filePath"> & Partial<Skill>,
@@ -313,5 +320,196 @@ describe("full code skill prompt", () => {
 
     expect(prompt.startsWith("Custom prompt\n\nThe following skills")).toBe(true);
     expect(prompt).toContain("<available_skills>");
+  });
+});
+
+// The skills.preload handler runs through Pi's own before_agent_start pipeline.
+describe("main skill preload handler", () => {
+  type Handler = (event: unknown, context: unknown) => unknown;
+  const roots: string[] = [];
+
+  beforeAll(() => import("../src/index.js"), 60_000);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const writeSkill = (name: string, body: string, root = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-main-skills-handler-"))): string => {
+    if (!roots.includes(root)) roots.push(root);
+    const file = path.join(root, "skills", name, "SKILL.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${name} skill\n---\n\n${body}\n`);
+    return file;
+  };
+
+  const extension = (name: string, handlers: Map<string, Handler[]>) => ({
+    path: name, resolvedPath: name, sourceInfo: {}, handlers,
+    tools: new Map(), messageRenderers: new Map(), commands: new Map(), flags: new Map(), shortcuts: new Map(),
+  });
+
+  const loadFabric = async (input: { preload: string[]; skillFiles: Record<string, string>; activeTools?: string[] }) => {
+    vi.spyOn(FabricState.prototype, "bootstrapped", "get").mockReturnValue(true);
+    vi.spyOn(FabricState.prototype, "cwd", "get").mockReturnValue(process.cwd());
+    vi.spyOn(FabricState.prototype, "config", "get").mockReturnValue(normalizeFabricConfig({ skills: { preload: input.preload } }));
+    vi.spyOn(CapturedToolCatalog.prototype, "list").mockReturnValue([]);
+    const handlers = new Map<string, Handler[]>();
+    const commands = [
+      { name: "fabric", source: "extension", sourceInfo: { path: "/ext/index.js" } },
+      ...Object.entries(input.skillFiles).map(([name, file]) => ({ name: `skill:${name}`, source: "skill", sourceInfo: { path: file } })),
+    ];
+    const getCommands = vi.fn(() => commands);
+    const pi = {
+      events: { emit: vi.fn(), on: vi.fn(() => () => {}) },
+      on: vi.fn((name: string, handler: Handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); }),
+      getActiveTools: vi.fn(() => input.activeTools ?? ["fabric_exec"]), getAllTools: vi.fn(() => []), getCommands,
+      registerCommand: vi.fn(), registerMessageRenderer: vi.fn(), registerTool: vi.fn(),
+      setActiveTools: vi.fn(), sendMessage: vi.fn(), appendEntry: vi.fn(), getThinkingLevel: vi.fn(() => "off"),
+    } as unknown as ExtensionAPI;
+    const { default: piFabric } = await import("../src/index.js");
+    await piFabric(pi);
+    return {
+      fabric: extension("pi-fabric", new Map([["before_agent_start", handlers.get("before_agent_start") ?? []]])),
+      commands,
+      getCommands,
+    };
+  };
+
+  const startRun = async (extensions: ReturnType<typeof extension>[], sessionManager: unknown = { getSessionId: () => "session-1" }) => {
+    const runner = new ExtensionRunner(extensions as never, createExtensionRuntime(), process.cwd(), sessionManager as never, {} as never);
+    const errors: string[] = [];
+    runner.onError((error) => { errors.push(error.error); });
+    const notify = vi.fn();
+    (runner as unknown as { uiContext: unknown }).uiContext = { notify };
+    (runner as unknown as { getModel: () => undefined }).getModel = () => undefined;
+    (runner as unknown as { getSignalFn: () => undefined }).getSignalFn = () => undefined;
+    let rendered = "";
+    const observer = extension("observer", new Map([["before_agent_start", [(event: unknown) => {
+      rendered = (event as { systemPrompt: string }).systemPrompt;
+    }]]]));
+    const result = await runner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "inspect" },
+      { cwd: "/work", selectedTools: ["fabric_exec"], skills: [] },
+    );
+    await new ExtensionRunner([observer] as never, createExtensionRuntime(), process.cwd(), {} as never, {} as never)
+      .emitBeforeAgentStart({ messageType: "user", prompt: "inspect" }, result.systemPromptOptions);
+    const options = result.systemPromptOptions as typeof result.systemPromptOptions & { sections: Record<string, string> };
+    return { options, rendered, errors, notify };
+  };
+
+  const childBlock = (commands: Parameters<typeof sessionSkills>[0], names: string[]): string =>
+    resolveChildSkills({ preload: names.map((name) => ({ name, required: true })), inherit: false }, sessionSkills(commands), () => {}).preload!;
+
+  it("puts the skills in their own prompt section and keeps the bytes for the session", async () => {
+    const file = writeSkill("routing", "ROUTING BODY: open the playbook first.");
+    const { fabric, commands } = await loadFabric({ preload: ["routing"], skillFiles: { routing: file } });
+    const expected = childBlock(commands, ["routing"]);
+    const first = await startRun([fabric]);
+    expect(first.errors).toEqual([]);
+    expect(first.options.forceSystemPrompt).toBeUndefined();
+    expect(first.options.sections.fabric_skills).toBe(expected);
+    expect(first.options.sections.fabric).toContain("fabric_exec");
+    expect(first.rendered).toContain(`<fabric_skills>\n${expected}\n</fabric_skills>`);
+    expect(occurrences(first.rendered, "ROUTING BODY")).toBe(1);
+    expect(first.notify).not.toHaveBeenCalled();
+
+    fs.writeFileSync(file, "EDITED BODY.\n");
+    const second = await startRun([fabric]);
+    expect(second.options.sections.fabric_skills).toBe(expected);
+  });
+
+  it("appends the block to a prompt an earlier handler forced", async () => {
+    const file = writeSkill("routing", "ROUTING BODY: open the playbook first.");
+    const { fabric, commands } = await loadFabric({ preload: ["routing"], skillFiles: { routing: file } });
+    const earlier = extension("earlier", new Map([["before_agent_start", [() => ({ systemPrompt: "Forced base prompt." })]]]));
+    const { options, rendered, errors } = await startRun([earlier, fabric]);
+    expect(errors).toEqual([]);
+    expect(options.sections.fabric_skills).toBeUndefined();
+    expect(rendered.startsWith("Forced base prompt.")).toBe(true);
+    expect(rendered.endsWith(`\n\n${childBlock(commands, ["routing"])}`)).toBe(true);
+    expect(occurrences(rendered, "ROUTING BODY")).toBe(1);
+  });
+
+  it("still preloads when fabric_exec is inactive", async () => {
+    const file = writeSkill("routing", "ROUTING BODY: open the playbook first.");
+    const { fabric, commands } = await loadFabric({ preload: ["routing"], skillFiles: { routing: file }, activeTools: ["read"] });
+    const { options, errors } = await startRun([fabric]);
+    expect(errors).toEqual([]);
+    expect(options.sections.fabric).toBeUndefined();
+    expect(options.sections.fabric_skills).toBe(childBlock(commands, ["routing"]));
+  });
+
+  it("tells the model and the user once when a listed skill is missing", async () => {
+    const file = writeSkill("routing", "ROUTING BODY: open the playbook first.");
+    const { fabric } = await loadFabric({ preload: ["routing", "gone"], skillFiles: { routing: file } });
+    const first = await startRun([fabric]);
+    expect(first.errors).toEqual([]);
+    expect(first.options.sections.fabric_skills).toContain("ROUTING BODY");
+    expect(first.options.sections.fabric_skills).toContain(
+      'Skill "gone" is listed in skills.preload and did not load: no skill with that name in this session. Tell the user before you start work.',
+    );
+    expect(first.notify).toHaveBeenCalledTimes(1);
+    expect(first.notify).toHaveBeenCalledWith(expect.stringContaining('"gone"'), "warning");
+    const second = await startRun([fabric]);
+    expect(second.options.sections.fabric_skills).toBe(first.options.sections.fabric_skills);
+    expect(second.notify).not.toHaveBeenCalled();
+  });
+
+  it("adds nothing and reads no commands when the list is empty", async () => {
+    const { fabric, getCommands } = await loadFabric({ preload: [], skillFiles: { routing: writeSkill("routing", "ROUTING BODY.") } });
+    const { options, rendered, errors } = await startRun([fabric]);
+    expect(errors).toEqual([]);
+    expect(options.sections.fabric_skills).toBeUndefined();
+    expect(rendered).not.toContain("ROUTING BODY");
+    expect(getCommands).not.toHaveBeenCalled();
+  });
+
+  it("reads the files again for a session with a new id", async () => {
+    const file = writeSkill("routing", "ROUTING BODY: open the playbook first.");
+    const { fabric } = await loadFabric({ preload: ["routing"], skillFiles: { routing: file } });
+    const first = await startRun([fabric]);
+    fs.writeFileSync(file, "EDITED BODY.\n");
+    const same = await startRun([fabric]);
+    expect(same.options.sections.fabric_skills).toBe(first.options.sections.fabric_skills);
+    const next = await startRun([fabric], { getSessionId: () => "session-2" });
+    expect(next.options.sections.fabric_skills).toContain("EDITED BODY.");
+    expect(next.options.sections.fabric_skills).not.toContain("ROUTING BODY");
+  });
+
+  it("applies a list change at the next agent start", async () => {
+    const routing = writeSkill("routing", "ROUTING BODY.");
+    const review = writeSkill("review", "REVIEW BODY.");
+    const { fabric } = await loadFabric({ preload: ["routing"], skillFiles: { routing, review } });
+    const first = await startRun([fabric]);
+    expect(first.options.sections.fabric_skills).not.toContain("REVIEW BODY.");
+    vi.spyOn(FabricState.prototype, "config", "get").mockReturnValue(normalizeFabricConfig({ skills: { preload: ["routing", "review"] } }));
+    const second = await startRun([fabric]);
+    expect(second.options.sections.fabric_skills).toContain("ROUTING BODY.");
+    expect(second.options.sections.fabric_skills).toContain("REVIEW BODY.");
+  });
+
+  it("reports a failure inside the handler and leaves the prompt alone", async () => {
+    const file = writeSkill("routing", "ROUTING BODY.");
+    const { fabric } = await loadFabric({ preload: ["routing"], skillFiles: { routing: file } });
+    const { options, rendered, errors, notify } = await startRun([fabric], {});
+    expect(errors).toEqual([]);
+    expect(options.sections.fabric_skills).toBeUndefined();
+    expect(rendered).not.toContain("ROUTING BODY");
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("skills.preload loaded nothing"), "warning");
+  });
+
+  it("adds nothing for an event without prompt options, as the daemon bridge sends", async () => {
+    const file = writeSkill("routing", "ROUTING BODY.");
+    const { fabric } = await loadFabric({ preload: ["routing"], skillFiles: { routing: file } });
+    const context = { hasUI: false, sessionManager: { getSessionId: () => "bridged" } };
+    const results: unknown[] = [];
+    for (const handler of fabric.handlers.get("before_agent_start") ?? []) {
+      try {
+        results.push(await handler({ type: "before_agent_start", prompt: "", systemPrompt: "base" }, context));
+      } catch {
+        // Other Fabric handlers need the prompt options.
+      }
+    }
+    expect(JSON.stringify(results)).not.toContain("ROUTING BODY");
   });
 });

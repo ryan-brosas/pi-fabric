@@ -2,6 +2,7 @@ import { execFile as execFileCb, fork, type ChildProcess } from "node:child_proc
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Models } from "@earendil-works/pi-ai";
@@ -63,6 +64,13 @@ import {
 } from "../verified/daemon.js";
 import { budgetAdmits } from "../verified/budget.js";
 import { DEFAULT_FABRIC_CONFIG, loadFabricConfigForScope, type FabricAgentConfig } from "../config.js";
+import {
+  assertKnownSkillPack,
+  sanitizeFactorySkillsInput,
+  type FabricMainSkillsConfig,
+  type FabricSkillPack,
+  type FabricSkillSelectionInput,
+} from "../core/main-skills-config.js";
 import { loadRunnerModules } from "../agents/runner-modules.js";
 import { preserveOvnfsBranch } from "../agents/ovnfs-worktree.js";
 import { removeWorktree } from "../agents/clone-first-worktree.js";
@@ -261,6 +269,14 @@ export interface DaemonServerOptions {
   desktopNotifications?: boolean;
   /** Override whether starting against a stateDir owned by a different build supersedes the older daemon via graceful IPC shutdown. */
   supersedeOlderBuild?: boolean;
+  /** Override named factory/daemon skill packs (`skills.packs` from global config when omitted). */
+  skillPacks?: Readonly<Record<string, FabricSkillPack>>;
+  /** Override default skills selection for factory jobs/actors that omit `skills`. */
+  factoryDefaultSkills?: FabricSkillSelectionInput;
+  /** Override skills selection for self-healer LLM repair jobs (`false` disables). */
+  factoryHealerSkills?: FabricSkillSelectionInput;
+  /** Override home directory scanned for `<homeDir>/.agents/skills`; pass `""` to disable in isolated tests. */
+  skillHomeDir?: string;
 }
 
 interface ShardHandle {
@@ -395,22 +411,55 @@ const INTERNAL_HEALER_PAYLOAD_KEYS = new Set([
 const stripInternalHealerKeys = <T extends object>(obj: T): T => {
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
-    if (!INTERNAL_HEALER_PAYLOAD_KEYS.has(key)) cleaned[key] = value;
+    if (!INTERNAL_HEALER_PAYLOAD_KEYS.has(key)) {
+      Object.defineProperty(cleaned, key, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
   }
   return cleaned as T;
 };
 
 const sanitizeExternalScheduleParams = (
   rawParams: DaemonFactoryScheduleUpsertParams,
+  knownSkillPacks?: ReadonlySet<string>,
 ): DaemonFactoryScheduleUpsertParams => {
-  const cleanTop = sanitizePipelineFields(
+  const strippedTop = sanitizePipelineFields(
     stripInternalHealerKeys(rawParams) as unknown as Record<string, unknown>,
-  ) as unknown as DaemonFactoryScheduleUpsertParams;
+  );
+  const hasTopSkills = Object.hasOwn(strippedTop, "skills") && strippedTop.skills !== undefined;
+  const topSkills = hasTopSkills ? sanitizeFactorySkillsInput(strippedTop.skills, "schedule.skills") : undefined;
+  delete strippedTop.skills;
+  const cleanTop = strippedTop as unknown as DaemonFactoryScheduleUpsertParams;
+
   const payload = rawParams.payload;
-  const cleanPayload =
+  let cleanPayload =
     payload && typeof payload === "object" && !Array.isArray(payload)
       ? sanitizePipelineFields(stripInternalHealerKeys(payload))
       : payload;
+
+  if (cleanPayload && typeof cleanPayload === "object" && !Array.isArray(cleanPayload)) {
+    const hasPayloadSkills = Object.hasOwn(cleanPayload, "skills") && cleanPayload.skills !== undefined;
+    const payloadSkills = hasPayloadSkills
+      ? sanitizeFactorySkillsInput(cleanPayload.skills, "schedule.payload.skills")
+      : undefined;
+    if (hasTopSkills && hasPayloadSkills) {
+      throw new Error("factory schedule cannot specify both skills and payload.skills");
+    }
+    if (hasTopSkills) {
+      cleanPayload = { ...cleanPayload, skills: topSkills };
+    } else if (hasPayloadSkills) {
+      cleanPayload = { ...cleanPayload, skills: payloadSkills };
+    }
+    assertKnownSkillPack(cleanPayload.skills, knownSkillPacks, "schedule.skills");
+  } else if (hasTopSkills) {
+    assertKnownSkillPack(topSkills, knownSkillPacks, "schedule.skills");
+    cleanPayload = { skills: topSkills };
+  }
+
   return {
     ...cleanTop,
     ...(cleanPayload !== undefined ? { payload: cleanPayload } : {}),
@@ -1136,6 +1185,16 @@ export class FabricDaemonServer {
   readonly #autoGcLogMaxBytes: number;
   readonly #autoReloadOnBuildChange: boolean;
   readonly #factoryDefaultModel: string | undefined;
+  readonly #skillPacks: Readonly<Record<string, FabricSkillPack>>;
+  readonly #knownSkillPackNames: ReadonlySet<string>;
+  readonly #factoryDefaultSkills: FabricSkillSelectionInput | undefined;
+  readonly #factoryHealerSkills: FabricSkillSelectionInput | undefined;
+  readonly #skillHomeDir: string;
+  #cachedDiscoveredSkillPaths: string[] | undefined;
+  readonly #actorSkillsCache = new Map<
+    string,
+    { systemPrompt?: string; childSkills: { catalog: string[]; noSkills?: boolean } } | undefined
+  >();
   readonly #buildWatchIntervalMs: number;
   readonly #buildWatchPaths: readonly string[] | undefined;
   readonly #reloadDrainTimeoutMs: number;
@@ -1168,6 +1227,7 @@ export class FabricDaemonServer {
     server: net.Server,
     options: DaemonServerOptions,
     factoryConfig?: FabricAgentConfig["factory"],
+    skillsConfig?: FabricMainSkillsConfig,
   ) {
     this.paths = paths;
     this.token = token;
@@ -1230,6 +1290,24 @@ export class FabricDaemonServer {
       parseNonNegInt(factoryDefaults.decisionSweepIntervalMs) ??
       30_000;
     this.#factoryDefaultModel = factoryConfig?.defaultModel?.trim() || undefined;
+    this.#skillPacks =
+      options.skillPacks !== undefined
+        ? { ...options.skillPacks }
+        : skillsConfig?.packs
+          ? { ...skillsConfig.packs }
+          : {};
+    this.#knownSkillPackNames = new Set(Object.keys(this.#skillPacks));
+    this.#factoryDefaultSkills =
+      options.factoryDefaultSkills !== undefined
+        ? sanitizeFactorySkillsInput(options.factoryDefaultSkills, "factoryDefaultSkills")
+        : factoryConfig?.defaultSkills;
+    this.#factoryHealerSkills =
+      options.factoryHealerSkills !== undefined
+        ? sanitizeFactorySkillsInput(options.factoryHealerSkills, "factoryHealerSkills")
+        : factoryConfig?.healerSkills;
+    assertKnownSkillPack(this.#factoryDefaultSkills, this.#knownSkillPackNames, "agents.factory.defaultSkills");
+    assertKnownSkillPack(this.#factoryHealerSkills, this.#knownSkillPackNames, "agents.factory.healerSkills");
+    this.#skillHomeDir = options.skillHomeDir !== undefined ? options.skillHomeDir : os.homedir();
     this.#autoReloadOnBuildChange =
       options.factoryAutoReloadOnBuildChange ??
       factoryConfig?.autoReloadOnBuildChange ??
@@ -1335,6 +1413,7 @@ export class FabricDaemonServer {
       runPromptJob: (job) => this.#runFactoryPromptJob(job),
       runActorTurn: (actor, job) => this.#runFactoryActorTurn(actor, job),
       deleteActorConversation: async (actorId) => {
+        this.#evictActorSkillsCache(actorId);
         await this.deleteConversation(`actor:${actorId}`);
       },
       onPinsChanged: (pins) => {
@@ -1480,6 +1559,7 @@ export class FabricDaemonServer {
       cleanupSupersededWorktree: async (conversationId) => {
         await this.cleanupConversationWorktree(conversationId, false);
       },
+      healerSkills: () => this.#factoryHealerSkills,
       emitEvent: (input) => this.#factoryEngine.emitExternalEvent(input),
     });
     this.#unsubscribeFactoryEvents = this.#factoryEngine.onFactoryEvent((event) => {
@@ -1592,15 +1672,23 @@ export class FabricDaemonServer {
 
       const token = randomBytes(24).toString("hex");
       const server = net.createServer();
-      const daemon = new FabricDaemonServer(
-        paths,
-        token,
-        indexDb,
-        factoryStore,
-        server,
-        options,
-        startupConfig?.agents.factory,
-      );
+      let daemon: FabricDaemonServer;
+      try {
+        daemon = new FabricDaemonServer(
+          paths,
+          token,
+          indexDb,
+          factoryStore,
+          server,
+          options,
+          startupConfig?.agents.factory,
+          startupConfig?.skills,
+        );
+      } catch (error) {
+        factoryStore.close();
+        indexDb.close();
+        throw error;
+      }
 
       try {
         // Preload global agents.runnerModules so custom runners are available
@@ -1968,7 +2056,18 @@ export class FabricDaemonServer {
       onActorRemoved: (actorId) => {
         removedActorIds.push(actorId);
       },
+      knownSkillPacks: this.#knownSkillPackNames,
     });
+    for (const actorId of removedActorIds) {
+      this.#evictActorSkillsCache(actorId);
+    }
+    if (sync.synced && !sync.skipped) {
+      for (const actor of this.#factoryStore.listActors()) {
+        if (actor.cwd === resolvedRoot || actor.cwd.startsWith(`${resolvedRoot}${path.sep}`)) {
+          this.#evictActorSkillsCache(actor.id);
+        }
+      }
+    }
     if (removedActorIds.length > 0) {
       await Promise.all(
         removedActorIds.map((actorId) => this.deleteConversation(`actor:${actorId}`).catch(() => undefined)),
@@ -2037,6 +2136,9 @@ export class FabricDaemonServer {
           removedActorIds.push(actorId);
         },
       });
+      for (const actorId of removedActorIds) {
+        this.#evictActorSkillsCache(actorId);
+      }
       if (removedActorIds.length > 0) {
         await Promise.all(
           removedActorIds.map((actorId) => this.deleteConversation(`actor:${actorId}`).catch(() => undefined)),
@@ -2181,7 +2283,7 @@ export class FabricDaemonServer {
               : undefined;
           const childWritePolicy = resolveChildWritePolicy(policyReq, parentMeta.writePolicy, childCwd);
           const spawnModel = await this.#resolveModelSelection(request);
-          const spawnSkills = this.#resolveSkillsLaunch(request.skills, requestedCwd);
+          const spawnSkills = await this.#resolveSkillsLaunch(request.skills, childCwd);
           const spawnPromptParts = [
             typeof request.systemPrompt === "string" ? request.systemPrompt.trim() : "",
             spawnSkills?.systemPrompt ?? "",
@@ -2301,10 +2403,15 @@ export class FabricDaemonServer {
       factoryDiffJob: async (id, options) => this.factoryDiffJob(id, options),
       factoryMergeJob: async (id, options) => this.factoryMergeJob(id, options),
       factoryUpsertSchedule: async (params) =>
-        this.#factoryEngine.upsertSchedule(sanitizeExternalScheduleParams(params)),
+        this.#factoryEngine.upsertSchedule(sanitizeExternalScheduleParams(params, this.#knownSkillPackNames)),
       factoryListSchedules: async () => this.#factoryEngine.listSchedules(),
       factoryDeleteSchedule: async (id) => ({ deleted: this.#factoryEngine.deleteSchedule(id) }),
-      factoryUpsertActor: async (params) => this.#factoryEngine.upsertActor(params),
+      factoryUpsertActor: async (params) => {
+        const sanitized = this.#sanitizeActorUpsertParams(params);
+        const actor = this.#factoryEngine.upsertActor(sanitized);
+        this.#evictActorSkillsCache(actor.id);
+        return actor;
+      },
       factoryListActors: async (cwd) => this.#factoryEngine.listActors(cwd),
       factoryDeleteActor: async (idOrName, cwd) => ({ deleted: await this.#factoryEngine.deleteActor(idOrName, cwd) }),
       factoryAskActor: async (idOrName, message, data, timeoutMs, cwd, originContext) => {
@@ -3609,7 +3716,8 @@ export class FabricDaemonServer {
         : job.attempts > 0 && selection.fallbackModels.length > 0
           ? selection.fallbackModels[Math.min(job.attempts, selection.fallbackModels.length) - 1]
           : undefined;
-      const skillsLaunch = this.#resolveSkillsLaunch(payload.skills, job.cwd);
+      const effectiveSkills = payload.skills !== undefined ? payload.skills : this.#factoryDefaultSkills;
+      const skillsLaunch = await this.#resolveSkillsLaunch(effectiveSkills, effectiveCwd);
       const systemPromptParts = [
         typeof payload.systemPrompt === "string" ? payload.systemPrompt.trim() : "",
         skillsLaunch?.systemPrompt ?? "",
@@ -3707,18 +3815,29 @@ export class FabricDaemonServer {
   ): Promise<{ conversationId?: string; result: unknown; costUsd?: number }> {
     const conversationId = `actor:${actor.id}`;
     const def = actor.definition;
+    const selection = await this.#resolveModelSelection(
+      { model: def.model, thinking: def.thinking },
+      this.#factoryDefaultModel,
+    );
+    const attemptModel = selection.model
+      ? pickAttemptModel(selection.model, selection.fallbackModels, job.attempts)
+      : undefined;
+    const effectiveSkills = def.skills !== undefined ? def.skills : this.#factoryDefaultSkills;
+    const skillsLaunch = await this.#resolveActorSkillsLaunch(actor, effectiveSkills);
+    const effectiveSystemPrompt = [def.instructions, skillsLaunch?.systemPrompt ?? ""].filter(Boolean).join("\n\n");
     const conversation = await this.createConversation({
       id: conversationId,
       kind: "actor",
       name: actor.name,
       cwd: actor.cwd,
       ...(actor.meshRoot ? { meshRoot: actor.meshRoot } : {}),
-      ...(def.model ? { model: def.model } : {}),
-      ...(def.thinking ? { thinking: def.thinking } : {}),
+      ...(attemptModel ? { model: attemptModel } : {}),
+      ...(selection.thinking ? { thinking: selection.thinking } : {}),
       ...(def.tools ? { tools: def.tools } : {}),
+      ...(skillsLaunch ? { childSkills: skillsLaunch.childSkills } : {}),
       ...(def.extensions !== undefined ? { piExtensionsEnabled: def.extensions } : {}),
       ...(def.maxTurns !== undefined ? { maxTurns: def.maxTurns } : {}),
-      systemPrompt: def.instructions,
+      systemPrompt: effectiveSystemPrompt,
       fullCodeMode: true,
       recursive: true,
       updateIfExists: true,
@@ -3810,17 +3929,86 @@ export class FabricDaemonServer {
     }
   }
 
-  /** Named skills -> preload prompt block and explicit child catalog (undefined when no `skills` option). */
-  #resolveSkillsLaunch(
+  #evictActorSkillsCache(actorId: string): void {
+    const prefix = `${actorId}:`;
+    for (const key of this.#actorSkillsCache.keys()) {
+      if (key.startsWith(prefix)) this.#actorSkillsCache.delete(key);
+    }
+  }
+
+  #sanitizeActorUpsertParams(params: DaemonFactoryActorUpsertParams): DaemonFactoryActorUpsertParams {
+    const def = params.definition;
+    if (!def || typeof def !== "object" || Array.isArray(def) || def.skills === undefined) {
+      return params;
+    }
+    const cleanSkills = sanitizeFactorySkillsInput(def.skills, "actor.definition.skills");
+    assertKnownSkillPack(cleanSkills, this.#knownSkillPackNames, "actor.definition.skills");
+    return {
+      ...params,
+      definition: {
+        ...def,
+        ...(cleanSkills !== undefined ? { skills: cleanSkills } : {}),
+      },
+    };
+  }
+
+  async #getDiscoveredSkillPaths(): Promise<readonly string[]> {
+    if (this.#cachedDiscoveredSkillPaths !== undefined) {
+      return this.#cachedDiscoveredSkillPaths;
+    }
+    try {
+      const res = await (await this.#ensureShard(0)).listResources();
+      this.#cachedDiscoveredSkillPaths = [...(res.skillPaths ?? [])];
+      return this.#cachedDiscoveredSkillPaths;
+    } catch {
+      return [];
+    }
+  }
+
+  /** Named selector -> preload prompt block and explicit child catalog (undefined when no `skills` option). */
+  async #resolveSkillsLaunch(
     skills: unknown,
     cwd: string,
-  ): { systemPrompt?: string; childSkills: { catalog: string[]; noSkills?: boolean } } | undefined {
-    const launch = resolveDaemonChildSkills({ skills, cwd, agentDir: this.paths.agentDir });
+  ): Promise<{ systemPrompt?: string; childSkills: { catalog: string[]; noSkills?: boolean } } | undefined> {
+    if (skills === undefined) return undefined;
+    const skillPaths = await this.#getDiscoveredSkillPaths();
+    const launch = resolveDaemonChildSkills({
+      skills,
+      packs: this.#skillPacks,
+      skillPaths,
+      cwd,
+      agentDir: this.paths.agentDir,
+      ...(this.#skillHomeDir ? { homeDir: this.#skillHomeDir } : {}),
+    });
     if (!launch) return undefined;
     return {
       ...(launch.preload ? { systemPrompt: launch.preload } : {}),
       childSkills: { catalog: [...launch.catalog], ...(launch.catalog.length === 0 ? { noSkills: true } : {}) },
     };
+  }
+
+  async #resolveActorSkillsLaunch(
+    actor: DaemonFactoryActor,
+    effectiveSkills: FabricSkillSelectionInput | undefined,
+  ): Promise<{ systemPrompt?: string; childSkills: { catalog: string[]; noSkills?: boolean } } | undefined> {
+    if (effectiveSkills === undefined) return undefined;
+    // Keyed without updatedAt because updateActorState/updateActorCursor mutate updated_at every turn.
+    const cacheKey = `${actor.id}:${actor.cwd}:${JSON.stringify(effectiveSkills)}`;
+    if (this.#actorSkillsCache.has(cacheKey)) {
+      const hit = this.#actorSkillsCache.get(cacheKey);
+      this.#actorSkillsCache.delete(cacheKey);
+      this.#actorSkillsCache.set(cacheKey, hit);
+      return hit;
+    }
+    const resolved = await this.#resolveSkillsLaunch(effectiveSkills, actor.cwd);
+    this.#evictActorSkillsCache(actor.id);
+    while (this.#actorSkillsCache.size >= 256) {
+      const oldest = this.#actorSkillsCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.#actorSkillsCache.delete(oldest);
+    }
+    this.#actorSkillsCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   #applyUpstreamDagHandoff(job: DaemonFactoryJob, text: string): string {
@@ -4262,6 +4450,7 @@ export class FabricDaemonServer {
   #handleShardExit(shardId: number, handle: ShardHandle, reason: string): void {
     if (this.#shards.get(shardId) !== handle) return;
     this.#shards.delete(shardId);
+    if (shardId === 0) this.#cachedDiscoveredSkillPaths = undefined;
     if (this.#closing) return;
 
     const failedIds = this.#indexDb.failActiveOnShard(shardId, reason);
@@ -5060,6 +5249,26 @@ export class FabricDaemonServer {
       params.payload && typeof params.payload === "object" && !Array.isArray(params.payload)
         ? sanitizePipelineFields(stripInternalHealerKeys(params.payload))
         : undefined;
+    const hasTopSkills = params.skills !== undefined;
+    const hasPayloadSkills =
+      basePayload !== undefined && Object.hasOwn(basePayload, "skills") && basePayload.skills !== undefined;
+    if (hasTopSkills && hasPayloadSkills) {
+      throw new Error("factory job cannot specify both skills and payload.skills");
+    }
+    if (hasTopSkills) {
+      const cleanSkills = sanitizeFactorySkillsInput(params.skills, "skills");
+      assertKnownSkillPack(cleanSkills, this.#knownSkillPackNames, "skills");
+      if (cleanSkills !== undefined) {
+        params.skills = cleanSkills;
+      }
+    }
+    if (hasPayloadSkills && basePayload) {
+      const cleanPayloadSkills = sanitizeFactorySkillsInput(basePayload.skills, "payload.skills");
+      assertKnownSkillPack(cleanPayloadSkills, this.#knownSkillPackNames, "payload.skills");
+      if (cleanPayloadSkills !== undefined) {
+        basePayload.skills = cleanPayloadSkills;
+      }
+    }
     const { originActorId, hopDepth } = this.#resolveActorCallerContext({
       callerConversationId,
       callerActorId,
@@ -5155,7 +5364,10 @@ export class FabricDaemonServer {
         return {
           handled: true,
           result: this.#factoryEngine.upsertSchedule(
-            sanitizeExternalScheduleParams(params as unknown as DaemonFactoryScheduleUpsertParams),
+            sanitizeExternalScheduleParams(
+              params as unknown as DaemonFactoryScheduleUpsertParams,
+              this.#knownSkillPackNames,
+            ),
           ),
         };
       case "factory.schedules.list":
@@ -5166,7 +5378,9 @@ export class FabricDaemonServer {
           result: { deleted: this.#factoryEngine.deleteSchedule(String(params.id ?? "")) },
         };
       case "factory.actors.upsert": {
-        const actor = this.#factoryEngine.upsertActor(params as unknown as DaemonFactoryActorUpsertParams);
+        const sanitized = this.#sanitizeActorUpsertParams(params as unknown as DaemonFactoryActorUpsertParams);
+        const actor = this.#factoryEngine.upsertActor(sanitized);
+        this.#evictActorSkillsCache(actor.id);
         const meshRoot = actor.meshRoot ?? path.join(actor.cwd, ".pi", "fabric", "mesh");
         this.#decisionSweeper.trackRoot(actor.cwd, meshRoot);
         return { handled: true, result: actor };
@@ -5423,6 +5637,8 @@ export class FabricDaemonServer {
     this.#factoryHealer.close();
     this.#decisionSweeper.close();
     this.#projectPipelineCache.clear();
+    this.#actorSkillsCache.clear();
+    this.#cachedDiscoveredSkillPaths = undefined;
     this.#childActorHopByConv.clear();
     this.#stepIdle({ type: "Shutdown" });
     this.#closedPromise = (async () => {

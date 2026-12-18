@@ -9,6 +9,12 @@ import path from "node:path";
 import { renameAtomic } from "./core/atomic-write.js";
 import { approvalActionOverridesValue, type FabricActionApprovalMode } from "./core/approval-overrides.js";
 import { foregroundConfigValue, type FabricForegroundConfig } from "./core/foreground-tools.js";
+import {
+  mainSkillsConfigValue,
+  sanitizeFactorySkillsInput,
+  type FabricMainSkillsConfig,
+  type FabricSkillSelectionInput,
+} from "./core/main-skills-config.js";
 import { quarantineDamagedFile } from "./core/damaged-file.js";
 import { normalizeModelAliases, type FabricModelAliases } from "./core/model-aliases.js";
 import { PI_CORE_TOOL_NAME_SET } from "./core/pi-tools.js";
@@ -365,6 +371,10 @@ interface FabricFactoryConfig {
   autoReloadOnBuildChange?: boolean;
   /** Model selector (provider/id or a models.aliases name) for factory jobs that omit model. */
   defaultModel?: string;
+  /** Default skills selection (or "@pack") for factory jobs and actors that omit skills. */
+  defaultSkills?: FabricSkillSelectionInput;
+  /** Skills selection (or "@pack") for self-healer LLM repair jobs (false disables). */
+  healerSkills?: FabricSkillSelectionInput;
   healerEnabled?: boolean;
   healerMaxDeterministicAttempts?: number;
   healerMaxLlmAttempts?: number;
@@ -670,6 +680,8 @@ export interface FabricConfig {
   capture: FabricToolCaptureConfig;
   /** Registered tools full code mode keeps declared beside fabric_exec. */
   foreground: FabricForegroundConfig;
+  /** Skills a root session loads in full (`preload`) and named factory skill packs (`packs`). */
+  skills: FabricMainSkillsConfig;
   ui: FabricUiConfig;
   compaction: FabricCompactionConfig;
   retention: FabricRetentionConfig;
@@ -925,6 +937,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
   },
   thinking: { bounds: {} },
   foreground: { tools: [], maxTools: 4 },
+  skills: { preload: [] },
   codePreview: defaultCodePreviewSettings(),
 };
 
@@ -965,11 +978,14 @@ const mergeObjects = (
 ): Record<string, unknown> => {
   const merged = { ...base };
   for (const [key, value] of Object.entries(override)) {
-    const baseValue = merged[key];
+    // Use own-property lookup and defineProperty so JSON `"__proto__"` stays an
+    // own data property and reaches fail-closed validators instead of mutating prototypes.
+    const baseValue = Object.hasOwn(merged, key) ? merged[key] : undefined;
+    let nextValue: unknown;
     // Routing documents replace atomically: never splice one provider's route/options
     // into another provider across trusted global/project layers or UI updates.
     if (key === "decisionProfiles") {
-      merged[key] = structuredClone(value);
+      nextValue = structuredClone(value);
     } else if (
       typeof baseValue === "object" &&
       baseValue !== null &&
@@ -978,13 +994,19 @@ const mergeObjects = (
       value !== null &&
       !Array.isArray(value)
     ) {
-      merged[key] = mergeObjects(
+      nextValue = mergeObjects(
         baseValue as Record<string, unknown>,
         value as Record<string, unknown>,
       );
     } else {
-      merged[key] = value;
+      nextValue = value;
     }
+    Object.defineProperty(merged, key, {
+      value: nextValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return merged;
 };
@@ -1739,8 +1761,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         const raw = objectValue(agents.factory);
         const defaults = DEFAULT_FABRIC_CONFIG.agents.factory!;
         const defaultModel = stringValue(raw.defaultModel)?.trim();
+        const defaultSkills = sanitizeFactorySkillsInput(raw.defaultSkills, "agents.factory.defaultSkills");
+        const healerSkills = sanitizeFactorySkillsInput(raw.healerSkills, "agents.factory.healerSkills");
         return {
           ...(defaultModel ? { defaultModel } : {}),
+          ...(defaultSkills !== undefined ? { defaultSkills } : {}),
+          ...(healerSkills !== undefined ? { healerSkills } : {}),
           maxConsecutiveFailures: boundedInteger(raw.maxConsecutiveFailures, defaults.maxConsecutiveFailures!, 0, 1_000),
           maxWindowSpendUsd: boundedFloat(raw.maxWindowSpendUsd, defaults.maxWindowSpendUsd!, 0, 100_000),
           spendWindowMs: boundedInteger(raw.spendWindowMs, defaults.spendWindowMs!, 60_000, 604_800_000),
@@ -2124,6 +2150,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
     },
     // Malformed entries fail config loading; semantic refusals report at runtime.
     foreground: foregroundConfigValue(input.foreground),
+    skills: mainSkillsConfigValue(input.skills),
     codePreview: normalizeCodePreviewSettings(input.codePreview),
   };
 };
@@ -2449,9 +2476,17 @@ export const saveFabricConfig = (
   nativeMcpServersValue(objectValue(merged.mcp).nativeServers);
   approvalActionOverridesValue(objectValue(merged.approvals).actions);
   foregroundConfigValue(merged.foreground);
+  mainSkillsConfigValue(merged.skills);
   if (scope === "global") {
     launchWrapperValue(objectValue(merged.agents).launchWrapper);
     runnerModulesValue(objectValue(merged.agents).runnerModules);
+    const factory = objectValue(objectValue(merged.agents).factory);
+    if (Object.hasOwn(factory, "defaultSkills")) {
+      sanitizeFactorySkillsInput(factory.defaultSkills, "agents.factory.defaultSkills");
+    }
+    if (Object.hasOwn(factory, "healerSkills")) {
+      sanitizeFactorySkillsInput(factory.healerSkills, "agents.factory.healerSkills");
+    }
   }
   // Never stamp down: preserve version markers written by newer builds.
   merged.configVersion = Math.max(

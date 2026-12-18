@@ -133,6 +133,13 @@ where absent values do not participate, and time spent inside a `humanWaitRefs` 
     "tools": [],
     "maxTools": 4
   },
+  "skills": {
+    "preload": [],
+    "packs": {
+      "builder": ["tdd", "typescript-best-practices"],
+      "reviewer": { "preload": ["code-review", "interrogate"], "inherit": false }
+    }
+  },
   "mcp": {
     "enabled": true,
     "disableOAuth": true,
@@ -499,6 +506,32 @@ Some extension tools only work as a direct model turn: a question to the human, 
 - Refusals are never silent. Fabric shows one warning per session (or logs it without a UI), and `/fabric status` lists the declared and refused foreground tools with each reason.
 - A foreground tool keeps its existing exposure contract: ordinary captured tools stay callable as `extensions.<name>`, while `exposure: "model-only"` tools remain direct-only. A direct model call runs Pi's `tool_call` hooks and Fabric's approval policy with the same ref (`extensions.<name>`), the same `capture.risks` class, and the same `approvals.actions` override as the program call.
 - The declared foreground set is part of the prompt-cache fence beside active tool names, and the [tool placement query](providers.md#tool-placement-query) reports these tools as `model` and lists them in `programCallable`.
+
+### Main skill preload and role packs
+
+`skills.preload` names skills that a root session loads in full before its first turn. Fabric puts each skill's text in the system prompt, so the model makes zero tool calls to get it.
+
+```json
+{
+  "skills": {
+    "preload": ["tdd"],
+    "packs": {
+      "builder": ["tdd", "typescript-best-practices"],
+      "reviewer": { "preload": ["code-review", "interrogate"], "inherit": false },
+      "healer": ["tdd"]
+    }
+  }
+}
+```
+
+- The default is `{ "preload": [] }`, which leaves root preloading off.
+- Each entry in `skills.preload` is a skill name. A name that holds a slash or a backslash is a path, and Fabric refuses it. The list holds at most 8 names.
+- `skills.packs` defines named role bundles for shared daemon jobs, schedules, `.pi/factory.json` actors, and the factory self-healer. Each pack accepts a skill entry array (defaulting `inherit: false`) or `{ preload, inherit? }` with up to 16 entries (`string` or `{ name, required? }`).
+- A trusted project's `skills.preload` replaces the global list. Repeat a global name in the project list to keep it. An empty project list turns root preload off for that project.
+- `agents.factory.defaultSkills` and `agents.factory.healerSkills` are **global-only** (`~/.pi/agent/fabric.json`): each accepts `"@<pack>"`, `false`, a skill entry list, or `{ pack?, preload?, inherit? }`. Unknown pack references fail closed.
+- Fabric shows one warning in interactive root sessions when preloaded root text is larger than 32,000 bytes. The text still loads in full.
+
+[Main skill preload and factory packs](skills.md#main-skill-preload) describes when Fabric reads the files, which sessions skip `skills.preload`, how daemon discovery resolves `.pi` and `.agents` skills, and what a missing skill does.
 
 A compatible exact-name core override is an additive extension of its existing `pi.<name>` slot. In effective full-code execution (including Schema enforce mode, which treats execution as full-code even when `fullCodeMode` is false), the current override schema contributes a bounded, schema-derived object overload without replacing Fabric's built-in positional, bare-string, shorthand, or alias forms. Fabric keeps each slot's established normalized result contract (`string` for read-like tools and `{ ok, output, details }` for bash/edit/write). The registry still validates the normalized arguments authoritatively; Fabric does not prove that an override schema is a superset of the built-in schema. Schema enforce mode still applies its host gate: read-like core refs remain available, while protected mutations and external effects are blocked or must use the schema transaction path. An override's `promptSnippet` and `promptGuidelines`, when present, are appended as guidance for the corresponding `pi.<name>` identity and are not advertised as a second extension tool. Registration, replacement, reload, and removal are observed on the next execution and prompt build; no generated declaration or prompt state is persisted. Generated overloads widen the known numeric fields (`offset`, `limit`, `timeout`, `context`) to `number | string`, matching built-in runtime normalization; an override with a stricter numeric schema still rejects the string form at registry validation, so read the error and retry. Each generated overload takes a single object argument; the built-in two-argument signature such as `pi.read(args, options?)` remains available from the base slot unchanged.
 

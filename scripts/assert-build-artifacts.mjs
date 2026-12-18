@@ -83,6 +83,7 @@ const lazy = [
   "agents/veda-cli.js",
   "agents/agent-files.js",
   "agents/child-skills.js",
+  "agents/main-skills.js",
   "agents/provider-bridge.js",
   "agents/runner-modules.js",
   "agents/model-pin-guard.js",

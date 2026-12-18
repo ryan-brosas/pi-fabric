@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { AgentWorktreeMergeResult } from "../agents/worktree-manager.js";
+import type { FabricSkillSelectionInput } from "../core/main-skills-config.js";
 import type { DecisionRecord } from "../decisions/store.js";
 import {
   decideDaemonFactoryHealer,
@@ -56,6 +57,7 @@ interface DaemonFactoryHealerOptions {
   cancelDecision?: (params: { cwd: string; id: string; reason: string }) => Promise<void>;
   resolveWorktreeBranch?: (conversationId: string) => string | undefined;
   cleanupSupersededWorktree?: (conversationId: string) => Promise<void>;
+  healerSkills?: FabricSkillSelectionInput | (() => FabricSkillSelectionInput | undefined);
   emitEvent: (input: Omit<FactoryEventInput, "source"> & { source?: string }) => DaemonFactoryEvent | undefined;
 }
 
@@ -105,6 +107,12 @@ function readBoolOption(value: boolean | (() => boolean)): boolean {
 function readNatOption(value: number | (() => number), fallback: number): number {
   const raw = typeof value === "function" ? value() : value;
   return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : fallback;
+}
+
+function readSkillsOption(
+  value: FabricSkillSelectionInput | (() => FabricSkillSelectionInput | undefined) | undefined,
+): FabricSkillSelectionInput | undefined {
+  return typeof value === "function" ? value() : value;
 }
 
 function isHealerPayload(payload: Record<string, unknown> | undefined): boolean {
@@ -578,6 +586,7 @@ export class DaemonFactoryHealer {
         case "EnqueueLlmHeal": {
           const nextLlmAttempts = llmAttempts + 1;
           const prompt = buildHealPrompt(ctx);
+          const healerSkills = readSkillsOption(this.#options.healerSkills);
           const baseBranch = ctx.conversationId
             ? this.#options.resolveWorktreeBranch?.(ctx.conversationId)?.trim()
             : undefined;
@@ -599,6 +608,7 @@ export class DaemonFactoryHealer {
               healTargetKey: ctx.targetKey,
               ...(ctx.conversationId ? { healTargetConversationId: ctx.conversationId } : {}),
               ...(baseRef ? { baseRef } : {}),
+              ...(healerSkills !== undefined ? { skills: healerSkills } : {}),
               worktree: true,
               autoCommit: true,
               autoMerge: true,

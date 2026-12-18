@@ -328,6 +328,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   const codePreviewSettings = defaultCodePreviewSettings();
   const decorateShell: FabricToolShellDecorator = withCodePreviewShell;
   let compatibilityWarningShown = false;
+  // Names this extension instance for the main skill preload. Pi builds a new
+  // instance on reload, so a reloaded session never reuses a block frozen before it.
+  const mainSkillsInstance = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   // Host scope issuance is read once here; its parser loads only when present (src/scope.ts).
   const scopeEnv = { json: process.env.PI_FABRIC_SCOPE, file: process.env.PI_FABRIC_SCOPE_FILE };
   const sealScope = async (): Promise<void> => {
@@ -1658,6 +1661,54 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         details: {},
       },
     };
+  });
+
+  // Main skill preload (skills.preload in fabric.json). It has its own handler
+  // because the guidance handler stops when fabric_exec is inactive, and its own
+  // section so Pi patches only that section after a reload. The module loads at
+  // the first agent start of a session that lists a skill.
+  let mainSkills: Promise<typeof import("./agents/main-skills.js")> | undefined;
+  pi.on("before_agent_start", async (event, context) => {
+    const names = (state.bootstrapped ? state.config : DEFAULT_FABRIC_CONFIG).skills.preload;
+    if (names.length === 0) return;
+    if (state.managedHostOptions || process.env.PI_FABRIC_PARENT_RUN || process.env.PI_FABRIC_ACTOR_ID) return;
+    // The shared daemon's Pi extension bridge sends this event without prompt
+    // options. A conversation hosted there is not a root Pi session, so it gets
+    // no preload.
+    const options: typeof event.systemPromptOptions | undefined = event.systemPromptOptions;
+    if (!options) return;
+    const warn = (message: string): void => {
+      if (context.hasUI) context.ui.notify(message, "warning");
+      else console.warn(`[pi-fabric] ${message}`);
+    };
+    let block: string | undefined;
+    try {
+      const { mainSkillsPreload } = await (mainSkills ??= import("./agents/main-skills.js"));
+      block = mainSkillsPreload({
+        // A new, resumed, or forked session has a new id.
+        sessionKey: `${mainSkillsInstance}:${context.sessionManager.getSessionId()}`,
+        names,
+        commands: () => pi.getCommands(),
+        env: process.env,
+        managedHost: Boolean(state.managedHostOptions),
+        warn,
+      });
+    } catch (error) {
+      // Fail before any prompt change: Pi keeps in-place option edits when a hook throws.
+      mainSkills = undefined;
+      try {
+        warn(`Fabric skills.preload loaded nothing: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        // No channel is left to report on.
+      }
+      return;
+    }
+    if (!block) return;
+    if (options.sections !== undefined && options.forceSystemPrompt === undefined) {
+      options.sections.fabric_skills = block;
+      return;
+    }
+    return { systemPrompt: `${event.systemPrompt}\n\n${block}` };
   });
 
   // Ambient skill prose that names hidden captured tools is not user intent,

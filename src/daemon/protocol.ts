@@ -13,6 +13,7 @@ import type {
   CodingPipelineSettlement,
   CodingPipelineVerifyInput,
 } from "../agents/types.js";
+import type { FabricSkillSelectionInput } from "../core/main-skills-config.js";
 import type { FabricScope } from "../protocol.js";
 import type { FabricThinking } from "../thinking.js";
 
@@ -332,7 +333,7 @@ export interface DaemonFactoryEnqueueParams {
   chainWorktree?: boolean;
   fallbackModels?: readonly string[];
   modelMatch?: "exact" | "fallback";
-  skills?: unknown;
+  skills?: FabricSkillSelectionInput;
 }
 
 export interface DaemonFactoryRetryParams {
@@ -409,6 +410,7 @@ export interface DaemonFactoryScheduleUpsertParams {
   runAt?: number;
   jobKind?: DaemonFactoryJobKind;
   payload: Record<string, unknown>;
+  skills?: FabricSkillSelectionInput;
   pool?: string;
   priority?: number;
   maxAttempts?: number;
@@ -421,6 +423,7 @@ export interface DaemonFactoryActorDefinition {
   instructions: string;
   model?: string;
   thinking?: FabricThinking;
+  skills?: FabricSkillSelectionInput;
   tools?: readonly string[];
   topics?: readonly string[];
   delivery?: "mailbox" | "steer" | "followUp" | "nextTurn";

@@ -1464,3 +1464,112 @@ describe("Wave 5 coding pipeline and shared daemon config", () => {
     expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.sharedDaemon?.bashSandbox).toBe("bwrap");
   });
 });
+
+describe("factory skill packs and global-only factory skill defaults", () => {
+  it("normalizes skills.packs and fails closed on unknown pack keys or paths", () => {
+    const cfg = normalizeFabricConfig({
+      skills: {
+        preload: ["zen-mode"],
+        packs: {
+          builder: ["tdd", { name: "no-comments", required: false }],
+          reviewer: { preload: ["code-review"], inherit: true },
+        },
+      },
+    });
+    expect(cfg.skills).toEqual({
+      preload: ["zen-mode"],
+      packs: {
+        builder: { preload: ["tdd", { name: "no-comments", required: false }], inherit: false },
+        reviewer: { preload: ["code-review"], inherit: true },
+      },
+    });
+    expect(() =>
+      normalizeFabricConfig({ skills: { packs: { bad: ["foo/bar"] } } }),
+    ).toThrow(/is a path/);
+    expect(() =>
+      normalizeFabricConfig({ skills: { packs: { ["__proto__"]: ["tdd"] } } }),
+    ).toThrow(/Invalid skill pack name/);
+    expect(() =>
+      normalizeFabricConfig({ skills: { packs: { bad: { preload: ["tdd"], extra: true } } } }),
+    ).toThrow(/Unknown key skills\.packs\.bad\.extra/);
+  });
+
+  it("strips agents.factory.defaultSkills and healerSkills from project config and rejects project saves", () => {
+    const root = temporaryDirectory();
+    const cwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        skills: { packs: { builder: ["tdd"], healer: ["debugging"] } },
+        agents: { factory: { defaultSkills: "@builder", healerSkills: false } },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({
+        agents: { factory: { defaultSkills: false, healerSkills: "@builder" } },
+      }),
+    );
+    const loaded = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(loaded.agents.factory?.defaultSkills).toBe("@builder");
+    expect(loaded.agents.factory?.healerSkills).toBe(false);
+
+    fs.rmSync(path.join(agentDir, "fabric.json"));
+    const noGlobal = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(noGlobal.agents.factory?.defaultSkills).toBeUndefined();
+    expect(noGlobal.agents.factory?.healerSkills).toBeUndefined();
+
+    expect(() =>
+      saveFabricConfig(
+        { cwd, agentDir, projectTrusted: true, scope: "project" },
+        { agents: { factory: { defaultSkills: "@builder" } } },
+      ),
+    ).toThrow("agents.factory can only be set in global Fabric configuration");
+
+    expect(() =>
+      saveFabricConfig(
+        { cwd, agentDir, projectTrusted: true, scope: "global" },
+        { agents: { factory: { healerSkills: "not-a-pack" } } },
+      ),
+    ).toThrow(/agents\.factory\.healerSkills/);
+
+    saveFabricConfig(
+      { cwd, agentDir, projectTrusted: true, scope: "global" },
+      { agents: { factory: { defaultSkills: "@builder", healerSkills: false } } },
+    );
+    const saved = loadFabricConfig({ cwd, agentDir, projectTrusted: true });
+    expect(saved.agents.factory?.defaultSkills).toBe("@builder");
+    expect(saved.agents.factory?.healerSkills).toBe(false);
+  });
+
+  it("fails closed when JSON __proto__ keys are overlaid via loadFabricConfig or saveFabricConfig", () => {
+    const root = temporaryDirectory();
+    const cwd = path.join(root, "project");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({ skills: { packs: { builder: ["tdd"] } } }),
+    );
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      '{"skills":{"packs":{"__proto__":["evil"]}}}',
+    );
+    expect(() => loadFabricConfig({ cwd, agentDir, projectTrusted: true })).toThrow(/Invalid skill pack name "__proto__"/);
+
+    fs.rmSync(path.join(cwd, ".pi", "fabric.json"));
+    const protoPartial = JSON.parse('{"skills":{"packs":{"__proto__":["evil"]}}}') as Record<string, unknown>;
+    expect(() =>
+      saveFabricConfig({ cwd, agentDir, projectTrusted: true, scope: "global" }, protoPartial),
+    ).toThrow(/Invalid skill pack name "__proto__"/);
+    expect(() =>
+      saveFabricConfig({ cwd, agentDir, projectTrusted: true, scope: "project" }, protoPartial),
+    ).toThrow(/Invalid skill pack name "__proto__"/);
+  });
+});

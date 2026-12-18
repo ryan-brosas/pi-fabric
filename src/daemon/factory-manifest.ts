@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { assertKnownSkillPack, sanitizeFactorySkillsInput } from "../core/main-skills-config.js";
 import { isFabricThinking } from "../thinking.js";
 import { validateCron } from "./cron.js";
 import { resolveCanonicalPath, type DaemonFactoryStore } from "./factory-store.js";
@@ -101,7 +102,20 @@ function sanitizePayloadObject(rawPayload: unknown, label: string): Record<strin
   const sanitized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(obj)) {
     if (STRIPPED_INTERNAL_KEYS.has(key)) continue;
-    sanitized[key] = structuredClone(value);
+    Object.defineProperty(sanitized, key, {
+      value: structuredClone(value),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (Object.hasOwn(sanitized, "skills")) {
+    const cleanSkills = sanitizeFactorySkillsInput(sanitized.skills, `${label}.payload.skills`);
+    if (cleanSkills !== undefined) {
+      sanitized.skills = cleanSkills;
+    } else {
+      delete sanitized.skills;
+    }
   }
   return sanitizePipelineFields(sanitized);
 }
@@ -189,6 +203,15 @@ function parseSchedulePayload(
           ...(typeof entry.message === "string" ? { message: entry.message } : {}),
         };
   const payload = sanitizePayloadObject(rawPayload, label);
+  if (entry.skills !== undefined) {
+    const topSkills = sanitizeFactorySkillsInput(entry.skills, `${label}.skills`);
+    if (payload.skills !== undefined) {
+      throw new Error(`${label} cannot specify both skills and payload.skills`);
+    }
+    if (topSkills !== undefined) {
+      payload.skills = topSkills;
+    }
+  }
   if (jobKind === "actor_turn") {
     if (typeof payload.actorId !== "string" || !payload.actorId.trim()) {
       throw new Error(`${label}.payload.actorId is required for actor_turn schedules`);
@@ -297,12 +320,14 @@ function parseActorDefinition(rawDef: unknown, label: string): DaemonFactoryActo
     throw new Error(`${label}.definition.thinking is invalid`);
   }
   const thinking = defRaw.thinking !== undefined && isFabricThinking(defRaw.thinking) ? defRaw.thinking : undefined;
+  const skills = sanitizeFactorySkillsInput(defRaw.skills, `${label}.definition.skills`);
   const limits = parseBreakerLimits(defRaw.limits, `${label}.definition`);
 
   return {
     instructions: defRaw.instructions,
     ...(typeof defRaw.model === "string" && defRaw.model.trim() ? { model: defRaw.model.trim() } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
+    ...(skills !== undefined ? { skills } : {}),
     ...(tools ? { tools } : {}),
     ...(topics ? { topics } : {}),
     ...(typeof defRaw.delivery === "string"
@@ -452,7 +477,7 @@ export function removeRepoManifestEntries(
 export function reconcileRepoManifest(
   store: DaemonFactoryStore,
   repoRoot: string,
-  options: { now?: number; onActorRemoved?: (actorId: string) => void } = {},
+  options: { now?: number; onActorRemoved?: (actorId: string) => void; knownSkillPacks?: ReadonlySet<string> } = {},
 ): DaemonFactoryRepoSyncResult {
   const resolvedRoot = path.resolve(repoRoot);
   const now = options.now ?? Date.now();
@@ -533,6 +558,12 @@ export function reconcileRepoManifest(
     }
     manifestHash = createHash("sha256").update(rawBytes).digest("hex");
     parsed = parseFactoryManifest(rawBytes.toString("utf8"), resolvedRoot);
+    for (const sched of parsed.schedules) {
+      assertKnownSkillPack(sched.payload.skills, options.knownSkillPacks, `schedule "${sched.name}".skills`);
+    }
+    for (const actor of parsed.actors) {
+      assertKnownSkillPack(actor.definition.skills, options.knownSkillPacks, `actor "${actor.name}".definition.skills`);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     store.upsertRepo(resolvedRoot, { lastError: message }, now);
