@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  childSkillsSelection,
   resolveChildSkills,
   type ChildSkillsLaunch,
   type ParentSkill,
 } from "../agents/child-skills.js";
+import { expandSkillSelection, type FabricSkillPack } from "../core/main-skills-config.js";
 import {
   aliasThinking,
   resolveAliasFailoverTargets,
@@ -94,8 +94,11 @@ const isDirectory = (target: string): boolean => {
   }
 };
 
-/** Skills found at one root: the root itself when it holds SKILL.md, else each child directory that does. */
+/** Skills found at one root: a direct SKILL.md path, a root holding SKILL.md, else each child directory that does. */
 const skillsAt = (root: string): ParentSkill[] => {
+  if (isFile(root) && path.basename(root) === "SKILL.md") {
+    return [{ name: path.basename(path.dirname(root)), filePath: root }];
+  }
   const direct = path.join(root, "SKILL.md");
   if (isFile(direct)) return [{ name: path.basename(root), filePath: direct }];
   if (!isDirectory(root)) return [];
@@ -115,26 +118,38 @@ const skillsAt = (root: string): ParentSkill[] => {
 
 export interface DaemonChildSkillsInput {
   skills: unknown;
+  packs?: Readonly<Record<string, FabricSkillPack>>;
   skillPaths?: readonly string[];
   cwd: string;
   agentDir?: string;
+  /** Optional home directory scanned for `<homeDir>/.agents/skills`; omit in isolated unit tests. */
+  homeDir?: string;
   warn?: (message: string) => void;
 }
 
 /**
- * Resolve a job's named `skills` against skills the daemon can see: explicit skill paths, then
- * `<cwd>/.pi/skills`, then `<agentDir>/skills`. The first skill of a name wins. Returns undefined
- * when no `skills` option was given; an unknown required skill throws before launch.
+ * Resolve a job's or actor's `skills` selector against Pi-native roots the daemon sees:
+ * `<cwd>/.pi/skills`, `<cwd>/.agents/skills`, `<agentDir>/skills`, `<homeDir>/.agents/skills`,
+ * and bridged extension `skillPaths`. The first skill of a name wins. Returns undefined when no
+ * `skills` option was given; an unknown pack or missing required skill throws before launch.
  */
 export const resolveDaemonChildSkills = (input: DaemonChildSkillsInput): ChildSkillsLaunch | undefined => {
-  const selection = childSkillsSelection(input.skills);
+  const selection = expandSkillSelection(input.skills, input.packs);
   if (!selection) return undefined;
-  const roots = [
-    ...(input.skillPaths ?? []).map((entry) => path.resolve(input.cwd, entry)),
+  const rawRoots = [
     path.join(input.cwd, ".pi", "skills"),
+    path.join(input.cwd, ".agents", "skills"),
     ...(input.agentDir ? [path.join(input.agentDir, "skills")] : []),
+    ...(input.homeDir ? [path.join(input.homeDir, ".agents", "skills")] : []),
+    ...(input.skillPaths ?? []).map((entry) => path.resolve(input.cwd, entry)),
   ];
+  const seenRoots = new Set<string>();
   const discovered: ParentSkill[] = [];
-  for (const root of roots) discovered.push(...skillsAt(root));
+  for (const root of rawRoots) {
+    const resolved = path.resolve(root);
+    if (seenRoots.has(resolved)) continue;
+    seenRoots.add(resolved);
+    discovered.push(...skillsAt(resolved));
+  }
   return resolveChildSkills(selection, discovered, input.warn ?? (() => undefined));
 };

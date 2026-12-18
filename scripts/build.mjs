@@ -132,6 +132,8 @@ const lazyEntryPoints = [
   "src/agents/agent-files.ts",
   // Child skills option; loaded when agents.run or agents.spawn first names skills.
   "src/agents/child-skills.ts",
+  // Main skill preload; loaded at the first agent start when skills.preload names a skill.
+  "src/agents/main-skills.ts",
   // Also loaded by the worker as a Pi extension (-e) for confined children.
   "src/agents/write-guard.ts",
   // Also loaded by the worker (-e) so extensions: false children keep

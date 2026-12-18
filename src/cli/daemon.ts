@@ -17,6 +17,7 @@ import {
   type DaemonFactoryScheduleKind,
 } from "../daemon/protocol.js";
 import type { AgentWorktreeDiffResult, AgentWorktreeMergeResult } from "../agents/worktree-manager.js";
+import { SKILL_PACK_NAME_RE, type FabricSkillSelectionInput } from "../core/main-skills-config.js";
 import { isFabricThinking, THINKING_LEVELS, type FabricThinking } from "../thinking.js";
 import { InteractiveHostClient } from "./host/client.js";
 import { type InteractiveHostStatusSnapshot } from "./host/protocol.js";
@@ -158,7 +159,9 @@ function daemonUsage(): string {
     "  --auto-rebase                 Rebase onto a moved base before merge (jobs enqueue --auto-merge, job-merge, worktree merge)",
     "  --no-auto-rebase              Disable rebase onto a moved base (jobs enqueue --auto-merge, job-merge, worktree merge)",
     "  --fallback-model <spec>       Fallback model on failover, repeatable (jobs enqueue)",
-    "  --skill <name>                Skill to preload, repeatable (jobs enqueue)",
+    "  --skill <name>                Skill to preload, repeatable (jobs enqueue, schedules upsert, actors upsert)",
+    "  --skill-pack <name>           Named skill pack to apply (jobs enqueue, schedules upsert, actors upsert)",
+    "  --no-inherit-skills           Do not inherit workspace/user skills beyond preloaded entries",
     "  --delete-branch               Delete worktree branch on merge --cleanup or worktree cleanup",
     "  --max-chars <n>               Max diff patch chars for job-diff or worktree diff",
     "  --commit-message <msg>        Commit message override for job-merge or worktree merge",
@@ -195,6 +198,8 @@ interface DaemonSubOptions {
   autoRebase?: boolean;
   fallbackModels: string[];
   skills: string[];
+  skillPack?: string;
+  noInheritSkills: boolean;
   pool?: string;
   cron?: string;
   every?: number;
@@ -297,6 +302,28 @@ function setEnabledOption(opts: DaemonSubOptions, enabled: boolean): void {
   opts.enabled = enabled;
 }
 
+const RESERVED_PACK_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function buildCliSkillsOption(opts: DaemonSubOptions): FabricSkillSelectionInput | undefined {
+  if (!opts.skillPack && opts.skills.length === 0 && !opts.noInheritSkills) {
+    return undefined;
+  }
+  if (opts.skillPack && opts.skills.length === 0 && !opts.noInheritSkills) {
+    return `@${opts.skillPack}`;
+  }
+  if (!opts.skillPack && opts.skills.length === 0 && opts.noInheritSkills) {
+    return false;
+  }
+  if (!opts.skillPack && opts.skills.length > 0 && !opts.noInheritSkills) {
+    return [...opts.skills];
+  }
+  return {
+    ...(opts.skillPack ? { pack: opts.skillPack } : {}),
+    ...(opts.skills.length > 0 ? { preload: [...opts.skills] } : {}),
+    ...(opts.noInheritSkills ? { inherit: false } : {}),
+  };
+}
+
 const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = {
   "--json": (opts) => { opts.json = true; },
   "--all": (opts) => { opts.all = true; },
@@ -321,6 +348,7 @@ const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = 
   "--auto-merge": (opts) => { opts.autoMerge = true; },
   "--auto-rebase": (opts) => { opts.autoRebase = true; },
   "--no-auto-rebase": (opts) => { opts.autoRebase = false; },
+  "--no-inherit-skills": (opts) => { opts.noInheritSkills = true; },
   "--follow": (opts) => { opts.follow = true; },
 };
 
@@ -351,7 +379,16 @@ const VALUE_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions, val: string) 
   "--skill": (opts, val) => {
     const skill = val.trim();
     if (!skill) throw new Error("--skill must be non-empty");
+    if (/[\\/]/.test(skill)) throw new Error("--skill must be a skill name, not a path");
     opts.skills.push(skill);
+  },
+  "--skill-pack": (opts, val) => {
+    const raw = val.trim();
+    const pack = raw.startsWith("@") ? raw.slice(1) : raw;
+    if (!SKILL_PACK_NAME_RE.test(pack) || RESERVED_PACK_KEYS.has(pack)) {
+      throw new Error(`Invalid --skill-pack value: ${JSON.stringify(val)}`);
+    }
+    opts.skillPack = pack;
   },
   "--parent-job-id": (opts, val) => {
     const id = val.trim();
@@ -462,6 +499,7 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
     dependsOn: [],
     fallbackModels: [],
     skills: [],
+    noInheritSkills: false,
     cascade: false,
     deleteBranch: false,
     topics: [],
@@ -676,13 +714,14 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
   const prompt = opts.positionalArgs.slice(1).join(" ").trim();
   if (!prompt) {
     process.stderr.write(
-      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--base-ref <ref>] [--base-job <jobId>] [--no-chain-worktree] [--worktree|--no-worktree] [--auto-merge [--auto-rebase|--no-auto-rebase]] [--model <m>] [--thinking <t>] [--fallback-model <m>]... [--skill <name>]... [--json]\n",
+      "Usage: pi-fabric daemon jobs enqueue <prompt> [--depends-on <id,...>] [--on-dep-failure <fail|block|skip>] [--parent-job-id <id>] [--pool <pool>] [--cwd <dir>] [--base-ref <ref>] [--base-job <jobId>] [--no-chain-worktree] [--worktree|--no-worktree] [--auto-merge [--auto-rebase|--no-auto-rebase]] [--model <m>] [--thinking <t>] [--fallback-model <m>]... [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills] [--json]\n",
     );
     return 2;
   }
   const client = await connectExistingOrFail(opts, pathOpts);
   if (!client) return 1;
   try {
+    const skills = buildCliSkillsOption(opts);
     const job = await client.factoryEnqueueJob({
       kind: "prompt",
       prompt,
@@ -701,7 +740,7 @@ async function runJobsEnqueue(opts: DaemonSubOptions, pathOpts: DaemonPathOpts):
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.thinking ? { thinking: opts.thinking } : {}),
       ...(opts.fallbackModels.length > 0 ? { fallbackModels: opts.fallbackModels } : {}),
-      ...(opts.skills.length > 0 ? { skills: opts.skills } : {}),
+      ...(skills !== undefined ? { skills } : {}),
     });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(job, null, 2)}\n`);
@@ -861,12 +900,13 @@ async function runSchedulesUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOp
   const id = opts.positionalArgs[1]?.trim();
   if (!id || opts.positionalArgs.length > 2) {
     process.stderr.write(
-      "Usage: pi-fabric daemon schedules upsert <id> (--cron <expr> | --every <ms> | --at <iso-or-ms>) (--prompt <text> | --task <text>) [--pool <p>] [--cwd <dir>] [--enabled|--disabled] [--json]\n",
+      "Usage: pi-fabric daemon schedules upsert <id> (--cron <expr> | --every <ms> | --at <iso-or-ms>) (--prompt <text> | --task <text>) [--pool <p>] [--cwd <dir>] [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills] [--enabled|--disabled] [--json]\n",
     );
     return 2;
   }
   const trigger = resolveScheduleTrigger(opts);
   const { jobKind, payload } = resolveSchedulePayload(opts);
+  const skills = buildCliSkillsOption(opts);
   const client = await connectExistingOrFail(opts, pathOpts);
   if (!client) return 1;
   try {
@@ -876,6 +916,7 @@ async function runSchedulesUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOp
       ...trigger,
       jobKind,
       payload,
+      ...(skills !== undefined ? { skills } : {}),
       ...(opts.pool ? { pool: opts.pool } : {}),
       cwd: opts.cwd ?? process.cwd(),
       ...(opts.enabled !== undefined ? { enabled: opts.enabled } : {}),
@@ -970,6 +1011,9 @@ async function runActorsGet(opts: DaemonSubOptions, pathOpts: DaemonPathOpts): P
       ];
       if (actor.definition.model) lines.push(`  Model:   ${actor.definition.model}`);
       if (actor.definition.thinking) lines.push(`  Think:   ${actor.definition.thinking}`);
+      if (actor.definition.skills !== undefined) {
+        lines.push(`  Skills:  ${JSON.stringify(actor.definition.skills)}`);
+      }
       if (actor.lastError) lines.push(`  Error:   ${actor.lastError}`);
       process.stdout.write(`${lines.join("\n")}\n`);
     }
@@ -983,7 +1027,7 @@ async function runActorsUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOpts)
   const name = opts.positionalArgs[1]?.trim();
   if (!name || opts.positionalArgs.length > 2) {
     process.stderr.write(
-      "Usage: pi-fabric daemon actors upsert <name> --system-prompt <p> [--cwd <dir>] [--model <m>] [--thinking <t>] [--topics <csv>] [--enabled|--disabled] [--json]\n",
+      "Usage: pi-fabric daemon actors upsert <name> --system-prompt <p> [--cwd <dir>] [--model <m>] [--thinking <t>] [--topics <csv>] [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills] [--enabled|--disabled] [--json]\n",
     );
     return 2;
   }
@@ -991,6 +1035,7 @@ async function runActorsUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOpts)
   if (!instructions) {
     throw new Error("actors upsert requires non-empty --system-prompt <text>");
   }
+  const skills = buildCliSkillsOption(opts);
   const client = await connectExistingOrFail(opts, pathOpts);
   if (!client) return 1;
   try {
@@ -998,6 +1043,7 @@ async function runActorsUpsert(opts: DaemonSubOptions, pathOpts: DaemonPathOpts)
       instructions,
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.thinking ? { thinking: opts.thinking } : {}),
+      ...(skills !== undefined ? { skills } : {}),
       ...(opts.topics.length > 0 ? { topics: opts.topics } : {}),
     };
     const actor = await client.factoryUpsertActor({

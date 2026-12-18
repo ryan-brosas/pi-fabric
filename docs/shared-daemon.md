@@ -145,6 +145,9 @@ pi-fabric daemon abort <id|--all>
 pi-fabric daemon logs [--lines 100]
 pi-fabric daemon gc [--older-than-days 30] [--prune-sessions] [--checkpoint-wal] [--rotate-log] [--prune-legacy-dirs]
 pi-fabric daemon repos [list|watch|unwatch|sync] [dir]
+pi-fabric daemon jobs enqueue <prompt> [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills]
+pi-fabric daemon schedules upsert <id> (--cron <expr> | --every <ms> | --at <ts>) (--prompt <text> | --task <text>) [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills]
+pi-fabric daemon actors upsert <name> --system-prompt <text> [--model <m>] [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills]
 pi-fabric daemon decisions [list] [--cwd <dir>|--all] [--status open]
 pi-fabric daemon reload          # drain and exit 75 for supervised restart
 pi-fabric daemon restart
@@ -155,7 +158,8 @@ pi-fabric daemon stop
 
 Configured under `agents.factory` in `~/.pi/agent/fabric.json`:
 
-- **Default job model (`defaultModel`)**: a `provider/id` or `models.aliases` name for factory jobs that omit `model`. An alias chain sets the first attempt's model, and each retry moves to the next target. Without it, such a job runs on the shard default model (Pi's `defaultProvider`/`defaultModel`, else the first catalog entry). Daemon spawns ignore it, and `modelMatch: "exact"` jobs still need an explicit model.
+- **Default job model (`defaultModel`)**: a `provider/id` or `models.aliases` name for factory jobs and persistent actors that omit `model`. An alias chain sets the first attempt's model, and each retry moves to the next target. Without it, such a job or actor runs on the shard default model (Pi's `defaultProvider`/`defaultModel`, else the first catalog entry). Daemon spawns ignore it, and `modelMatch: "exact"` jobs still need an explicit model.
+- **Role skill packs and defaults (`skills.packs`, `defaultSkills`, `healerSkills`)**: configure global role packs in `skills.packs` (defaulting `inherit: false` so workers receive focused preloaded skills without full user-catalog bloat), optional `agents.factory.defaultSkills`, and `agents.factory.healerSkills` for self-healer LLM repairs (`false` disables). Factory jobs, schedules (top-level `skills` or `.pi/factory.json`), persistent actors (`definition.skills`), and CLI commands (`--skill`, `--skill-pack`, `--no-inherit-skills`) resolve skills fail-closed from Pi-native `.pi` and `.agents` roots plus bridged extension `skillPaths`, using the worktree `cwd` for isolated jobs and caching resolved actor prompts across consecutive turns.
 - **Runtime hygiene (`DaemonIndexDb`, `DaemonFactoryStore`, `log-rotation.ts`)**: pool-fair claiming (`claimNextDueJobs`), per-repo circuit breaker isolation (`repo:<repoRoot>`), in-place size-capped `daemon.log` rotation (`autoGcLogMaxBytes`), bounded tail reads (`readLogTail`), aged terminal session pruning (`autoGcPruneTerminalSessions`, preserving `actor` rows and active conversations), SQLite WAL `TRUNCATE` checkpoints, and stale merge-trial cleanup across watched repos.
 - **Active decision sweeping (`DaemonDecisionSweeper`)**: sweeps `open` decision deadlines across pinned watched repos and recent roots (`decisionSweepIntervalMs`, default `30000` ms) to emit `factory.decision.expired` and `factory.decision.escalated`, aggregated via `daemon decisions --all` and `daemon widget`.
 - **Declarative `.pi/factory.json` manifests (`daemon repos`)**: watch git repos to reconcile repo-scoped schedules and actors fail-closed on startup or `daemon repos sync`, and load project `.pi/fabric.json` `agents.codingPipeline` defaults only for enabled watched repos.
