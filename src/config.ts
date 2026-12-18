@@ -363,6 +363,8 @@ interface FabricFactoryConfig {
   autoGcLogMaxBytes?: number;
   decisionSweepIntervalMs?: number;
   autoReloadOnBuildChange?: boolean;
+  /** Model selector (provider/id or a models.aliases name) for factory jobs that omit model. */
+  defaultModel?: string;
   healerEnabled?: boolean;
   healerMaxDeterministicAttempts?: number;
   healerMaxLlmAttempts?: number;
@@ -1736,7 +1738,9 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       factory: (() => {
         const raw = objectValue(agents.factory);
         const defaults = DEFAULT_FABRIC_CONFIG.agents.factory!;
+        const defaultModel = stringValue(raw.defaultModel)?.trim();
         return {
+          ...(defaultModel ? { defaultModel } : {}),
           maxConsecutiveFailures: boundedInteger(raw.maxConsecutiveFailures, defaults.maxConsecutiveFailures!, 0, 1_000),
           maxWindowSpendUsd: boundedFloat(raw.maxWindowSpendUsd, defaults.maxWindowSpendUsd!, 0, 100_000),
           spendWindowMs: boundedInteger(raw.spendWindowMs, defaults.spendWindowMs!, 60_000, 604_800_000),
