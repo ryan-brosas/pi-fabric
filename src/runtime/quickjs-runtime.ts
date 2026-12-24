@@ -1674,6 +1674,10 @@ export class QuickJsRuntime {
       args: Record<string, unknown>,
       promise: any,
     ): void => {
+      if (instance.exceeded()) {
+        stopForMemory();
+        return;
+      }
       const waitsForHuman = options.isHumanWaitHostCall?.(reference, args) === true;
       if (waitsForHuman) humanWait.enter();
       const call = runAbortable(hostAbortController.signal, () =>
@@ -1790,9 +1794,13 @@ export class QuickJsRuntime {
           typeof dumpedArgs === "object" && dumpedArgs !== null && !Array.isArray(dumpedArgs)
             ? (dumpedArgs as Record<string, unknown>)
             : {};
+        const promise = context.newPromise();
+        if (instance.exceeded()) {
+          stopForMemory();
+          throw new Error(memoryMessage);
+        }
         const seq = journal ? issued++ : -1;
         extendExecutionTimeout(reference, args);
-        const promise = context.newPromise();
         pendingHostPromises.add(promise);
         void promise.settled.then(() => pendingHostPromises.delete(promise));
         if (reference === "fabric.$timer") {
