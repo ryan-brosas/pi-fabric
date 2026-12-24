@@ -791,7 +791,7 @@ export class DaemonFactoryEngine {
         for (const event of triggered?.tripped ?? []) this.#emitBreakerTripped(event);
       }
       for (const requeued of this.#store.requeueDueRetries(now)) this.#emitJobEvent(requeued, "requeued");
-      const dag = this.#store.reconcileWaitingDeps(now);
+      const dag = this.#store.reconcileWaitingDepsIfChanged(now);
       for (const cascaded of dag.cascaded) {
         this.#settleWaiters(cascaded);
         this.#notifyJobSettled(cascaded);

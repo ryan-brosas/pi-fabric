@@ -640,6 +640,7 @@ const normalizePayload = (params: DaemonFactoryEnqueueParams): Record<string, un
  */
 export class DaemonFactoryStore {
   readonly #db: DatabaseSync;
+  #lastDagScan: { local: number; external: number; at: number } | undefined;
 
   private constructor(db: DatabaseSync) {
     this.#db = db;
@@ -1588,6 +1589,28 @@ export class DaemonFactoryStore {
       error: null,
       finishedAt: null,
     };
+  }
+
+  reconcileWaitingDepsIfChanged(now: number): DaemonFactoryDagResolution {
+    // SQLite's total_changes includes this connection's writes (even rollbacks),
+    // while data_version only changes for commits by other connections.
+    let stamp;
+    try {
+      stamp = this.#db.prepare(
+        "SELECT total_changes() AS local, data_version AS external FROM pragma_data_version",
+      ).get() as { local: number; external: number } | undefined;
+    } catch {
+      // A missing change signal must never suppress recovery.
+    }
+    const prior = this.#lastDagScan;
+    if (stamp && prior && now >= prior.at && now - prior.at < 60_000 &&
+        stamp.local === prior.local && stamp.external === prior.external) {
+      return { promoted: [], cascaded: [] };
+    }
+    const result = this.reconcileWaitingDeps(now);
+    // Remember the pre-scan stamp only after commit. A concurrent write costs one extra scan.
+    this.#lastDagScan = stamp && { ...stamp, at: now };
+    return result;
   }
 
   reconcileWaitingDeps(now = Date.now()): DaemonFactoryDagResolution {
