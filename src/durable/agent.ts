@@ -181,14 +181,21 @@ export class DurableAgent extends Agent {
         }
         // A detached program (background: true, or Ctrl+B) keeps running after
         // the call returns its handle, and this task then commits terminal. The
-        // fence guards only the call's own attempt, so once the call settles it
-        // retires: later marks are no-ops, never writes to the ended task.
-        let retired = false;
+        // fence guards only the call's own attempt: once runToolCall settles, no
+        // new memos start, any in-flight memos drain before the terminal commit,
+        // and any later fence call waits for that terminal commit before running
+        // (or rejects if the commit fails, since recovery may still rerun).
+        let settling = false;
+        let finishCommit!: (committed: boolean) => void;
+        const settled = new Promise<boolean>(resolve => { finishCommit = resolve; });
         const marks: Promise<unknown>[] = [];
         const mark = <T>(write: () => Promise<T>): Promise<T> => {
           const pending = write();
           marks.push(pending.catch(() => undefined));
           return pending;
+        };
+        const waitRetired = async (): Promise<void> => {
+          if (!await settled) throw new Error("Tool call ended before its durable result committed.");
         };
         const fence: ToolFence | undefined = fabricExec ? {
           toolCallId: call.id,
@@ -196,44 +203,58 @@ export class DurableAgent extends Agent {
             // A journal-aware Fabric skips accept when it resumes. Any other caller
             // would rerun recorded effects from the start.
             if (recorded !== undefined) throw new Error("This Fabric version cannot resume an interrupted fabric_exec from its journal. Nothing was rerun.");
-            if (!retired) await mark(() => runtime.memo("fabric.fence", true, ctx));
+            if (settling) return await waitRetired();
+            await mark(() => runtime.memo("fabric.fence", true, ctx));
           },
-          arm: async () => { if (!retired) await mark(() => runtime.memo("fabric.armed", true, ctx)); },
+          arm: async () => {
+            if (settling) return await waitRetired();
+            await mark(() => runtime.memo("fabric.armed", true, ctx));
+          },
           ...(journalPath ? { journal: {
             path: journalPath,
             ...(recorded !== undefined ? { digest: recorded } : {}),
             accept: async (digest: string) => {
               // The result is committed and its journal deleted, so nothing can
               // read this one. Its open handle keeps writing to the unlinked file.
-              if (retired) return await removeFabricJournal(journalPath);
+              if (settling) {
+                await waitRetired();
+                return await removeFabricJournal(journalPath);
+              }
               if (await mark(() => runtime.memo("fabric.journal", digest, ctx)) !== digest) throw new Error("fabric_exec already recorded a different journal");
             },
           } } : {}),
         } : undefined;
-        const outcome: { isError: boolean; result: AgentToolResult<any> } = !execute
-          ? { isError: true, result: { content: [{ type: "text" as const, text: "Tool execution interrupted; unsafe effect was not replayed." }], details: { interrupted: true } } }
-          // Every other tool runs outside any inherited fence.
-          : await toolFences().run(fence, () => runToolCall(call, {
-            tools: context.tools ?? [], assistantMessage: message, context, signal: runtime.signal,
-            ...(this.beforeToolCall ? { beforeToolCall: this.beforeToolCall } : {}), ...(this.afterToolCall ? { afterToolCall: this.afterToolCall } : {}),
-            onUpdate: async result => {
-              await this.transientEvent(change => runtime.commit(change, ctx), { type: "tool_execution_update", toolCallId: call.id, toolName: call.name, args: call.arguments, partialResult: result });
-            },
-          })).finally(async () => {
-            // Let a mark already in flight land before the terminal commit.
-            retired = true;
-            await Promise.all(marks);
-          });
-        const result: ToolResultMessage = { role: "toolResult", toolCallId: call.id, toolName: call.name,
-          content: outcome.result.content ?? [], details: outcome.result.details, isError: outcome.isError,
-          ...(outcome.result.usage ? { usage: outcome.result.usage } : {}), timestamp: Date.now() };
-        await runtime.commit(async tx => {
-          await this.event(tx, { type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result: outcome.result, isError: outcome.isError });
-          // Keep termination metadata in the child's durable outcome without changing the Pi message.
-          return { status: "terminal", outcome: { status: "completed", result: copy({ ...result, terminate: "terminate" in outcome.result && outcome.result.terminate === true }) as ToolResultMessage } };
-        }, ctx);
-        // The result is durable now, so the journal can never be read again.
-        if (journalPath) await removeFabricJournal(journalPath);
+        let committed = false;
+        try {
+          const outcome: { isError: boolean; result: AgentToolResult<any> } = !execute
+            ? { isError: true, result: { content: [{ type: "text" as const, text: "Tool execution interrupted; unsafe effect was not replayed." }], details: { interrupted: true } } }
+            // Every other tool runs outside any inherited fence.
+            : await toolFences().run(fence, () => runToolCall(call, {
+              tools: context.tools ?? [], assistantMessage: message, context, signal: runtime.signal,
+              ...(this.beforeToolCall ? { beforeToolCall: this.beforeToolCall } : {}), ...(this.afterToolCall ? { afterToolCall: this.afterToolCall } : {}),
+              onUpdate: async result => {
+                await this.transientEvent(change => runtime.commit(change, ctx), { type: "tool_execution_update", toolCallId: call.id, toolName: call.name, args: call.arguments, partialResult: result });
+              },
+            })).finally(async () => {
+              // Stop new memos and let a mark already in flight land before the terminal commit.
+              settling = true;
+              await Promise.all(marks);
+            });
+          const result: ToolResultMessage = { role: "toolResult", toolCallId: call.id, toolName: call.name,
+            content: outcome.result.content ?? [], details: outcome.result.details, isError: outcome.isError,
+            ...(outcome.result.usage ? { usage: outcome.result.usage } : {}), timestamp: Date.now() };
+          await runtime.commit(async tx => {
+            await this.event(tx, { type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result: outcome.result, isError: outcome.isError });
+            // Keep termination metadata in the child's durable outcome without changing the Pi message.
+            return { status: "terminal", outcome: { status: "completed", result: copy({ ...result, terminate: "terminate" in outcome.result && outcome.result.terminate === true }) as ToolResultMessage } };
+          }, ctx);
+          committed = true;
+          // The result is durable now, so the journal can never be read again.
+          if (journalPath) await removeFabricJournal(journalPath);
+        } finally {
+          settling = true;
+          finishCommit(committed);
+        }
       } },
       abort: async (task, runtime, ctx) => {
         const { call } = task.input;
