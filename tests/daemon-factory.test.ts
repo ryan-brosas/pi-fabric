@@ -547,6 +547,60 @@ describe("FabricDaemonServer + FabricDaemonClient factory integration", () => {
   });
 });
 
+describe("atomic schedule admission", () => {
+  it.each(["job insert", "schedule update"])("retries a failed %s across restart without losing or duplicating either occurrence", async failure => {
+    const dir = makeTempDir("pf-schedule-rollback-");
+    const file = path.join(dir, "factory.sqlite");
+    const calls: string[] = [];
+    let clock = 1_700_000_000_000;
+    const dueAt = clock + 100;
+    const run = async (first: boolean) => {
+      const store = await DaemonFactoryStore.open(file);
+      const db = new DatabaseSync(file);
+      const engine = new DaemonFactoryEngine({
+        store, stateDir: dir, disableTimers: true, now: () => clock,
+        async runPromptJob(job) { calls.push(job.idempotencyKey!); return { result: "done" }; },
+        async runActorTurn() { throw new Error("unexpected actor"); },
+      });
+      try {
+        engine.start();
+        if (first) {
+          for (const id of ["a", "b"]) {
+            engine.upsertSchedule({ id, name: id, kind: "once", runAt: dueAt, cwd: dir, payload: { prompt: id } });
+          }
+          const target = failure === "job insert"
+            ? "BEFORE INSERT ON factory_jobs WHEN NEW.trigger_source = 'schedule:a'"
+            : "BEFORE UPDATE ON factory_schedules WHEN NEW.id = 'a'";
+          db.exec(`CREATE TRIGGER fault ${target} BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
+        }
+        clock += 100;
+        await engine.stepOnce();
+        if (first) {
+          db.exec("DROP TRIGGER fault");
+          expect(store.getSchedule("a")).toMatchObject({ enabled: true, nextRunAt: dueAt });
+          expect(store.getSchedule("a")?.lastRunAt).toBeUndefined();
+          expect(store.listJobs().map(job => job.idempotencyKey)).toEqual([`sched:b:${dueAt}`]);
+          expect(calls).toEqual([`sched:b:${dueAt}`]);
+        } else {
+          await engine.stepOnce();
+          for (const id of ["a", "b"]) {
+            expect(store.getSchedule(id)).toMatchObject({ enabled: false, lastRunAt: dueAt });
+          }
+          expect(store.listJobs().map(job => job.status)).toEqual(["Completed", "Completed"]);
+          expect(calls).toEqual([`sched:b:${dueAt}`, `sched:a:${dueAt}`]);
+        }
+      } finally {
+        await engine.stop();
+        db.close();
+        store.close();
+      }
+    };
+    await run(true);
+    await run(false);
+    await run(false);
+  });
+});
+
 describe("DaemonFactoryStore + DaemonFactoryEngine circuit breakers", () => {
   it("migrates pre-Wave-2 factory.sqlite schemas idempotently while preserving existing rows", async () => {
     const dir = makeTempDir("pf-factory-migrate-");

@@ -775,34 +775,20 @@ export class DaemonFactoryEngine {
     try {
       const now = this.#now();
       const claimPaused = this.#options.isClaimPaused?.() === true;
-      const dueSchedules = claimPaused ? [] : this.#store.claimDueSchedules(now);
-      for (const { schedule, dueAt } of dueSchedules) {
-        const scopeKey = `schedule:${schedule.id}`;
-        const { repoRoot, repoScopeKey } = this.#resolveRepoScopeForCwd(schedule.cwd);
-        const scopePolicy = mergeBreakerPolicy(this.#globalPolicy, schedule.limits);
-        const triggered = this.#store.enqueueTriggeredJob(
-          {
-            kind: schedule.jobKind,
-            payload: schedule.payload,
-            pool: schedule.pool,
-            priority: schedule.priority,
-            maxAttempts: schedule.maxAttempts,
-            cwd: schedule.cwd,
-            repoRoot,
-            idempotencyKey: `sched:${schedule.id}:${dueAt}`,
-            triggerSource: scopeKey,
-          },
-          {
-            scopeKey,
-            ...(repoScopeKey ? { repoScopeKey, repoPolicy: this.#globalPolicy } : {}),
+      const dueSchedules = claimPaused ? [] : this.#store.dueScheduleOccurrences(now);
+      for (const occurrence of dueSchedules) {
+        let triggered;
+        try {
+          triggered = this.#store.enqueueDueSchedule(occurrence, now, schedule => ({
+            ...this.#resolveRepoScopeForCwd(schedule.cwd),
             globalPolicy: this.#globalPolicy,
-            scopePolicy,
-          },
-          now,
-        );
-        for (const event of triggered.tripped) {
-          this.#emitBreakerTripped(event);
+            scopePolicy: mergeBreakerPolicy(this.#globalPolicy, schedule.limits),
+          }));
+        } catch {
+          // The occurrence remains due. A bad schedule must not starve its siblings.
+          continue;
         }
+        for (const event of triggered?.tripped ?? []) this.#emitBreakerTripped(event);
       }
       for (const requeued of this.#store.requeueDueRetries(now)) this.#emitJobEvent(requeued, "requeued");
       const dag = this.#store.reconcileWaitingDeps(now);

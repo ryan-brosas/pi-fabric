@@ -147,6 +147,23 @@ export interface ResolvedFactoryBreakerPolicy {
   cooldownMs: number;
 }
 
+interface TriggerPolicies {
+  scopeKey: string;
+  repoScopeKey?: string;
+  globalPolicy: ResolvedFactoryBreakerPolicy;
+  repoPolicy?: ResolvedFactoryBreakerPolicy;
+  scopePolicy: ResolvedFactoryBreakerPolicy;
+}
+
+interface TriggerResult {
+  enqueued: boolean;
+  deduplicated?: boolean;
+  job?: DaemonFactoryJob;
+  tripped: BreakerTrippedEvent[];
+}
+
+type ScheduleOccurrence = { id: string; dueAt: number };
+
 interface BreakerTrippedEvent {
   scopeKey: string;
   reason: string;
@@ -1817,31 +1834,49 @@ export class DaemonFactoryStore {
     return Number(res.changes ?? 0) > 0;
   }
 
+  dueScheduleOccurrences(now: number): ScheduleOccurrence[] {
+    return this.#db.prepare(
+      "SELECT id, next_run_at AS dueAt FROM factory_schedules WHERE enabled = 1 AND next_run_at <= ?",
+    ).all(now) as unknown as ScheduleOccurrence[];
+  }
+
+  #advanceScheduleInTx(schedule: DaemonFactorySchedule, dueAt: number, now: number): void {
+    let nextRunAt: number | null = null;
+    if (schedule.kind === "cron" && schedule.cronExpr) {
+      nextRunAt = nextCronAt(schedule.cronExpr, Math.max(now, dueAt));
+    } else if (schedule.kind === "interval" && schedule.intervalMs) {
+      nextRunAt = now + schedule.intervalMs;
+    }
+    this.#db.prepare(
+      "UPDATE factory_schedules SET next_run_at = ?, last_run_at = ?, enabled = ?, updated_at = ? WHERE id = ?",
+    ).run(nextRunAt, dueAt, schedule.kind === "once" ? 0 : 1, now, schedule.id);
+  }
+
+  /** Standalone claims for external schedulers. Factory jobs use enqueueDueSchedule instead. */
   claimDueSchedules(now = Date.now()): Array<{ schedule: DaemonFactorySchedule; dueAt: number }> {
+    return this.#transaction(() => this.dueScheduleOccurrences(now).map(({ id, dueAt }) => {
+      this.#advanceScheduleInTx(this.getSchedule(id)!, dueAt, now);
+      return { schedule: this.getSchedule(id)!, dueAt };
+    }));
+  }
+
+  enqueueDueSchedule(
+    { id, dueAt }: ScheduleOccurrence,
+    now: number,
+    resolve: (schedule: DaemonFactorySchedule) => Omit<TriggerPolicies, "scopeKey"> & { repoRoot: string },
+  ): TriggerResult | undefined {
     return this.#transaction(() => {
-      const rows = this.#db
-        .prepare("SELECT * FROM factory_schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?")
-        .all(now) as unknown as ScheduleRow[];
-      const claimed: Array<{ schedule: DaemonFactorySchedule; dueAt: number }> = [];
-      const updateStmt = this.#db.prepare(
-        "UPDATE factory_schedules SET next_run_at = ?, last_run_at = ?, enabled = ?, updated_at = ? WHERE id = ?",
-      );
-      for (const row of rows) {
-        const dueAt = row.next_run_at!;
-        let nextRunAt: number | null = null;
-        let nextEnabled = row.enabled;
-        if (row.kind === "cron" && row.cron_expr) {
-          nextRunAt = nextCronAt(row.cron_expr, Math.max(now, dueAt));
-        } else if (row.kind === "interval" && row.interval_ms) {
-          nextRunAt = now + row.interval_ms;
-        } else if (row.kind === "once") {
-          nextRunAt = null;
-          nextEnabled = 0;
-        }
-        updateStmt.run(nextRunAt, dueAt, nextEnabled, now, row.id);
-        claimed.push({ schedule: this.getSchedule(row.id)!, dueAt });
-      }
-      return claimed;
+      const schedule = this.getSchedule(id);
+      if (!schedule?.enabled || schedule.nextRunAt !== dueAt || dueAt > now) return undefined;
+      const { repoRoot, ...policies } = resolve(schedule);
+      const scopeKey = `schedule:${id}`;
+      const result = this.#enqueueTriggeredJobInTx({
+        kind: schedule.jobKind, payload: schedule.payload, pool: schedule.pool, priority: schedule.priority,
+        maxAttempts: schedule.maxAttempts, cwd: schedule.cwd, repoRoot,
+        idempotencyKey: `sched:${id}:${dueAt}`, triggerSource: scopeKey,
+      }, { ...policies, scopeKey }, now);
+      this.#advanceScheduleInTx(schedule, dueAt, now);
+      return result;
     });
   }
 
@@ -2240,87 +2275,82 @@ export class DaemonFactoryStore {
 
   enqueueTriggeredJob(
     params: DaemonFactoryEnqueueParams & { triggerSource: string },
-    opts: {
-      scopeKey: string;
-      repoScopeKey?: string;
-      globalPolicy: ResolvedFactoryBreakerPolicy;
-      repoPolicy?: ResolvedFactoryBreakerPolicy;
-      scopePolicy: ResolvedFactoryBreakerPolicy;
-    },
+    opts: TriggerPolicies,
     now = Date.now(),
-  ): {
-    enqueued: boolean;
-    deduplicated?: boolean;
-    job?: DaemonFactoryJob;
-    tripped: BreakerTrippedEvent[];
-  } {
-    return this.#transaction(() => {
-      const idempotencyKey = params.idempotencyKey?.trim() || undefined;
-      if (idempotencyKey) {
-        const existing = this.#db
-          .prepare("SELECT * FROM factory_jobs WHERE idempotency_key = ?")
-          .get(idempotencyKey) as JobRow | undefined;
-        if (existing) {
-          return {
-            enqueued: false,
-            deduplicated: true,
-            job: rowToJob(existing),
-            tripped: [],
-          };
-        }
-      }
+  ): TriggerResult {
+    return this.#transaction(() => this.#enqueueTriggeredJobInTx(params, opts, now));
+  }
 
-      const scopesToCheck: Array<{ scopeKey: string; policy: ResolvedFactoryBreakerPolicy }> = [
-        { scopeKey: "global", policy: opts.globalPolicy },
-      ];
-      if (opts.repoScopeKey && opts.repoScopeKey !== "global") {
-        scopesToCheck.push({ scopeKey: opts.repoScopeKey, policy: opts.repoPolicy ?? opts.globalPolicy });
+  #enqueueTriggeredJobInTx(
+    params: DaemonFactoryEnqueueParams & { triggerSource: string },
+    opts: TriggerPolicies,
+    now: number,
+  ): TriggerResult {
+    const idempotencyKey = params.idempotencyKey?.trim() || undefined;
+    if (idempotencyKey) {
+      const existing = this.#db
+        .prepare("SELECT * FROM factory_jobs WHERE idempotency_key = ?")
+        .get(idempotencyKey) as JobRow | undefined;
+      if (existing) {
+        return {
+          enqueued: false,
+          deduplicated: true,
+          job: rowToJob(existing),
+          tripped: [],
+        };
       }
-      if (opts.scopeKey !== "global" && opts.scopeKey !== opts.repoScopeKey) {
-        scopesToCheck.push({ scopeKey: opts.scopeKey, policy: opts.scopePolicy });
-      }
+    }
 
-      const halfOpenProbes: Array<{
-        scopeKey: string;
-        cooldownMs: number;
-        step: VerifiedBreakerOutcome;
-      }> = [];
+    const scopesToCheck: Array<{ scopeKey: string; policy: ResolvedFactoryBreakerPolicy }> = [
+      { scopeKey: "global", policy: opts.globalPolicy },
+    ];
+    if (opts.repoScopeKey && opts.repoScopeKey !== "global") {
+      scopesToCheck.push({ scopeKey: opts.repoScopeKey, policy: opts.repoPolicy ?? opts.globalPolicy });
+    }
+    if (opts.scopeKey !== "global" && opts.scopeKey !== opts.repoScopeKey) {
+      scopesToCheck.push({ scopeKey: opts.scopeKey, policy: opts.scopePolicy });
+    }
 
-      for (const entry of scopesToCheck) {
-        const plan = this.#planTriggerBreaker(entry.scopeKey, entry.policy, now);
-        if (
-          plan.action === "TripSpendLimit" ||
-          plan.action === "TripFailureLimit" ||
-          plan.action === "TripRateLimit"
-        ) {
-          const event = this.#applyBreakerTrip(
-            entry.scopeKey,
-            plan.action,
-            plan.reason ?? "Circuit breaker tripped",
-            entry.policy.cooldownMs,
-            now,
-            plan.step,
-          );
-          return { enqueued: false, tripped: [event] };
-        }
-        if (plan.action === "DenyOpen") {
-          return { enqueued: false, tripped: [] };
-        }
-        if (plan.action === "AllowHalfOpenProbe") {
-          halfOpenProbes.push({
-            scopeKey: entry.scopeKey,
-            cooldownMs: entry.policy.cooldownMs,
-            step: plan.step,
-          });
-        }
-      }
+    const halfOpenProbes: Array<{
+      scopeKey: string;
+      cooldownMs: number;
+      step: VerifiedBreakerOutcome;
+    }> = [];
 
-      const job = this.#insertJobInTx(params, now, idempotencyKey);
-      for (const probe of halfOpenProbes) {
-        this.#applyHalfOpenProbe(probe.scopeKey, probe.cooldownMs, now, probe.step);
+    for (const entry of scopesToCheck) {
+      const plan = this.#planTriggerBreaker(entry.scopeKey, entry.policy, now);
+      if (
+        plan.action === "TripSpendLimit" ||
+        plan.action === "TripFailureLimit" ||
+        plan.action === "TripRateLimit"
+      ) {
+        const event = this.#applyBreakerTrip(
+          entry.scopeKey,
+          plan.action,
+          plan.reason ?? "Circuit breaker tripped",
+          entry.policy.cooldownMs,
+          now,
+          plan.step,
+        );
+        return { enqueued: false, tripped: [event] };
       }
-      return { enqueued: true, job, tripped: [] };
-    });
+      if (plan.action === "DenyOpen") {
+        return { enqueued: false, tripped: [] };
+      }
+      if (plan.action === "AllowHalfOpenProbe") {
+        halfOpenProbes.push({
+          scopeKey: entry.scopeKey,
+          cooldownMs: entry.policy.cooldownMs,
+          step: plan.step,
+        });
+      }
+    }
+
+    const job = this.#insertJobInTx(params, now, idempotencyKey);
+    for (const probe of halfOpenProbes) {
+      this.#applyHalfOpenProbe(probe.scopeKey, probe.cooldownMs, now, probe.step);
+    }
+    return { enqueued: true, job, tripped: [] };
   }
 
   isBreakerOpen(scopeKey: string, now = Date.now()): boolean {
