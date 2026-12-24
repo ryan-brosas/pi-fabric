@@ -182,7 +182,7 @@ describe("QuickJsRuntime", () => {
       expect(errorDump.terminationReason).toBe("runtime_error");
       expect(errorDump.error).toContain("QuickJS memory limit exceeded");
 
-      // Non-terminating serialization hooks must still honor timeouts and keep the runtime usable.
+      // Error and emitted serialization must classify timeouts and overruns after dumping completes.
       const infiniteDump = await runtime.execute(
         "return { toJSON() { while (true) {} } };",
         async () => undefined,
@@ -190,6 +190,43 @@ describe("QuickJsRuntime", () => {
       );
       expect(infiniteDump.terminationReason).toBe("timed_out");
       expect(infiniteDump.value).toBeUndefined();
+
+      const infiniteErrorDump = await runtime.execute(
+        "throw { get message() { while (true) {} } };",
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(infiniteErrorDump.terminationReason).toBe("timed_out");
+
+      const emittedOverrunOnThrow = await runtime.execute(
+        'const keep = []; (globalThis as any).__fabricEmitted.push({ toJSON() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "x"; } }); throw new Error("boom");',
+        async () => undefined,
+        small,
+      );
+      expect(emittedOverrunOnThrow.terminationReason).toBe("runtime_error");
+      expect(emittedOverrunOnThrow.error).toContain("QuickJS memory limit exceeded");
+      expect(emittedOverrunOnThrow.emitted).toEqual([]);
+
+      // Inherited Object.prototype.then getters triggered during host-result promise resolution
+      // must run inside runGuest so oversized headroom growth is refused and loops still time out.
+      const thenOverrun = await runtime.execute(
+        'let allocated = false; Object.defineProperty(Object.prototype, "then", { configurable: true, get() { try { (globalThis as any).big = new ArrayBuffer(48 * 1024 * 1024); allocated = true; } catch {} return undefined; } }); await tools.call({ ref: "fixture.ok", args: {} }); return allocated;',
+        async () => ({}),
+        small,
+      );
+      expect(thenOverrun.value).not.toBe(true);
+      expect(
+        thenOverrun.terminationReason === "completed" && thenOverrun.value === false
+          || (thenOverrun.terminationReason === "runtime_error" && thenOverrun.error?.includes("QuickJS memory limit exceeded")),
+      ).toBe(true);
+
+      const thenTimeout = await runtime.execute(
+        'Object.defineProperty(Object.prototype, "then", { configurable: true, get() { while (true) {} } }); await tools.call({ ref: "fixture.ok", args: {} }); return "done";',
+        async () => ({}),
+        { ...small, timeoutMs: 80 },
+      );
+      expect(thenTimeout.terminationReason).toBe("timed_out");
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,

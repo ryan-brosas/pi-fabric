@@ -1305,11 +1305,7 @@ export class QuickJsRuntime {
       ) {
         const id = `__fb_${nextBlobId++}`;
         opaqueBlobs.set(id, value);
-        const obj = context.newObject();
-        const idHandle = context.newString(id);
-        context.setProp(obj, OPAQUE_BLOB_KEY, idHandle);
-        idHandle.dispose();
-        return obj;
+        return jsonHandle(context, jsonObject, jsonParse, { [OPAQUE_BLOB_KEY]: id });
       }
       return jsonHandle(context, jsonObject, jsonParse, value);
     };
@@ -1366,7 +1362,17 @@ export class QuickJsRuntime {
       return value;
     };
     const emittedSnapshot = (): unknown[] => {
-      if (instance.exceeded()) return [];
+      if (
+        instance.exceeded() ||
+        cancelled ||
+        options.signal?.aborted === true ||
+        timedOut ||
+        interruptedByCpu ||
+        interruptedByDeadline ||
+        Date.now() > executionDeadlineAt
+      ) {
+        return [];
+      }
       try {
         const handle = context.getProp(context.global, "__fabricEmitted");
         try { const value = dumpGuest(handle, true); return Array.isArray(value) ? value : []; }
@@ -1498,28 +1504,63 @@ export class QuickJsRuntime {
         ...(fields.length > 0 ? { fields } : {}),
       };
     };
+    const resolveHostPromise = (promise: any, handle: any): void => {
+      if (instance.exceeded()) {
+        stopForMemory();
+        return;
+      }
+      try {
+        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+        instance.runGuest(() => promise.resolve(handle));
+      } finally {
+        if (!instance.exceeded()) handle.dispose();
+      }
+      if (instance.exceeded()) {
+        stopForMemory();
+      } else if (interruptedByCpu || interruptedByDeadline || Date.now() > executionDeadlineAt) {
+        expireDeadline();
+      }
+    };
     const deliverOutcome = (promise: any, outcome: FabricJournalOutcome): void => {
       if (outcome.ok) {
         const handle = outcome.json === undefined
           ? context.undefined
           : jsonHandle(context, jsonObject, jsonParse, JSON.parse(outcome.json));
-        promise.resolve(handle);
-        handle.dispose();
+        resolveHostPromise(promise, handle);
+        return;
+      }
+      if (instance.exceeded()) {
+        stopForMemory();
         return;
       }
       const errorHandle = context.newError(outcome.message);
-      if (outcome.bashExit) {
-        const metadata = jsonHandle(context, jsonObject, jsonParse, outcome.bashExit);
-        context.setProp(errorHandle, "__fabricBashExit", metadata);
-        metadata.dispose();
+      const metadata = outcome.bashExit ? jsonHandle(context, jsonObject, jsonParse, outcome.bashExit) : undefined;
+      if (instance.exceeded()) {
+        stopForMemory();
+        return;
       }
-      for (const [key, value] of outcome.fields ?? []) {
-        const field = context.newNumber(value);
-        context.setProp(errorHandle, key, field);
-        field.dispose();
+      try {
+        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+        instance.runGuest(() => {
+          if (metadata) context.setProp(errorHandle, "__fabricBashExit", metadata);
+          for (const [key, value] of outcome.fields ?? []) {
+            const field = context.newNumber(value);
+            try { context.setProp(errorHandle, key, field); }
+            finally { if (!instance.exceeded()) field.dispose(); }
+          }
+          promise.reject(errorHandle);
+        });
+      } finally {
+        if (!instance.exceeded()) {
+          metadata?.dispose();
+          errorHandle.dispose();
+        }
       }
-      promise.reject(errorHandle);
-      errorHandle.dispose();
+      if (instance.exceeded()) {
+        stopForMemory();
+      } else if (interruptedByCpu || interruptedByDeadline || Date.now() > executionDeadlineAt) {
+        expireDeadline();
+      }
     };
     // Record a result, hand it to the guest, and let the guest run to idle
     // before any other result arrives. A driver whose complete() returns a
@@ -1549,7 +1590,7 @@ export class QuickJsRuntime {
         logicalNow = at;
         cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         deliverOutcome(promise, result);
-        pumpJobs();
+        if (!closing && !instance.exceeded() && !timedOut && !cancelled) pumpJobs();
       };
       let saved: number | Promise<number>;
       try {
@@ -1626,18 +1667,25 @@ export class QuickJsRuntime {
           .catch(failJournal)
         : call
           .then((value) => {
+            if (instance.exceeded()) {
+              stopForMemory();
+              return;
+            }
             if (closing || promise.alive === false) return;
             cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
             const handle = toGuestValueHandle(reference, value);
-            promise.resolve(handle);
-            handle.dispose();
+            resolveHostPromise(promise, handle);
           })
           .catch((error) => {
+            if (instance.exceeded()) {
+              stopForMemory();
+              return;
+            }
             if (closing || promise.alive === false) return;
             deliverOutcome(promise, errorOutcome(reference, error));
           })
           .finally(() => {
-            if (!closing) pumpJobs();
+            if (!closing && !instance.exceeded() && !timedOut && !cancelled) pumpJobs();
           });
       hostTasks.add(task);
       void task.finally(() => hostTasks.delete(task));
@@ -1677,7 +1725,7 @@ export class QuickJsRuntime {
         logicalNow = delivery.at;
         cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         deliverOutcome(call.promise, delivery.outcome);
-        pumpJobs();
+        if (!closing && !instance.exceeded() && !timedOut && !cancelled) pumpJobs();
       }
       if (cancelled || timedOut || closing) return undefined;
       const waiting = [...held.entries()].sort(([left], [right]) => left - right);
@@ -1848,26 +1896,43 @@ export class QuickJsRuntime {
       cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
       const evaluation = instance.runGuest(() => context.evalCode(wrappedCode, "pi-fabric-guest.js"));
       pumpJobs();
-      if (evaluation.error) {
-        const deadlineExceeded = interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
-        if (deadlineExceeded) timedOut = true;
-        const error = options.signal?.aborted
-          ? "Execution cancelled"
-          : deadlineExceeded
-            ? timeoutMessage()
-            : guestFailure(remapGuestErrorText(formatValue(dumpGuestError(evaluation.error)), guestStackMap, guestLineCount));
-        if (!instance.exceeded()) evaluation.error.dispose();
+      const finishGuestFailure = (errorHandle: any, includeEmitted: boolean): FabricSandboxResult => {
+        let rawError: unknown;
+        const preExceeded = instance.exceeded();
+        const preAborted = cancelled || options.signal?.aborted === true;
+        const preDeadline = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
+        if (!preExceeded && !preAborted && !preDeadline) {
+          rawError = dumpGuestError(errorHandle);
+        }
+        if (!instance.exceeded()) errorHandle.dispose();
+        const emitted = includeEmitted ? emittedSnapshot() : [];
+        const finalAborted = cancelled || options.signal?.aborted === true;
+        const finalDeadline = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
+        if (finalDeadline) timedOut = true;
+        const error = instance.exceeded()
+          ? memoryMessage
+          : finalAborted
+            ? "Execution cancelled"
+            : finalDeadline
+              ? timeoutMessage()
+              : remapGuestErrorText(formatValue(rawError), guestStackMap, guestLineCount);
         abortHostCalls(error);
         return {
           value: undefined,
           logs,
-          terminationReason: options.signal?.aborted
-            ? "aborted"
-            : deadlineExceeded
-              ? "timed_out"
-              : "runtime_error",
+          ...(includeEmitted ? { emitted: instance.exceeded() ? [] : emitted } : {}),
+          terminationReason: instance.exceeded()
+            ? "runtime_error"
+            : finalAborted
+              ? "aborted"
+              : finalDeadline
+                ? "timed_out"
+                : "runtime_error",
           error,
         };
+      };
+      if (evaluation.error) {
+        return finishGuestFailure(evaluation.error, false);
       }
 
       activePromiseHandle = evaluation.value;
@@ -1909,38 +1974,35 @@ export class QuickJsRuntime {
       activePromiseHandle = undefined;
       const stopped = stopReport ?? journalFailure;
       if (stopped !== undefined) {
-        if (resolution.error) resolution.error.dispose();
-        else resolution.value.dispose();
+        if (!instance.exceeded()) {
+          if (resolution.error) resolution.error.dispose();
+          else resolution.value.dispose();
+        }
+        const emitted = emittedSnapshot();
+        const finalDeadline = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
+        if (finalDeadline) timedOut = true;
         return {
           value: undefined,
           logs,
-          emitted: emittedSnapshot(),
-          terminationReason: "runtime_error",
-          error: stopped,
+          emitted: instance.exceeded() ? [] : emitted,
+          terminationReason: instance.exceeded()
+            ? "runtime_error"
+            : cancelled || options.signal?.aborted === true
+              ? "aborted"
+              : finalDeadline
+                ? "timed_out"
+                : "runtime_error",
+          error: instance.exceeded()
+            ? memoryMessage
+            : cancelled || options.signal?.aborted === true
+              ? "Execution cancelled"
+              : finalDeadline
+                ? timeoutMessage()
+                : stopped,
         };
       }
       if (resolution.error) {
-        const deadlineExceeded = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
-        if (deadlineExceeded) timedOut = true;
-        const error = options.signal?.aborted
-          ? "Execution cancelled"
-          : deadlineExceeded
-            ? timeoutMessage()
-            : guestFailure(remapGuestErrorText(formatValue(dumpGuestError(resolution.error)), guestStackMap, guestLineCount));
-        if (!instance.exceeded()) resolution.error.dispose();
-        const emitted = emittedSnapshot();
-        abortHostCalls(error);
-        return {
-          value: undefined,
-          logs,
-          emitted,
-          terminationReason: options.signal?.aborted
-            ? "aborted"
-            : deadlineExceeded
-              ? "timed_out"
-              : "runtime_error",
-          error,
-        };
+        return finishGuestFailure(resolution.error, true);
       }
       let value: unknown;
       try {
@@ -1957,19 +2019,30 @@ export class QuickJsRuntime {
       }
       return { value, logs, emitted, terminationReason: "completed" };
     } catch (error) {
-      const deadlineExceeded = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
-      if (deadlineExceeded) timedOut = true;
-      abortHostCalls(error instanceof Error ? error.message : String(error));
+      const emitted = emittedSnapshot();
+      const finalAborted = cancelled || options.signal?.aborted === true;
+      const finalDeadline = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
+      if (finalDeadline) timedOut = true;
+      const message = instance.exceeded()
+        ? memoryMessage
+        : finalAborted
+          ? "Execution cancelled"
+          : finalDeadline
+            ? timeoutMessage()
+            : guestFailure(error instanceof Error ? error.message : String(error));
+      abortHostCalls(message);
       return {
         value: undefined,
         logs,
-        emitted: emittedSnapshot(),
-        terminationReason: cancelled ? "aborted" : deadlineExceeded ? "timed_out" : "runtime_error",
-        error: cancelled
-          ? "Execution cancelled"
-          : deadlineExceeded
-            ? timeoutMessage()
-            : guestFailure(error instanceof Error ? error.message : String(error)),
+        emitted: instance.exceeded() ? [] : emitted,
+        terminationReason: instance.exceeded()
+          ? "runtime_error"
+          : finalAborted
+            ? "aborted"
+            : finalDeadline
+              ? "timed_out"
+              : "runtime_error",
+        error: message,
       };
     } finally {
       if (timeout) clearTimeout(timeout);
