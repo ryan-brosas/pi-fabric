@@ -1338,11 +1338,39 @@ export class QuickJsRuntime {
       interruptedByDeadline = true;
       return true;
     });
+    const dumpGuest = <T>(handle: any, refreshCpu = false): T => {
+      if (refreshCpu) cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+      const value = instance.runGuest(() => context.dump(handle) as T);
+      if (instance.exceeded()) {
+        stopForMemory();
+        throw new Error(memoryMessage);
+      }
+      if (options.signal?.aborted) {
+        cancelled = true;
+        throw new Error("Execution cancelled");
+      }
+      if (interruptedByCpu || interruptedByDeadline || Date.now() > executionDeadlineAt) {
+        timedOut = true;
+        throw new Error(timeoutMessage());
+      }
+      return value;
+    };
+    const dumpGuestError = (handle: any): unknown => {
+      if (instance.exceeded()) return memoryMessage;
+      cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+      const value = instance.runGuest(() => context.dump(handle));
+      if (instance.exceeded()) {
+        stopForMemory();
+        return memoryMessage;
+      }
+      return value;
+    };
     const emittedSnapshot = (): unknown[] => {
+      if (instance.exceeded()) return [];
       try {
         const handle = context.getProp(context.global, "__fabricEmitted");
-        try { const value = context.dump(handle); return Array.isArray(value) ? value : []; }
-        finally { handle.dispose(); }
+        try { const value = dumpGuest(handle, true); return Array.isArray(value) ? value : []; }
+        finally { if (!instance.exceeded()) handle.dispose(); }
       } catch { return []; }
     };
     const logs: string[] = [];
@@ -1671,9 +1699,16 @@ export class QuickJsRuntime {
 
     try {
       const handleHostCall = (referenceHandle: any, argsHandle: any) => {
-        if (instance.exceeded()) throw new Error(memoryMessage);
-        const reference = context.getString(referenceHandle);
-        const dumpedArgs = materializeBlobs(context.dump(argsHandle));
+        if (instance.exceeded()) {
+          stopForMemory();
+          throw new Error(memoryMessage);
+        }
+        const reference = instance.runGuest(() => context.getString(referenceHandle));
+        if (instance.exceeded()) {
+          stopForMemory();
+          throw new Error(memoryMessage);
+        }
+        const dumpedArgs = materializeBlobs(dumpGuest(argsHandle));
         const args =
           typeof dumpedArgs === "object" && dumpedArgs !== null && !Array.isArray(dumpedArgs)
             ? (dumpedArgs as Record<string, unknown>)
@@ -1708,7 +1743,11 @@ export class QuickJsRuntime {
 
       const handlePrint = (...handles: any[]) => {
         if (logsTruncated) return;
-        const line = handles.map((handle) => formatValue(materializeBlobs(context.dump(handle)))).join(" ");
+        if (instance.exceeded()) {
+          stopForMemory();
+          return;
+        }
+        const line = handles.map((handle) => formatValue(materializeBlobs(dumpGuest(handle)))).join(" ");
         const remaining = maxLogChars - logChars;
         if (line.length > remaining) {
           if (remaining > 0) logs.push(line.slice(0, remaining));
@@ -1816,8 +1855,8 @@ export class QuickJsRuntime {
           ? "Execution cancelled"
           : deadlineExceeded
             ? timeoutMessage()
-            : guestFailure(remapGuestErrorText(formatValue(context.dump(evaluation.error)), guestStackMap, guestLineCount));
-        evaluation.error.dispose();
+            : guestFailure(remapGuestErrorText(formatValue(dumpGuestError(evaluation.error)), guestStackMap, guestLineCount));
+        if (!instance.exceeded()) evaluation.error.dispose();
         abortHostCalls(error);
         return {
           value: undefined,
@@ -1887,11 +1926,9 @@ export class QuickJsRuntime {
           ? "Execution cancelled"
           : deadlineExceeded
             ? timeoutMessage()
-            : guestFailure(remapGuestErrorText(formatValue(context.dump(resolution.error)), guestStackMap, guestLineCount));
-        resolution.error.dispose();
-        const emittedHandle = context.getProp(context.global, "__fabricEmitted");
-        const emitted = context.dump(emittedHandle) as unknown[];
-        emittedHandle.dispose();
+            : guestFailure(remapGuestErrorText(formatValue(dumpGuestError(resolution.error)), guestStackMap, guestLineCount));
+        if (!instance.exceeded()) resolution.error.dispose();
+        const emitted = emittedSnapshot();
         abortHostCalls(error);
         return {
           value: undefined,
@@ -1905,11 +1942,19 @@ export class QuickJsRuntime {
           error,
         };
       }
-      const value = materializeBlobs(context.dump(resolution.value));
-      resolution.value.dispose();
+      let value: unknown;
+      try {
+        value = materializeBlobs(dumpGuest(resolution.value, true));
+      } finally {
+        if (!instance.exceeded()) resolution.value.dispose();
+      }
       const emittedHandle = context.getProp(context.global, "__fabricEmitted");
-      const emitted = context.dump(emittedHandle) as unknown[];
-      emittedHandle.dispose();
+      let emitted: unknown[];
+      try {
+        emitted = dumpGuest<unknown[]>(emittedHandle, true);
+      } finally {
+        if (!instance.exceeded()) emittedHandle.dispose();
+      }
       return { value, logs, emitted, terminationReason: "completed" };
     } catch (error) {
       const deadlineExceeded = timedOut || interruptedByDeadline || interruptedByCpu || Date.now() > executionDeadlineAt;
@@ -1937,10 +1982,10 @@ export class QuickJsRuntime {
           abortHostCalls("Fabric guest execution ended before its host calls settled");
           await settleWithin(hostTasks, HOST_TASK_SETTLE_GRACE_MS);
         }
-        pumpJobs();
+        if (!instance.exceeded()) pumpJobs();
       }
       closing = true;
-      if (timedOut || cancelled || pendingHostPromises.size > 0) {
+      if (!instance.exceeded() && (timedOut || cancelled || pendingHostPromises.size > 0)) {
         const cleanupMessage = cancelled
           ? "Execution cancelled"
           : timedOut
@@ -1965,10 +2010,21 @@ export class QuickJsRuntime {
         for (const promise of pendingHostPromises) {
           if (promise.alive !== false) promise.dispose();
         }
+      } else if (timedOut || cancelled || pendingHostPromises.size > 0) {
+        const cleanupMessage = cancelled
+          ? "Execution cancelled"
+          : timedOut
+            ? timeoutMessage()
+            : instance.exceeded()
+              ? memoryMessage
+              : "Fabric guest execution ended before its host calls settled";
+        if (!hostAbortController.signal.aborted) hostAbortController.abort(fabricControlAbort(cleanupMessage));
       }
-      if (activePromiseHandle?.alive !== false) activePromiseHandle?.dispose();
-      if (executionGate?.alive !== false) executionGate?.dispose();
-      pumpJobs();
+      if (!instance.exceeded()) {
+        if (activePromiseHandle?.alive !== false) activePromiseHandle?.dispose();
+        if (executionGate?.alive !== false) executionGate?.dispose();
+        pumpJobs();
+      }
       // Interrupting a job leaks its frame, and QuickJS aborts when it frees a
       // runtime with leaks. Nothing else uses this instance, so a guest stopped
       // for memory is dropped with its whole heap.

@@ -142,6 +142,63 @@ describe("QuickJsRuntime", () => {
     }
   });
 
+  it("enforces memory limits during guest return, host-call argument, emitted, and error serialization", async () => {
+    const runtime = new QuickJsRuntime();
+    const small = { ...options, memoryLimitBytes: 8 * 1024 * 1024 };
+    const effect = vi.fn(async () => "sent");
+    try {
+      const returnDump = await runtime.execute(
+        'const keep = []; return { toJSON() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "escaped"; } };',
+        async () => undefined,
+        small,
+      );
+      expect(returnDump.terminationReason).toBe("runtime_error");
+      expect(returnDump.error).toContain("QuickJS memory limit exceeded");
+      expect(returnDump.value).toBeUndefined();
+
+      const argDump = await runtime.execute(
+        'const keep = []; await tools.call({ ref: "fixture.write", args: { get x() { for (let i = 0; i < 16; i++) keep.push(new ArrayBuffer(1024 * 1024)); return 1; } } }); return "done";',
+        effect,
+        small,
+      );
+      expect(argDump.terminationReason).toBe("runtime_error");
+      expect(argDump.error).toContain("QuickJS memory limit exceeded");
+      expect(effect).not.toHaveBeenCalled();
+
+      const emittedDump = await runtime.execute(
+        'const keep = []; (globalThis as any).__fabricEmitted.push({ toJSON() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "x"; } }); return "ok";',
+        async () => undefined,
+        small,
+      );
+      expect(emittedDump.terminationReason).toBe("runtime_error");
+      expect(emittedDump.error).toContain("QuickJS memory limit exceeded");
+      expect(emittedDump.value).toBeUndefined();
+
+      const errorDump = await runtime.execute(
+        'const keep = []; throw { get message() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "boom"; } };',
+        async () => undefined,
+        small,
+      );
+      expect(errorDump.terminationReason).toBe("runtime_error");
+      expect(errorDump.error).toContain("QuickJS memory limit exceeded");
+
+      // Non-terminating serialization hooks must still honor timeouts and keep the runtime usable.
+      const infiniteDump = await runtime.execute(
+        "return { toJSON() { while (true) {} } };",
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(infiniteDump.terminationReason).toBe("timed_out");
+      expect(infiniteDump.value).toBeUndefined();
+      expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
+        terminationReason: "completed",
+        value: 42,
+      });
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it("rejects memory limits that overflow the WASM32 size_t", async () => {
     const result = await new QuickJsRuntime().execute(
       "return 1;",
