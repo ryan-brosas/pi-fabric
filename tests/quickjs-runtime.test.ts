@@ -249,6 +249,30 @@ describe("QuickJsRuntime", () => {
       expect(caughtPrintTimeout.terminationReason).toBe("timed_out");
       expect(Date.now() - startedAt).toBeLessThan(2_000);
 
+      // Overriding Promise.resolve (invoked by context.resolvePromise) must stay under headroom and timeout guards.
+      const promiseResolveRefused = await runtime.execute(
+        'const orig = Promise.resolve; let calls = 0; Promise.resolve = function (v) { if (++calls === 3) { (globalThis as any).keep = Array.from({ length: 20 }, () => new ArrayBuffer(4 * 1024 * 1024)); } return orig.call(this, v); } as typeof Promise.resolve; return 1;',
+        async () => undefined,
+        small,
+      );
+      expect(promiseResolveRefused.terminationReason).toBe("runtime_error");
+      expect(promiseResolveRefused.error).toMatch(/out of memory|QuickJS memory limit exceeded/);
+
+      const promiseResolveOverrun = await runtime.execute(
+        'const orig = Promise.resolve; let calls = 0; Promise.resolve = function (v) { if (++calls === 3) { (globalThis as any).keep = Array.from({ length: 20 }, () => new ArrayBuffer(1024 * 1024)); } return orig.call(this, v); } as typeof Promise.resolve; return 1;',
+        async () => undefined,
+        small,
+      );
+      expect(promiseResolveOverrun.terminationReason).toBe("runtime_error");
+      expect(promiseResolveOverrun.error).toContain("QuickJS memory limit exceeded");
+
+      const promiseResolveTimeout = await runtime.execute(
+        'const orig = Promise.resolve; let calls = 0; Promise.resolve = function (v) { if (++calls === 3) { while (true) {} } return orig.call(this, v); } as typeof Promise.resolve; return 1;',
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(promiseResolveTimeout.terminationReason).toBe("timed_out");
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,
