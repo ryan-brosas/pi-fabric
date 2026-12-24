@@ -889,27 +889,6 @@ const jsonText = (value: unknown): string => {
   return serialized;
 };
 
-const jsonHandle = (
-  context: any,
-  jsonObject: any,
-  jsonParse: any,
-  value: unknown,
-): any => {
-  if (value === undefined) return context.undefined;
-  if (value === null) return context.null;
-  if (typeof value === "string") return context.newString(value);
-  if (typeof value === "boolean") return value ? context.true : context.false;
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? context.newNumber(value) : context.null;
-  }
-  const serialized = context.newString(jsonText(value));
-  try {
-    return context.unwrapResult(context.callFunction(jsonParse, jsonObject, serialized));
-  } finally {
-    serialized.dispose();
-  }
-};
-
 const HOST_TASK_SETTLE_GRACE_MS = 250;
 
 // The release-sync WASM variant otherwise exhausts the host stack before
@@ -1296,8 +1275,37 @@ export class QuickJsRuntime {
       }
       return changed ? out : value;
     };
-    const copyHostJson = (value: unknown): any =>
-      instance.runHostCopy(() => jsonHandle(context, jsonObject, jsonParse, value));
+    const copyHostJson = (value: unknown): any => {
+      const copied = instance.runHostCopy(() => {
+        if (value === undefined) return { value: context.undefined };
+        if (value === null) return { value: context.null };
+        if (typeof value === "string") return { value: context.newString(value) };
+        if (typeof value === "boolean") return { value: value ? context.true : context.false };
+        if (typeof value === "number") {
+          return { value: Number.isFinite(value) ? context.newNumber(value) : context.null };
+        }
+        const serialized = context.newString(jsonText(value));
+        try {
+          return context.callFunction(jsonParse, jsonObject, serialized);
+        } finally {
+          serialized.dispose();
+        }
+      });
+      if (instance.exceeded()) {
+        stopForMemory();
+        throw new Error(memoryMessage);
+      }
+      if (copied.error) {
+        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+        try {
+          return context.unwrapResult(copied);
+        } finally {
+          if (instance.exceeded()) stopForMemory();
+          else if (interruptedByCpu || interruptedByDeadline || Date.now() > executionDeadlineAt) expireDeadline();
+        }
+      }
+      return copied.value;
+    };
     const toGuestValueHandle = (reference: string, value: unknown): any => {
       if (
         useOpaqueBlobs &&

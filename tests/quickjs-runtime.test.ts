@@ -273,6 +273,20 @@ describe("QuickJsRuntime", () => {
       );
       expect(promiseResolveTimeout.terminationReason).toBe("timed_out");
 
+      // Host-result JSON parse failures unwrap outside runHostCopy so error-prototype getters stay bounded.
+      let deeplyNested: unknown = 1;
+      for (let i = 0; i < 1_500; i++) deeplyNested = [deeplyNested];
+      const parseErrorGetter = await runtime.execute(
+        'let allocated = false; Object.defineProperty(InternalError.prototype, "name", { configurable: true, get() { try { (globalThis as any).big = new ArrayBuffer(48 * 1024 * 1024); allocated = true; } catch {} return "InternalError"; } }); try { await tools.call({ ref: "fixture.deep", args: {} }); } catch {} return allocated;',
+        async () => deeplyNested,
+        small,
+      );
+      expect(parseErrorGetter.value).not.toBe(true);
+      expect(
+        (parseErrorGetter.terminationReason === "completed" && parseErrorGetter.value === false)
+          || (parseErrorGetter.terminationReason === "runtime_error" && parseErrorGetter.error?.includes("QuickJS memory limit exceeded")),
+      ).toBe(true);
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,
