@@ -320,6 +320,16 @@ describe("QuickJsRuntime", () => {
       );
       expect(postReturnMicrotask).toMatchObject({ terminationReason: "completed", value: "ok" });
 
+      // Synchronous timer-limit rejections must not renew maxCpuSliceMs without yielding.
+      let timerLoopDispatched = false;
+      const timerSpin = await runtime.execute(
+        'const end = Date.now() + 300; while (Date.now() < end) { const id = setTimeout(() => {}, 10000); clearTimeout(id); } return await tools.call({ ref: "fixture.write", args: {} });',
+        async () => { timerLoopDispatched = true; return "ran"; },
+        { ...small, maxCpuSliceMs: 10, maxPendingTimers: 0, timeoutMs: 5_000 },
+      );
+      expect(timerSpin.terminationReason).toBe("timed_out");
+      expect(timerLoopDispatched).toBe(false);
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,

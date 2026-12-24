@@ -1304,7 +1304,6 @@ export class QuickJsRuntime {
         throw new Error(memoryMessage);
       }
       if (parsed.error) {
-        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         try {
           return context.unwrapResult(parsed);
         } finally {
@@ -1448,7 +1447,6 @@ export class QuickJsRuntime {
       const messageHandle = copyHostJson(message);
       try {
         const errorHandle = context.newError();
-        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         context.setProp(errorHandle, "message", messageHandle);
         return errorHandle;
       } finally {
@@ -1457,6 +1455,7 @@ export class QuickJsRuntime {
     };
     const rejectExecutionGate = (message: string): void => {
       if (!executionGate || executionGate.alive === false || instance.exceeded()) return;
+      cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
       let errorHandle: any;
       try {
         errorHandle = createGuestError(message);
@@ -1764,6 +1763,7 @@ export class QuickJsRuntime {
               return;
             }
             if (closing || promise.alive === false) return;
+            cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
             deliverOutcome(promise, errorOutcome(reference, error));
           })
           .finally(() => {
@@ -2176,6 +2176,7 @@ export class QuickJsRuntime {
         if (!hostAbortController.signal.aborted) hostAbortController.abort(fabricControlAbort(cleanupMessage));
         rejectExecutionGate(cleanupMessage);
         if (!instance.exceeded()) {
+          cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
           let errorHandle: any;
           try {
             errorHandle = createGuestError(cleanupMessage);
