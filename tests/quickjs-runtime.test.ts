@@ -227,6 +227,28 @@ describe("QuickJsRuntime", () => {
       );
       expect(thenTimeout.terminationReason).toBe("timed_out");
 
+      // Error.prototype.message setters invoked by context.newError on host rejection must also stay inside runGuest.
+      const errorSetterOverrun = await runtime.execute(
+        'let allocated = false; Object.defineProperty(Error.prototype, "message", { configurable: true, set() { try { (globalThis as any).big = new ArrayBuffer(48 * 1024 * 1024); allocated = true; } catch {} } }); try { await tools.call({ ref: "fixture.fail", args: {} }); } catch {} return allocated;',
+        async () => { throw new Error("host boom"); },
+        small,
+      );
+      expect(errorSetterOverrun.value).not.toBe(true);
+      expect(
+        errorSetterOverrun.terminationReason === "completed" && errorSetterOverrun.value === false
+          || (errorSetterOverrun.terminationReason === "runtime_error" && errorSetterOverrun.error?.includes("QuickJS memory limit exceeded")),
+      ).toBe(true);
+
+      // Catching a serialization timeout inside print() must not disarm deadline termination for subsequent awaits.
+      const startedAt = Date.now();
+      const caughtPrintTimeout = await runtime.execute(
+        'try { print({ toJSON() { const end = Date.now() + 120; while (Date.now() < end) {} return "late"; } }); } catch {} await new Promise(() => {});',
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(caughtPrintTimeout.terminationReason).toBe("timed_out");
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,
