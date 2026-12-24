@@ -1424,10 +1424,26 @@ export class QuickJsRuntime {
       }
     };
 
+    const createGuestError = (message: string): any => {
+      const messageHandle = copyHostJson(message);
+      try {
+        const errorHandle = context.newError();
+        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
+        context.setProp(errorHandle, "message", messageHandle);
+        return errorHandle;
+      } finally {
+        if (!instance.exceeded()) messageHandle.dispose();
+      }
+    };
     const rejectExecutionGate = (message: string): void => {
       if (!executionGate || executionGate.alive === false || instance.exceeded()) return;
-      cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-      const errorHandle = context.newError(message);
+      let errorHandle: any;
+      try {
+        errorHandle = createGuestError(message);
+      } catch {
+        if (instance.exceeded()) stopForMemory();
+        return;
+      }
       if (instance.exceeded()) {
         stopForMemory();
         return;
@@ -1567,8 +1583,7 @@ export class QuickJsRuntime {
       }
       let errorHandle: any;
       try {
-        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-        errorHandle = context.newError(outcome.message);
+        errorHandle = createGuestError(outcome.message);
         if (!instance.exceeded()) {
           if (metadata) context.setProp(errorHandle, "__fabricBashExit", metadata);
           for (const [key, value] of outcome.fields ?? []) {
@@ -1579,6 +1594,8 @@ export class QuickJsRuntime {
           }
           if (!instance.exceeded()) promise.reject(errorHandle);
         }
+      } catch {
+        if (instance.exceeded()) stopForMemory();
       } finally {
         if (!instance.exceeded()) {
           metadata?.dispose();
@@ -1805,9 +1822,13 @@ export class QuickJsRuntime {
         void promise.settled.then(() => pendingHostPromises.delete(promise));
         if (reference === "fabric.$timer") {
           if (timerCount >= (options.maxPendingTimers ?? Infinity)) {
-            const errorHandle = context.newError("Guest pending timer limit exceeded");
-            promise.reject(errorHandle);
-            errorHandle.dispose();
+            const errorHandle = createGuestError("Guest pending timer limit exceeded");
+            if (instance.exceeded()) {
+              stopForMemory();
+              throw new Error(memoryMessage);
+            }
+            try { promise.reject(errorHandle); }
+            finally { if (!instance.exceeded()) errorHandle.dispose(); }
             return promise.handle;
           }
           timerCount++;
@@ -2123,9 +2144,13 @@ export class QuickJsRuntime {
         if (!hostAbortController.signal.aborted) hostAbortController.abort(fabricControlAbort(cleanupMessage));
         rejectExecutionGate(cleanupMessage);
         if (!instance.exceeded()) {
-          cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-          const errorHandle = context.newError(cleanupMessage);
-          if (!instance.exceeded()) {
+          let errorHandle: any;
+          try {
+            errorHandle = createGuestError(cleanupMessage);
+          } catch {
+            if (instance.exceeded()) stopForMemory();
+          }
+          if (errorHandle && !instance.exceeded()) {
             for (const promise of pendingHostPromises) promise.reject(errorHandle);
             errorHandle.dispose();
             pumpJobs();
@@ -2161,7 +2186,6 @@ export class QuickJsRuntime {
       if (!instance.exceeded()) {
         if (activePromiseHandle?.alive !== false) activePromiseHandle?.dispose();
         if (executionGate?.alive !== false) executionGate?.dispose();
-        pumpJobs();
       }
       // Interrupting a job leaks its frame, and QuickJS aborts when it frees a
       // runtime with leaks. Nothing else uses this instance, so a guest stopped

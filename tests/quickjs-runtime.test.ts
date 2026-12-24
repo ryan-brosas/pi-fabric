@@ -287,6 +287,23 @@ describe("QuickJsRuntime", () => {
           || (parseErrorGetter.terminationReason === "runtime_error" && parseErrorGetter.error?.includes("QuickJS memory limit exceeded")),
       ).toBe(true);
 
+      // Oversized host rejections must copy through runHostCopy and fail cleanly without WASM faults.
+      const hugeHostError = await runtime.execute(
+        'await tools.call({ ref: "fixture.fail", args: {} }); return "ok";',
+        async () => { throw new Error("x".repeat(48 * 1024 * 1024)); },
+        small,
+      );
+      expect(hugeHostError.terminationReason).toBe("runtime_error");
+      expect(hugeHostError.error).toContain("QuickJS memory limit exceeded");
+
+      // Teardown must not run guest microtasks queued during result serialization after completion.
+      const postReturnMicrotask = await runtime.execute(
+        'return { toJSON() { Promise.resolve().then(() => { const keep = []; for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); }); return "ok"; } };',
+        async () => undefined,
+        small,
+      );
+      expect(postReturnMicrotask).toMatchObject({ terminationReason: "completed", value: "ok" });
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,
