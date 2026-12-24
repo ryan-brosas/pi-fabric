@@ -547,6 +547,60 @@ describe("FabricDaemonServer + FabricDaemonClient factory integration", () => {
   });
 });
 
+describe("atomic schedule admission", () => {
+  it.each(["job insert", "schedule update"])("retries a failed %s across restart without losing or duplicating either occurrence", async failure => {
+    const dir = makeTempDir("pf-schedule-rollback-");
+    const file = path.join(dir, "factory.sqlite");
+    const calls: string[] = [];
+    let clock = 1_700_000_000_000;
+    const dueAt = clock + 100;
+    const run = async (first: boolean) => {
+      const store = await DaemonFactoryStore.open(file);
+      const db = new DatabaseSync(file);
+      const engine = new DaemonFactoryEngine({
+        store, stateDir: dir, disableTimers: true, now: () => clock,
+        async runPromptJob(job) { calls.push(job.idempotencyKey!); return { result: "done" }; },
+        async runActorTurn() { throw new Error("unexpected actor"); },
+      });
+      try {
+        engine.start();
+        if (first) {
+          for (const id of ["a", "b"]) {
+            engine.upsertSchedule({ id, name: id, kind: "once", runAt: dueAt, cwd: dir, payload: { prompt: id } });
+          }
+          const target = failure === "job insert"
+            ? "BEFORE INSERT ON factory_jobs WHEN NEW.trigger_source = 'schedule:a'"
+            : "BEFORE UPDATE ON factory_schedules WHEN NEW.id = 'a'";
+          db.exec(`CREATE TRIGGER fault ${target} BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
+        }
+        clock += 100;
+        await engine.stepOnce();
+        if (first) {
+          db.exec("DROP TRIGGER fault");
+          expect(store.getSchedule("a")).toMatchObject({ enabled: true, nextRunAt: dueAt });
+          expect(store.getSchedule("a")?.lastRunAt).toBeUndefined();
+          expect(store.listJobs().map(job => job.idempotencyKey)).toEqual([`sched:b:${dueAt}`]);
+          expect(calls).toEqual([`sched:b:${dueAt}`]);
+        } else {
+          await engine.stepOnce();
+          for (const id of ["a", "b"]) {
+            expect(store.getSchedule(id)).toMatchObject({ enabled: false, lastRunAt: dueAt });
+          }
+          expect(store.listJobs().map(job => job.status)).toEqual(["Completed", "Completed"]);
+          expect(calls).toEqual([`sched:b:${dueAt}`, `sched:a:${dueAt}`]);
+        }
+      } finally {
+        await engine.stop();
+        db.close();
+        store.close();
+      }
+    };
+    await run(true);
+    await run(false);
+    await run(false);
+  });
+});
+
 describe("DaemonFactoryStore + DaemonFactoryEngine circuit breakers", () => {
   it("migrates pre-Wave-2 factory.sqlite schemas idempotently while preserving existing rows", async () => {
     const dir = makeTempDir("pf-factory-migrate-");
@@ -1475,6 +1529,80 @@ describe("DaemonFactoryStore + DaemonFactoryEngine circuit breakers", () => {
 });
 
 describe("DaemonFactoryStore + DaemonFactoryEngine dependency DAGs and closed breaker pruning", () => {
+  it("skips unchanged DAG inspections but rechecks after writes and on a bounded backstop", async () => {
+    const dir = makeTempDir("pf-dag-count-");
+    const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));
+    cleanups.push(() => store.close());
+    let clock = 1_700_000_000_000;
+    const engine = new DaemonFactoryEngine({
+      store, stateDir: dir, disableTimers: true, now: () => clock,
+      async runPromptJob() { return { result: "ok" }; },
+      async runActorTurn() { throw new Error("unexpected actor"); },
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+    const parent = engine.enqueueJob({ cwd: dir, prompt: "later", runAt: clock + 120_000 });
+    for (let i = 0; i < 100; i++) engine.enqueueJob({ cwd: dir, prompt: `child ${i}`, dependsOn: [parent.id] });
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    cleanups.push(() => { prepare.mockRestore(); });
+    const inspections = async (advance: number) => {
+      prepare.mockClear();
+      clock += advance;
+      await engine.stepOnce();
+      return prepare.mock.calls.filter(([sql]) => sql.includes("FROM factory_job_deps d")).length;
+    };
+    expect(await inspections(500)).toBe(100);
+    expect(await inspections(500)).toBe(0);
+    expect(await inspections(60_000)).toBe(100);
+    expect(engine.status().jobs.WaitingDeps).toBe(100);
+    await inspections(60_000);
+    expect(engine.getJob(parent.id)?.status).toBe("Completed");
+    expect(engine.status().jobs.Queued).toBe(100);
+  });
+
+  it.each(["local", "external", "restart"])("DAG repair observes %s commits but never rolled back edges", async mode => {
+    const dir = makeTempDir("pf-dag-repair-");
+    const file = path.join(dir, "factory.sqlite");
+    const store = await DaemonFactoryStore.open(file);
+    cleanups.push(() => store.close());
+    const external = new DatabaseSync(file);
+    cleanups.push(() => external.close());
+    const clock = 1_700_000_000_000;
+    const calls: string[] = [];
+    const start = () => {
+      const engine = new DaemonFactoryEngine({
+        store, stateDir: dir, disableTimers: true, now: () => clock,
+        async runPromptJob(job) { calls.push(job.id); return { result: "ok" }; },
+        async runActorTurn() { throw new Error("unexpected actor"); },
+      });
+      engine.start();
+      cleanups.push(() => engine.stop());
+      return engine;
+    };
+    let engine = start();
+    const parent = engine.enqueueJob({ cwd: dir, prompt: "parent", runAt: clock + 60_000 });
+    const child = engine.enqueueJob({ cwd: dir, prompt: "child", dependsOn: [parent.id] });
+    external.exec(`CREATE TRIGGER finish_parent AFTER INSERT ON factory_schedules BEGIN
+      UPDATE factory_jobs SET status = 'Completed' WHERE status = 'Queued'; END`);
+    const finish = () => store.upsertSchedule({ name: "signal", kind: "once", runAt: clock + 90_000, cwd: dir, payload: {} }, clock);
+    await engine.stepOnce();
+    expect(() => store.runInTransaction(() => { finish(); throw new Error("rollback"); })).toThrow("rollback");
+    await engine.stepOnce();
+    expect(engine.getJob(child.id)?.status).toBe("WaitingDeps");
+    expect(calls).toEqual([]);
+    if (mode === "local") finish();
+    else external.prepare("UPDATE factory_jobs SET status = 'Completed' WHERE id = ?").run(parent.id);
+    if (mode === "restart") {
+      await engine.stop();
+      engine = start();
+      expect(engine.getJob(child.id)?.status).toBe("Queued");
+    }
+    await engine.stepOnce();
+    await engine.stepOnce();
+    expect(calls).toEqual([child.id]);
+    expect(engine.getJob(child.id)?.status).toBe("Completed");
+  });
+
   it("runs a 3-step dependency chain sequentially while pinning WaitingDeps and reporting status", async () => {
     const dir = makeTempDir("pf-factory-dag-chain-");
     const store = await DaemonFactoryStore.open(path.join(dir, "factory.sqlite"));

@@ -21,6 +21,341 @@ describe("QuickJsRuntime", () => {
     expect(result.terminationReason, result.error).toBe("completed");
     expect(result.value).toEqual(["HTTP 429", 429, 1500, null, null, null, null]);
   });
+  describe("cumulative memory limit (#465)", () => {
+    const MiB = 1024 * 1024;
+    const LIMIT_ERROR = /QuickJS memory limit exceeded \(executor\.memoryLimitBytes: \d+\)/;
+
+    it.each([
+      ["separate buffers", "const keep = []; for (let i = 0; i < 1024; i++) keep.push(new ArrayBuffer(1024 * 1024)); return keep.length;"],
+      ["arrays", "const keep = []; for (let i = 0; i < 1024; i++) keep.push(new Array(131072).fill(i)); return keep.length;"],
+      ["small records", "const keep = []; for (let i = 0; i < 5000000; i++) keep.push({ id: i, name: 'x' + i }); return keep.length;"],
+      ["strings", "const keep = []; for (let i = 0; i < 1024; i++) keep.push(String(i % 10).repeat(1024 * 1024)); return keep.length;"],
+    ])("stops a guest retaining many %s", async (_name, code) => {
+      const result = await new QuickJsRuntime().execute(code, async () => undefined, { ...options, timeoutMs: 30_000 });
+      expect(result.terminationReason).toBe("runtime_error");
+      expect(result.error).toMatch(LIMIT_ERROR);
+    });
+
+    it("lets a guest use the memory it was given", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "const keep = []; for (let i = 0; i < 32; i++) keep.push(new ArrayBuffer(1024 * 1024)); return keep.length;",
+        async () => undefined,
+        options,
+      );
+      expect(result).toMatchObject({ terminationReason: "completed", value: 32 });
+    });
+
+    it("does not charge memory a guest has released", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "let total = 0; for (let i = 0; i < 512; i++) total += new ArrayBuffer(1024 * 1024).byteLength; return total;",
+        async () => undefined,
+        options,
+      );
+      expect(result).toMatchObject({ terminationReason: "completed", value: 512 * MiB });
+    });
+
+    it("stops a guest that catches the failure and carries on", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "const keep: unknown[] = []; for (;;) { try { keep.push(new ArrayBuffer(1024 * 1024)); } catch { keep.push({}); } }",
+        async () => undefined,
+        options,
+      );
+      expect(result.error).toMatch(LIMIT_ERROR);
+    });
+
+    it("lets a guest recover from one oversized allocation", async () => {
+      const result = await new QuickJsRuntime().execute(
+        "try { new ArrayBuffer(256 * 1024 * 1024); return 'allocated'; } catch { return 'recovered'; }",
+        async () => undefined,
+        options,
+      );
+      expect(result).toMatchObject({ terminationReason: "completed", value: "recovered" });
+    });
+
+    it("reports a host result that does not fit, and keeps the runtime usable", async () => {
+      const runtime = new QuickJsRuntime();
+      const large = await runtime.execute(
+        "return (await tools.call({ ref: 'fixture.large' })).length;",
+        async () => "x".repeat(48 * MiB),
+        { ...options, memoryLimitBytes: 8 * MiB },
+      );
+      expect(large.terminationReason).toBe("runtime_error");
+      expect(large.error).toMatch(LIMIT_ERROR);
+      expect(await runtime.execute("return 1;", async () => undefined, options)).toMatchObject({ value: 1 });
+      runtime.dispose();
+    });
+
+    it("gives concurrent and prewarmed guests separate limits", async () => {
+      const runtime = new QuickJsRuntime();
+      runtime.prewarm();
+      const greedy = "const keep = []; for (;;) { keep.push(new ArrayBuffer(1024 * 1024)); await tools.call({ ref: 'fixture.tick' }); }";
+      const modest = "const keep = []; for (let i = 0; i < 24; i++) { keep.push(new ArrayBuffer(1024 * 1024)); await tools.call({ ref: 'fixture.tick' }); } return keep.length;";
+      const [first, second, third] = await Promise.all([greedy, modest, modest].map((code) =>
+        runtime.execute(code, async () => undefined, options)));
+      expect(first!.error).toMatch(LIMIT_ERROR);
+      expect(second).toMatchObject({ terminationReason: "completed", value: 24 });
+      expect(third).toMatchObject({ terminationReason: "completed", value: 24 });
+      runtime.dispose();
+    });
+  });
+
+  it.each([8, 16])("counts %i MiB of buffers even inside the initial heap", async count => {
+    const runtime = new QuickJsRuntime();
+    const effect = vi.fn(async () => "sent");
+    try {
+      const result = await runtime.execute(
+        `const keep = []; for (let i = 0; i < ${count}; i++) keep.push(new ArrayBuffer(1024 * 1024));
+         return [keep.length, await tools.call({ ref: 'fixture.write' })];`,
+        effect,
+        { ...options, memoryLimitBytes: 8 * 1024 * 1024 },
+      );
+      if (count === 8) {
+        expect(result).toMatchObject({ terminationReason: "completed", value: [8, "sent"] });
+        expect(effect).toHaveBeenCalledOnce();
+      } else {
+        expect(result.error).toContain("QuickJS memory limit exceeded");
+        expect(effect).not.toHaveBeenCalled();
+      }
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it.each(["bundled", "precompiled"])("stops 40 MiB retained under an 8 MiB limit (%s)", async mode => {
+    const wasmModule = mode === "precompiled"
+      ? new WebAssembly.Module(await (await import("../src/durable-extension-wasm.js")).quickJsWasmBytes())
+      : undefined;
+    const runtime = new QuickJsRuntime(wasmModule ? { wasmModule } : {});
+    const small = { ...options, memoryLimitBytes: 8 * 1024 * 1024 };
+    try {
+      runtime.prewarm();
+      const result = await runtime.execute(
+        "const keep = []; for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return keep.length;",
+        async () => undefined,
+        small,
+      );
+      expect(result.terminationReason).toBe("runtime_error");
+      expect(result.error).toContain("QuickJS memory limit exceeded");
+      expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({ value: 42 });
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("enforces memory limits during guest return, host-call argument, emitted, and error serialization", async () => {
+    const runtime = new QuickJsRuntime();
+    const small = { ...options, memoryLimitBytes: 8 * 1024 * 1024 };
+    const effect = vi.fn(async () => "sent");
+    try {
+      const returnDump = await runtime.execute(
+        'const keep = []; return { toJSON() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "escaped"; } };',
+        async () => undefined,
+        small,
+      );
+      expect(returnDump.terminationReason).toBe("runtime_error");
+      expect(returnDump.error).toContain("QuickJS memory limit exceeded");
+      expect(returnDump.value).toBeUndefined();
+
+      const argDump = await runtime.execute(
+        'const keep = []; await tools.call({ ref: "fixture.write", args: { get x() { for (let i = 0; i < 16; i++) keep.push(new ArrayBuffer(1024 * 1024)); return 1; } } }); return "done";',
+        effect,
+        small,
+      );
+      expect(argDump.terminationReason).toBe("runtime_error");
+      expect(argDump.error).toContain("QuickJS memory limit exceeded");
+      expect(effect).not.toHaveBeenCalled();
+
+      const emittedDump = await runtime.execute(
+        'const keep = []; (globalThis as any).__fabricEmitted.push({ toJSON() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "x"; } }); return "ok";',
+        async () => undefined,
+        small,
+      );
+      expect(emittedDump.terminationReason).toBe("runtime_error");
+      expect(emittedDump.error).toContain("QuickJS memory limit exceeded");
+      expect(emittedDump.value).toBeUndefined();
+
+      const errorDump = await runtime.execute(
+        'const keep = []; throw { get message() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "boom"; } };',
+        async () => undefined,
+        small,
+      );
+      expect(errorDump.terminationReason).toBe("runtime_error");
+      expect(errorDump.error).toContain("QuickJS memory limit exceeded");
+
+      // Error and emitted serialization must classify timeouts and overruns after dumping completes.
+      const infiniteDump = await runtime.execute(
+        "return { toJSON() { while (true) {} } };",
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(infiniteDump.terminationReason).toBe("timed_out");
+      expect(infiniteDump.value).toBeUndefined();
+
+      const infiniteErrorDump = await runtime.execute(
+        "throw { get message() { while (true) {} } };",
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(infiniteErrorDump.terminationReason).toBe("timed_out");
+
+      const emittedOverrunOnThrow = await runtime.execute(
+        'const keep = []; (globalThis as any).__fabricEmitted.push({ toJSON() { for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); return "x"; } }); throw new Error("boom");',
+        async () => undefined,
+        small,
+      );
+      expect(emittedOverrunOnThrow.terminationReason).toBe("runtime_error");
+      expect(emittedOverrunOnThrow.error).toContain("QuickJS memory limit exceeded");
+      expect(emittedOverrunOnThrow.emitted).toEqual([]);
+
+      // Inherited Object.prototype.then getters triggered during host-result promise resolution
+      // must run inside runGuest so oversized headroom growth is refused and loops still time out.
+      const thenOverrun = await runtime.execute(
+        'let allocated = false; Object.defineProperty(Object.prototype, "then", { configurable: true, get() { try { (globalThis as any).big = new ArrayBuffer(48 * 1024 * 1024); allocated = true; } catch {} return undefined; } }); await tools.call({ ref: "fixture.ok", args: {} }); return allocated;',
+        async () => ({}),
+        small,
+      );
+      expect(thenOverrun.value).not.toBe(true);
+      expect(
+        thenOverrun.terminationReason === "completed" && thenOverrun.value === false
+          || (thenOverrun.terminationReason === "runtime_error" && thenOverrun.error?.includes("QuickJS memory limit exceeded")),
+      ).toBe(true);
+
+      const thenTimeout = await runtime.execute(
+        'Object.defineProperty(Object.prototype, "then", { configurable: true, get() { while (true) {} } }); await tools.call({ ref: "fixture.ok", args: {} }); return "done";',
+        async () => ({}),
+        { ...small, timeoutMs: 80 },
+      );
+      expect(thenTimeout.terminationReason).toBe("timed_out");
+
+      // Error.prototype.message setters invoked by context.newError on host rejection must also stay inside runGuest.
+      const errorSetterOverrun = await runtime.execute(
+        'let allocated = false; Object.defineProperty(Error.prototype, "message", { configurable: true, set() { try { (globalThis as any).big = new ArrayBuffer(48 * 1024 * 1024); allocated = true; } catch {} } }); try { await tools.call({ ref: "fixture.fail", args: {} }); } catch {} return allocated;',
+        async () => { throw new Error("host boom"); },
+        small,
+      );
+      expect(errorSetterOverrun.value).not.toBe(true);
+      expect(
+        errorSetterOverrun.terminationReason === "completed" && errorSetterOverrun.value === false
+          || (errorSetterOverrun.terminationReason === "runtime_error" && errorSetterOverrun.error?.includes("QuickJS memory limit exceeded")),
+      ).toBe(true);
+
+      // Catching a serialization timeout inside print() must not disarm deadline termination for subsequent awaits.
+      const startedAt = Date.now();
+      const caughtPrintTimeout = await runtime.execute(
+        'try { print({ toJSON() { const end = Date.now() + 120; while (Date.now() < end) {} return "late"; } }); } catch {} await new Promise(() => {});',
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(caughtPrintTimeout.terminationReason).toBe("timed_out");
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+
+      // Overriding Promise.resolve (invoked by context.resolvePromise) must stay under headroom and timeout guards.
+      const promiseResolveRefused = await runtime.execute(
+        'const orig = Promise.resolve; let calls = 0; Promise.resolve = function (v) { if (++calls === 3) { (globalThis as any).keep = Array.from({ length: 20 }, () => new ArrayBuffer(4 * 1024 * 1024)); } return orig.call(this, v); } as typeof Promise.resolve; return 1;',
+        async () => undefined,
+        small,
+      );
+      expect(promiseResolveRefused.terminationReason).toBe("runtime_error");
+      expect(promiseResolveRefused.error).toMatch(/out of memory|QuickJS memory limit exceeded/);
+
+      const promiseResolveOverrun = await runtime.execute(
+        'const orig = Promise.resolve; let calls = 0; Promise.resolve = function (v) { if (++calls === 3) { (globalThis as any).keep = Array.from({ length: 20 }, () => new ArrayBuffer(1024 * 1024)); } return orig.call(this, v); } as typeof Promise.resolve; return 1;',
+        async () => undefined,
+        small,
+      );
+      expect(promiseResolveOverrun.terminationReason).toBe("runtime_error");
+      expect(promiseResolveOverrun.error).toContain("QuickJS memory limit exceeded");
+
+      const promiseResolveTimeout = await runtime.execute(
+        'const orig = Promise.resolve; let calls = 0; Promise.resolve = function (v) { if (++calls === 3) { while (true) {} } return orig.call(this, v); } as typeof Promise.resolve; return 1;',
+        async () => undefined,
+        { ...small, timeoutMs: 80 },
+      );
+      expect(promiseResolveTimeout.terminationReason).toBe("timed_out");
+
+      // Host-result JSON parse failures unwrap outside runHostCopy so error-prototype getters stay bounded.
+      let deeplyNested: unknown = 1;
+      for (let i = 0; i < 1_500; i++) deeplyNested = [deeplyNested];
+      const parseErrorGetter = await runtime.execute(
+        'let allocated = false; Object.defineProperty(InternalError.prototype, "name", { configurable: true, get() { try { (globalThis as any).big = new ArrayBuffer(48 * 1024 * 1024); allocated = true; } catch {} return "InternalError"; } }); try { await tools.call({ ref: "fixture.deep", args: {} }); } catch {} return allocated;',
+        async () => deeplyNested,
+        small,
+      );
+      expect(parseErrorGetter.value).not.toBe(true);
+      expect(
+        (parseErrorGetter.terminationReason === "completed" && parseErrorGetter.value === false)
+          || (parseErrorGetter.terminationReason === "runtime_error" && parseErrorGetter.error?.includes("QuickJS memory limit exceeded")),
+      ).toBe(true);
+
+      // Oversized host rejections, payloads, and guest source must fail cleanly without null-pointer WASM faults.
+      const hugeHostError = await runtime.execute(
+        'await tools.call({ ref: "fixture.fail", args: {} }); return "ok";',
+        async () => { throw new Error("x".repeat(48 * 1024 * 1024)); },
+        small,
+      );
+      expect(hugeHostError.terminationReason).toBe("runtime_error");
+      expect(hugeHostError.error).toContain("QuickJS memory limit exceeded");
+
+      const hugeSource = await runtime.execute(
+        `return "${"x".repeat(48 * 1024 * 1024)}";`,
+        async () => undefined,
+        small,
+      );
+      expect(hugeSource.terminationReason).toBe("runtime_error");
+      expect(hugeSource.error).toContain("QuickJS memory limit exceeded");
+
+      const hugePayload = await runtime.execute(
+        'return π.big.length;',
+        async () => undefined,
+        { ...small, strings: { big: "x".repeat(48 * 1024 * 1024) } },
+      );
+      expect(hugePayload.terminationReason).toBe("runtime_error");
+      expect(hugePayload.error).toContain("QuickJS memory limit exceeded");
+
+      // Teardown must not run guest microtasks queued during result serialization after completion.
+      const postReturnMicrotask = await runtime.execute(
+        'return { toJSON() { Promise.resolve().then(() => { const keep = []; for (let i = 0; i < 40; i++) keep.push(new ArrayBuffer(1024 * 1024)); }); return "ok"; } };',
+        async () => undefined,
+        small,
+      );
+      expect(postReturnMicrotask).toMatchObject({ terminationReason: "completed", value: "ok" });
+
+      // Synchronous timer-limit rejections must not renew maxCpuSliceMs without yielding.
+      let timerLoopDispatched = false;
+      const timerSpin = await runtime.execute(
+        'const end = Date.now() + 300; while (Date.now() < end) { const id = setTimeout(() => {}, 10000); clearTimeout(id); } return await tools.call({ ref: "fixture.write", args: {} });',
+        async () => { timerLoopDispatched = true; return "ran"; },
+        { ...small, maxCpuSliceMs: 10, maxPendingTimers: 0, timeoutMs: 5_000 },
+      );
+      expect(timerSpin.terminationReason).toBe("timed_out");
+      expect(timerLoopDispatched).toBe(false);
+
+      // Hard timeouts retain valid __fabricEmitted snapshots while bounding hostile getters.
+      const timeoutRetainsEmitted = await runtime.execute(
+        '(globalThis as any).__fabricEmitted.push({ type: "image", data: "aGVsbG8=", mimeType: "image/png" }); await new Promise(() => {});',
+        async () => undefined,
+        { ...small, timeoutMs: 100 },
+      );
+      expect(timeoutRetainsEmitted.terminationReason).toBe("timed_out");
+      expect(timeoutRetainsEmitted.emitted).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+
+      const timeoutHostileEmittedSpin = await runtime.execute(
+        '(globalThis as any).__fabricEmitted.push({ get x() { for (;;) {} } }); await new Promise(() => {});',
+        async () => undefined,
+        { ...small, timeoutMs: 100, maxCpuSliceMs: 25 },
+      );
+      expect(timeoutHostileEmittedSpin.terminationReason).toBe("timed_out");
+      expect(timeoutHostileEmittedSpin.emitted).toEqual([]);
+
+      expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
+        terminationReason: "completed",
+        value: 42,
+      });
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it("rejects memory limits that overflow the WASM32 size_t", async () => {
     const result = await new QuickJsRuntime().execute(
       "return 1;",

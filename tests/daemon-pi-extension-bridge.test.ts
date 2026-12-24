@@ -1199,6 +1199,13 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
         },
       });
 
+      pi.registerCommand("report-mode", {
+        description: "Report ctx.mode and ctx.hasUI",
+        handler: async (_args: string, ctx: any) => {
+          ctx.ui.notify(`mode=${String(ctx.mode)};hasUI=${ctx.hasUI}`);
+        },
+      });
+
       pi.registerCommand("ask-all", {
         description: "Run select, confirm, input, editor dialogs",
         handler: async (_args: string, ctx: any) => {
@@ -1255,6 +1262,9 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     // 1. Headless mode (no interactive watcher): ctx.hasUI === false, blocking dialogs fail closed immediately!
     const headlessRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "ask-all" });
     expect(headlessRes.output).toBe("headless:undefined:false");
+    // Pi's ExtensionMode contract: a session without dialog UI is not "tui".
+    const headlessMode = await tuiClient!.runCommand({ conversationId: conv.id, name: "report-mode" });
+    expect(headlessMode.output).toBe("mode=print;hasUI=false");
 
     // 2. Attach interactive TUI watcher -> receives live effects and answers select/confirm/input/editor!
     const receivedEffects: any[] = [];
@@ -1284,6 +1294,9 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
 
     const effRes = await tuiClient!.runCommand({ conversationId: conv.id, name: "emit-effects" });
     expect(effRes.output).toBe("hasUI=true;editor=prefilled;expanded=true");
+    // Dialogs work but ui.custom() does not, which is Pi's "rpc" mode, not "tui".
+    const interactiveMode = await tuiClient!.runCommand({ conversationId: conv.id, name: "report-mode" });
+    expect(interactiveMode.output).toBe("mode=rpc;hasUI=true");
     expect(receivedEffects.some((e) => e.op === "set_status" && e.key === "tps" && e.text === "84 tok/s")).toBe(true);
     expect(receivedEffects.some((e) => e.op === "set_widget" && e.key === "queue")).toBe(true);
     expect(receivedEffects.some((e) => e.op === "set_title" && e.title === "Fabric Session")).toBe(true);
@@ -1340,6 +1353,89 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     await deliveredPromise;
     const hangRes = await hangPromise;
     expect(hangRes.output).toBe("after-disconnect:undefined");
+  });
+
+  it("exposes modelRegistry.refresh, getProvider, and getRegisteredProviderConfig during session_start", async () => {
+    const workDir = makeTempDir("pf-bridge-refresh-");
+    const root = makeTempDir("pf-bridge-refresh-daemon-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+
+    const observed: string[] = [];
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "fast", reasoning: false, input: ["text"] }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([() => fauxAssistantMessage("ok")]);
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testrefresh01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "fast",
+          name: "Offline Fast",
+          key: "offline/fast",
+          reasoning: false,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "fast" }),
+      loadPiExtensions: false,
+      piExtensionFactories: [
+        {
+          name: "refresh-probe",
+          factory: (pi) => {
+            pi.on("session_start", async (_event, ctx) => {
+              const reg = ctx.modelRegistry;
+              expect(typeof reg.refresh).toBe("function");
+              expect(typeof reg.getProvider).toBe("function");
+              expect(typeof reg.getRegisteredProviderConfig).toBe("function");
+              expect(typeof reg.getApiKeyForProvider).toBe("function");
+              expect(typeof reg.getApiKeyAndHeaders).toBe("function");
+              await reg.refresh({ allowNetwork: false });
+              reg.getProvider("offline");
+              reg.getRegisteredProviderConfig("offline");
+              await reg.getApiKeyForProvider("offline");
+              const model = reg.find("offline", "fast");
+              expect(model).toBeDefined();
+              const auth = await reg.getApiKeyAndHeaders(model!);
+              expect(typeof auth.ok).toBe("boolean");
+              observed.push("session_start_ok");
+            });
+          },
+        },
+      ],
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testrefresh01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const conv = await client!.createConversation({ cwd: workDir, kind: "session", fullCodeMode: false });
+    await client!.submit({ conversationId: conv.id, content: "ping" });
+    const settled = await client!.wait(conv.id, 15_000);
+    expect(settled.status).toBe("done");
+    expect(observed).toEqual(["session_start_ok"]);
   });
 
   it("evicts one-shot agent scoped extensions on settlement", async () => {

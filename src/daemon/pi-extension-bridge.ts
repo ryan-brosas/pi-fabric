@@ -1103,6 +1103,7 @@ export async function createPiExtensionBridge(
     probeInstances.push(instance);
 
     const hasPerConvEvents = [
+      "session_start",
       "tool_call",
       "tool_result",
       "context",
@@ -1220,6 +1221,13 @@ export async function createPiExtensionBridge(
     }
   };
 
+  // Copy a context with extra members, keeping live accessors such as `mode`.
+  const extendContext = <T extends object>(base: ExtensionContext, extra: T): ExtensionContext & T =>
+    Object.defineProperties(
+      {},
+      { ...Object.getOwnPropertyDescriptors(base), ...Object.getOwnPropertyDescriptors(extra) },
+    ) as ExtensionContext & T;
+
   const makeExtensionContext = (
     state: ConversationBridgeState | undefined,
     meta: DaemonConversationMeta | undefined,
@@ -1228,7 +1236,7 @@ export async function createPiExtensionBridge(
   ): ExtensionContext => {
     const cwd = meta?.cwd ?? state?.cwd ?? options.defaultCwd;
     const entries = state?.entries ?? [];
-    const interactive = Boolean(state && options.hasInteractiveUi?.(state.conversationId));
+    const isInteractive = (): boolean => Boolean(state && options.hasInteractiveUi?.(state.conversationId));
     const emitEffect = (effect: DaemonUiEffect): void => {
       if (!state) return;
       options.onUiEffect?.(state.conversationId, effect);
@@ -1266,15 +1274,69 @@ export async function createPiExtensionBridge(
       getLeafId: () => entries.at(-1)?.id ?? null,
     };
     const modelRegistry = {
-      getAll: () => (options.modelRuntime ? options.modelRuntime.getAllModels() : options.models.getModels?.() ?? []),
+      getAll: () => (options.modelRuntime ? [...options.modelRuntime.getModels()] : options.models.getModels?.() ?? []),
       getAvailable: () =>
-        options.modelRuntime ? options.modelRuntime.getAvailableSnapshot() : options.models.getModels?.() ?? [],
+        options.modelRuntime ? [...options.modelRuntime.getAvailableSnapshot()] : options.models.getModels?.() ?? [],
       find: (provider: string, id: string) =>
         options.modelRuntime ? options.modelRuntime.getModel(provider, id) : options.models.getModel?.(provider, id),
-      getApiKey: async (m: Model<Api>) => {
+      getProvider: (provider: string) => options.modelRuntime?.getProvider(provider),
+      getProviderDisplayName: (provider: string) => options.modelRuntime?.getProvider(provider)?.name ?? provider,
+      getProviderAuthStatus: (provider: string) => options.modelRuntime?.getProviderAuthStatus(provider),
+      hasConfiguredAuth: (m: Model<Api>) => options.modelRuntime?.hasConfiguredAuth(m.provider) ?? false,
+      isUsingOAuth: (m: Model<Api>) => options.modelRuntime?.isUsingOAuth(m.provider) ?? false,
+      getRegisteredProviderConfig: (provider: string) => options.modelRuntime?.getRegisteredProviderConfig(provider),
+      getRegisteredNativeProvider: (provider: string) => options.modelRuntime?.getRegisteredNativeProvider(provider),
+      getRegisteredProviderIds: () => options.modelRuntime?.getRegisteredProviderIds() ?? [],
+      refresh: async (refreshOptions?: Parameters<ModelRuntime["refresh"]>[0]) =>
+        options.modelRuntime?.refresh(refreshOptions),
+      getProviderAuth: async (provider: string) => options.modelRuntime?.getAuth(provider),
+      getApiKeyForProvider: async (provider: string): Promise<string | undefined> => {
         if (!options.modelRuntime) return undefined;
-        const auth = await options.modelRuntime.getAuth(m);
-        return auth && "apiKey" in auth ? (auth as { apiKey?: string }).apiKey : undefined;
+        try {
+          return (await options.modelRuntime.getAuth(provider))?.auth.apiKey;
+        } catch {
+          return undefined;
+        }
+      },
+      getApiKeyAndHeaders: async (m: Model<Api>) => {
+        if (!options.modelRuntime) {
+          return { ok: false as const, error: `No API key found for "${m.provider}"` };
+        }
+        try {
+          const resolution = await options.modelRuntime.getAuth(m);
+          if (!resolution) {
+            const compatibility = options.modelRuntime.getCompatibilityRequestConfig(m);
+            if (compatibility.authHeader) {
+              return { ok: false as const, error: `No API key found for "${m.provider}"` };
+            }
+            return { ok: true as const, headers: compatibility.headers };
+          }
+          return {
+            ok: true as const,
+            apiKey: resolution.auth.apiKey,
+            headers: resolution.auth.headers,
+            ...(resolution.auth.baseUrl ? { baseUrl: resolution.auth.baseUrl } : {}),
+            env: resolution.env,
+          };
+        } catch (error) {
+          const cause = error instanceof Error ? error.cause : undefined;
+          const message = cause instanceof Error ? cause.message : error instanceof Error ? error.message : String(error);
+          return {
+            ok: false as const,
+            error:
+              message === "authHeader requires a resolved API key"
+                ? `No API key found for "${m.provider}"`
+                : message,
+          };
+        }
+      },
+      getApiKey: async (m: Model<Api>): Promise<string | undefined> => {
+        if (!options.modelRuntime) return undefined;
+        try {
+          return (await options.modelRuntime.getAuth(m))?.auth.apiKey;
+        } catch {
+          return undefined;
+        }
       },
       registerProvider: registerProviderIntoModels,
       unregisterProvider: unregisterProviderFromModels,
@@ -1402,7 +1464,16 @@ export async function createPiExtensionBridge(
     };
     return {
       ui,
-      hasUI: interactive,
+      // Pi's ExtensionMode: "rpc" while an interactive client answers dialogs
+      // (like Pi's RPC mode, `ui.custom()` has no terminal and returns undefined,
+      // so never "tui"); otherwise "print", which has no dialog UI.
+      // Accessors, because a client can attach or detach while a context is in use.
+      get mode() {
+        return isInteractive() ? "rpc" : "print";
+      },
+      get hasUI() {
+        return isInteractive();
+      },
       cwd,
       sessionManager,
       modelRegistry,
@@ -1918,8 +1989,7 @@ export async function createPiExtensionBridge(
 
     const abortController = new AbortController();
     const baseCtx = makeExtensionContext(state, meta, abortController.signal);
-    const toolCtx = {
-      ...baseCtx,
+    const toolCtx = extendContext(baseCtx, {
       tools: [],
       executeTool: async (nestedName: string, nestedArgs: unknown) => {
         const nested = await api.executeTool(nestedName, (nestedArgs ?? {}) as JsonObject, context);
@@ -1934,7 +2004,7 @@ export async function createPiExtensionBridge(
           isError: nested.isError,
         };
       },
-    } as unknown as ExtensionToolContext;
+    }) as unknown as ExtensionToolContext;
     try {
       const result = await toolDef.execute(
         api.callId,
@@ -2516,8 +2586,7 @@ export async function createPiExtensionBridge(
       if (!command) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
-      const cmdCtx = {
-        ...baseCtx,
+      const cmdCtx = extendContext(baseCtx, {
         ui: {
           ...baseCtx.ui,
           notify: (msg: string) => {
@@ -2535,7 +2604,7 @@ export async function createPiExtensionBridge(
         navigateTree: async () => ({ cancelled: true }),
         switchSession: async () => ({ cancelled: true }),
         reload: async () => {},
-      };
+      });
       await command.handler(args, cmdCtx as never);
       await persistDirtyEntries(state, undefined, context);
       return {
@@ -2558,15 +2627,14 @@ export async function createPiExtensionBridge(
       if (!matched) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
-      const scCtx = {
-        ...baseCtx,
+      const scCtx = extendContext(baseCtx, {
         ui: {
           ...baseCtx.ui,
           notify: (msg: string) => {
             notifications.push(String(msg));
           },
         },
-      };
+      });
       await matched.handler(scCtx as never);
       await persistDirtyEntries(state, undefined, context);
       return {
