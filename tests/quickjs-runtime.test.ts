@@ -287,7 +287,7 @@ describe("QuickJsRuntime", () => {
           || (parseErrorGetter.terminationReason === "runtime_error" && parseErrorGetter.error?.includes("QuickJS memory limit exceeded")),
       ).toBe(true);
 
-      // Oversized host rejections must copy through runHostCopy and fail cleanly without WASM faults.
+      // Oversized host rejections, payloads, and guest source must fail cleanly without null-pointer WASM faults.
       const hugeHostError = await runtime.execute(
         'await tools.call({ ref: "fixture.fail", args: {} }); return "ok";',
         async () => { throw new Error("x".repeat(48 * 1024 * 1024)); },
@@ -295,6 +295,22 @@ describe("QuickJsRuntime", () => {
       );
       expect(hugeHostError.terminationReason).toBe("runtime_error");
       expect(hugeHostError.error).toContain("QuickJS memory limit exceeded");
+
+      const hugeSource = await runtime.execute(
+        `return "${"x".repeat(48 * 1024 * 1024)}";`,
+        async () => undefined,
+        small,
+      );
+      expect(hugeSource.terminationReason).toBe("runtime_error");
+      expect(hugeSource.error).toContain("QuickJS memory limit exceeded");
+
+      const hugePayload = await runtime.execute(
+        'return π.big.length;',
+        async () => undefined,
+        { ...small, strings: { big: "x".repeat(48 * 1024 * 1024) } },
+      );
+      expect(hugePayload.terminationReason).toBe("runtime_error");
+      expect(hugePayload.error).toContain("QuickJS memory limit exceeded");
 
       // Teardown must not run guest microtasks queued during result serialization after completion.
       const postReturnMicrotask = await runtime.execute(

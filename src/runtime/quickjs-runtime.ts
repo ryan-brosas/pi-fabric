@@ -52,26 +52,23 @@ interface QuickJsInstance {
   readonly module: QuickJsModule;
   /** Sets the guest's budget above the heap this instance started with. */
   limitGrowth(bytes: number): void;
-  /** Whether the heap has outgrown the budget; the guest must then stop. */
+  /** Whether the heap has outgrown the budget or a host-side wasm allocation failed; the guest must then stop. */
   readonly exceeded: () => boolean;
-  /** Runs pure host-to-guest JSON ingestion without invoking guest code, so an oversized host result fails cleanly without a null-pointer write. */
-  runHostCopy<T>(run: () => T): T;
 }
 
 /**
  * One wasm instance per guest context. The bundled build's
- * \`malloc_usable_size\` returns 0, so QuickJS's own limit misses the bytes held
+ * `malloc_usable_size` returns 0, so QuickJS's own limit misses the bytes held
  * by separate allocations (#465). Every allocation still comes from the wasm
  * heap, so its size bounds them all; a heap shared between guests could not be
  * attributed to one of them, and never shrinks.
  *
  * Going over the budget marks the instance, and the interrupt handler stops
- * the guest. Growth is not simply refused at the budget: quickjs-emscripten
- * does not check its own small allocations, and writes through a null pointer
- * when one fails. Once a budget is armed, any growth past the headroom fails
- * outright by default; only pure native JSON.parse host-result ingestion
- * temporarily lifts that refusal so copying a large host result never fails
- * halfway.
+ * the guest. Growth past the headroom (or padded allocator overshoot above the
+ * budget) fails outright. Because quickjs-emscripten's JS wrappers do not check
+ * `wasm._malloc()` for 0 before writing into wasm memory, wrapping `wasm._malloc`
+ * converts any failed host-side allocation into an immediate RangeError and marks
+ * the instance exceeded instead of writing through address 0.
  *
  * The bundled variant compiles its inlined wasm bytes; hosts that forbid that
  * (Cloudflare Workers) pass a precompiled WebAssembly.Module of the same build.
@@ -91,7 +88,16 @@ const createQuickJsInstance = async (wasmModule?: WebAssembly.Module): Promise<Q
   const memory = module.getWasmMemory();
   const initialBytes = memory.buffer.byteLength;
   let budgetBytes = Number.POSITIVE_INFINITY;
-  let hostCopyDepth = 0;
+  let mallocFailed = false;
+  const rawMalloc = wasm._malloc;
+  wasm._malloc = (bytes: number): number => {
+    const ptr = rawMalloc(bytes);
+    if (ptr === 0) {
+      mallocFailed = true;
+      throw new RangeError("QuickJS memory limit exceeded");
+    }
+    return ptr;
+  };
   const grow = memory.grow.bind(memory);
   memory.grow = (pages) => {
     const current = memory.buffer.byteLength;
@@ -100,7 +106,7 @@ const createQuickJsInstance = async (wasmModule?: WebAssembly.Module): Promise<Q
       // The allocator first asks for more than it needs and retries with less
       // when growing throws, so refuse the padded sizes before spending headroom.
       const padded = next > current * MINIMUM_HEAP_GROWTH + WASM_PAGE_BYTES;
-      if (hostCopyDepth === 0 && (padded || next > budgetBytes + STOP_HEADROOM_BYTES)) {
+      if (padded || next > budgetBytes + STOP_HEADROOM_BYTES) {
         throw new RangeError("QuickJS memory limit reached");
       }
     }
@@ -111,11 +117,7 @@ const createQuickJsInstance = async (wasmModule?: WebAssembly.Module): Promise<Q
     // Growth comes in steps of at least 5%, so a guest inside its limit may
     // already own a heap that much larger.
     limitGrowth(bytes) { budgetBytes = (initialBytes + bytes) * MINIMUM_HEAP_GROWTH; },
-    exceeded: () => memory.buffer.byteLength > budgetBytes,
-    runHostCopy(run) {
-      hostCopyDepth++;
-      try { return run(); } finally { hostCopyDepth--; }
-    },
+    exceeded: () => mallocFailed || memory.buffer.byteLength > budgetBytes,
   };
 };
 
@@ -1276,35 +1278,41 @@ export class QuickJsRuntime {
       return changed ? out : value;
     };
     const copyHostJson = (value: unknown): any => {
-      const copied = instance.runHostCopy(() => {
-        if (value === undefined) return { value: context.undefined };
-        if (value === null) return { value: context.null };
-        if (typeof value === "string") return { value: context.newString(value) };
-        if (typeof value === "boolean") return { value: value ? context.true : context.false };
-        if (typeof value === "number") {
-          return { value: Number.isFinite(value) ? context.newNumber(value) : context.null };
+      if (value === undefined) return context.undefined;
+      if (value === null) return context.null;
+      if (typeof value === "string") {
+        const handle = context.newString(value);
+        if (instance.exceeded()) {
+          stopForMemory();
+          throw new Error(memoryMessage);
         }
-        const serialized = context.newString(jsonText(value));
-        try {
-          return context.callFunction(jsonParse, jsonObject, serialized);
-        } finally {
-          serialized.dispose();
-        }
-      });
+        return handle;
+      }
+      if (typeof value === "boolean") return value ? context.true : context.false;
+      if (typeof value === "number") {
+        return Number.isFinite(value) ? context.newNumber(value) : context.null;
+      }
+      const serialized = context.newString(jsonText(value));
+      let parsed: any;
+      try {
+        parsed = context.callFunction(jsonParse, jsonObject, serialized);
+      } finally {
+        if (!instance.exceeded()) serialized.dispose();
+      }
       if (instance.exceeded()) {
         stopForMemory();
         throw new Error(memoryMessage);
       }
-      if (copied.error) {
+      if (parsed.error) {
         cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         try {
-          return context.unwrapResult(copied);
+          return context.unwrapResult(parsed);
         } finally {
           if (instance.exceeded()) stopForMemory();
           else if (interruptedByCpu || interruptedByDeadline || Date.now() > executionDeadlineAt) expireDeadline();
         }
       }
-      return copied.value;
+      return parsed.value;
     };
     const toGuestValueHandle = (reference: string, value: unknown): any => {
       if (
@@ -1326,10 +1334,22 @@ export class QuickJsRuntime {
     let interruptedByCpu = false;
     let cpuDeadlineAt = Infinity;
     const pumpJobs = () => {
+      if (instance.exceeded()) {
+        stopForMemory();
+        return undefined;
+      }
       cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
-      const jobs = runtime.executePendingJobs();
-      if (instance.exceeded()) stopForMemory();
-      return jobs;
+      try {
+        const jobs = runtime.executePendingJobs();
+        if (instance.exceeded()) stopForMemory();
+        return jobs;
+      } catch (error) {
+        if (instance.exceeded()) {
+          stopForMemory();
+          return undefined;
+        }
+        throw error;
+      }
     };
     runtime.setMemoryLimit(options.memoryLimitBytes);
     instance.limitGrowth(options.memoryLimitBytes);
@@ -1555,6 +1575,12 @@ export class QuickJsRuntime {
       try {
         cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         promise.resolve(handle);
+      } catch (error) {
+        if (instance.exceeded()) {
+          stopForMemory();
+          return;
+        }
+        throw error;
       } finally {
         if (!instance.exceeded()) handle.dispose();
       }
@@ -1565,42 +1591,48 @@ export class QuickJsRuntime {
       }
     };
     const deliverOutcome = (promise: any, outcome: FabricJournalOutcome): void => {
-      if (outcome.ok) {
-        const handle = outcome.json === undefined
-          ? context.undefined
-          : copyHostJson(JSON.parse(outcome.json));
-        resolveHostPromise(promise, handle);
-        return;
-      }
-      if (instance.exceeded()) {
-        stopForMemory();
-        return;
-      }
-      const metadata = outcome.bashExit ? copyHostJson(outcome.bashExit) : undefined;
-      if (instance.exceeded()) {
-        stopForMemory();
-        return;
-      }
-      let errorHandle: any;
       try {
-        errorHandle = createGuestError(outcome.message);
-        if (!instance.exceeded()) {
-          if (metadata) context.setProp(errorHandle, "__fabricBashExit", metadata);
-          for (const [key, value] of outcome.fields ?? []) {
-            if (instance.exceeded()) break;
-            const field = context.newNumber(value);
-            try { context.setProp(errorHandle, key, field); }
-            finally { if (!instance.exceeded()) field.dispose(); }
+        if (outcome.ok) {
+          const handle = outcome.json === undefined
+            ? context.undefined
+            : copyHostJson(JSON.parse(outcome.json));
+          resolveHostPromise(promise, handle);
+          return;
+        }
+        if (instance.exceeded()) {
+          stopForMemory();
+          return;
+        }
+        const metadata = outcome.bashExit ? copyHostJson(outcome.bashExit) : undefined;
+        if (instance.exceeded()) {
+          stopForMemory();
+          return;
+        }
+        let errorHandle: any;
+        try {
+          errorHandle = createGuestError(outcome.message);
+          if (!instance.exceeded()) {
+            if (metadata) context.setProp(errorHandle, "__fabricBashExit", metadata);
+            for (const [key, value] of outcome.fields ?? []) {
+              if (instance.exceeded()) break;
+              const field = context.newNumber(value);
+              try { context.setProp(errorHandle, key, field); }
+              finally { if (!instance.exceeded()) field.dispose(); }
+            }
+            if (!instance.exceeded()) promise.reject(errorHandle);
           }
-          if (!instance.exceeded()) promise.reject(errorHandle);
+        } finally {
+          if (!instance.exceeded()) {
+            metadata?.dispose();
+            errorHandle?.dispose();
+          }
         }
-      } catch {
-        if (instance.exceeded()) stopForMemory();
-      } finally {
-        if (!instance.exceeded()) {
-          metadata?.dispose();
-          errorHandle?.dispose();
+      } catch (error) {
+        if (instance.exceeded()) {
+          stopForMemory();
+          return;
         }
+        throw error;
       }
       if (instance.exceeded()) {
         stopForMemory();
@@ -1678,7 +1710,7 @@ export class QuickJsRuntime {
           settleJournaled(seq, "fabric.$timer", args, promise, undefined, () => ({ ok: true }));
           return;
         }
-        promise.resolve(context.undefined);
+        resolveHostPromise(promise, context.undefined);
         pumpJobs();
       }, ms);
       timer.unref?.();
