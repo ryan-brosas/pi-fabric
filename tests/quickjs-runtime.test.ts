@@ -330,6 +330,23 @@ describe("QuickJsRuntime", () => {
       expect(timerSpin.terminationReason).toBe("timed_out");
       expect(timerLoopDispatched).toBe(false);
 
+      // Hard timeouts retain valid __fabricEmitted snapshots while bounding hostile getters.
+      const timeoutRetainsEmitted = await runtime.execute(
+        '(globalThis as any).__fabricEmitted.push({ type: "image", data: "aGVsbG8=", mimeType: "image/png" }); await new Promise(() => {});',
+        async () => undefined,
+        { ...small, timeoutMs: 100 },
+      );
+      expect(timeoutRetainsEmitted.terminationReason).toBe("timed_out");
+      expect(timeoutRetainsEmitted.emitted).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }]);
+
+      const timeoutHostileEmittedSpin = await runtime.execute(
+        '(globalThis as any).__fabricEmitted.push({ get x() { for (;;) {} } }); await new Promise(() => {});',
+        async () => undefined,
+        { ...small, timeoutMs: 100, maxCpuSliceMs: 25 },
+      );
+      expect(timeoutHostileEmittedSpin.terminationReason).toBe("timed_out");
+      expect(timeoutHostileEmittedSpin.emitted).toEqual([]);
+
       expect(await runtime.execute("return 42;", async () => undefined, small)).toMatchObject({
         terminationReason: "completed",
         value: 42,

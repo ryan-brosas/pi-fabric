@@ -1332,6 +1332,7 @@ export class QuickJsRuntime {
     let interruptedByDeadline = false;
     let interruptedByCpu = false;
     let cpuDeadlineAt = Infinity;
+    let postStopSnapshotDeadlineAt = 0;
     const pumpJobs = () => {
       if (instance.exceeded()) {
         stopForMemory();
@@ -1354,7 +1355,9 @@ export class QuickJsRuntime {
     instance.limitGrowth(options.memoryLimitBytes);
     runtime.setMaxStackSize(QUICKJS_MAX_STACK_SIZE_BYTES);
     runtime.setInterruptHandler(() => {
-      if (options.signal?.aborted === true || instance.exceeded()) return true;
+      if (instance.exceeded()) return true;
+      if (postStopSnapshotDeadlineAt > 0) return Date.now() > postStopSnapshotDeadlineAt;
+      if (options.signal?.aborted === true) return true;
       if (interruptedByCpu || Date.now() > cpuDeadlineAt) {
         interruptedByCpu = true;
         return true;
@@ -1394,31 +1397,33 @@ export class QuickJsRuntime {
       return value;
     };
     const emittedSnapshot = (): unknown[] => {
-      if (
-        instance.exceeded() ||
-        cancelled ||
-        options.signal?.aborted === true ||
-        timedOut ||
-        interruptedByCpu ||
-        interruptedByDeadline ||
-        Date.now() > executionDeadlineAt
-      ) {
+      if (instance.exceeded() || cancelled || options.signal?.aborted === true) {
         return [];
       }
+      const budgetMs = Math.min(options.maxCpuSliceMs ?? 50, 50);
+      postStopSnapshotDeadlineAt = Date.now() + budgetMs;
       try {
-        cpuDeadlineAt = Date.now() + (options.maxCpuSliceMs ?? Infinity);
         const handle = context.getProp(context.global, "__fabricEmitted");
         if (instance.exceeded()) {
           stopForMemory();
           return [];
         }
-        if (options.signal?.aborted || interruptedByCpu || interruptedByDeadline || Date.now() > executionDeadlineAt) {
-          handle.dispose();
-          return [];
+        try {
+          const value = context.dump(handle);
+          if (instance.exceeded()) {
+            stopForMemory();
+            return [];
+          }
+          return Array.isArray(value) ? value : [];
+        } finally {
+          if (!instance.exceeded()) handle.dispose();
         }
-        try { const value = dumpGuest(handle, true); return Array.isArray(value) ? value : []; }
-        finally { if (!instance.exceeded()) handle.dispose(); }
-      } catch { return []; }
+      } catch {
+        if (instance.exceeded()) stopForMemory();
+        return [];
+      } finally {
+        postStopSnapshotDeadlineAt = 0;
+      }
     };
     const logs: string[] = [];
     const maxLogChars = options.maxLogChars ?? 100_000;
