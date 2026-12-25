@@ -37,15 +37,17 @@ afterEach(() => {
   }
 });
 
-const makeExecTool = (maxOutputChars: number) => {
+const makeExecTool = (maxOutputChars: number, persistence = false) => {
   const config = structuredClone(DEFAULT_FABRIC_CONFIG);
   config.executor.maxOutputChars = maxOutputChars;
+  const execution = new FabricExecutionService(new ActionRegistry(), config);
+  if (persistence) execution.nativeCodemode.setPersistence(vi.fn());
   const state = {
     config,
     ensure: async () => {},
     claimHandoff: async () => undefined,
     prewalk: new PrewalkController(),
-    execution: new FabricExecutionService(new ActionRegistry(), config),
+    execution,
   } as unknown as FabricState;
   return createFabricExecTool(state, defaultCodePreviewSettings(), new Map(), (tool) => tool);
 };
@@ -62,6 +64,21 @@ const execContext = {
 
 const textOf = (result: { content: { type: string; text?: string }[] }): string =>
   result.content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n");
+
+it("distinguishes automatic store setup from explicit discovery with the same projected trace", async () => {
+  const run = async (persistence: boolean, code: string) => {
+    const result = await makeExecTool(1_500, persistence).execute("progress", { code }, undefined, undefined, execContext);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain("probe failure");
+    return textOf(result);
+  };
+  const fail = 'throw new Error("probe failure");';
+  const explicit = 'await searchTools("foo"); await tools.call({ ref: "native.load", args: {} });';
+  expect(await run(false, explicit + fail)).toContain("fabric.discovery.compatibility; native.load");
+  const automatic = await run(true, fail);
+  expect(automatic).toContain("Check for partial changes before retrying mutations.");
+  expect(automatic).not.toContain("native.load");
+});
 
 describe("fabric_exec output truncation spill", () => {
   it("leaves fabric_exec output untouched with no spill file when within maxOutputChars", async () => {

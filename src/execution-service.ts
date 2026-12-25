@@ -148,6 +148,7 @@ const stopOwnedWork = async (
 
 export interface FabricExecutionResult {
   success: boolean;
+  nativeStoreBootstrap?: true;
   kernel?: FabricKernel;
   value: unknown;
   logs: string[];
@@ -1307,6 +1308,7 @@ export class FabricExecutionService {
     let nativeCatalogSnapshot: ReturnType<typeof loadNativeCatalog> | undefined;
     const nativeCatalog = (context: typeof baseContext) => nativeCatalogSnapshot ??= loadNativeCatalog(context);
     let nativeFinished = false;
+    let nativeStoreBootstrap = false;
     let sandboxResult: FabricSandboxResult;
     let hostCall: FabricHostCall | undefined;
     const sandboxBase = {
@@ -1643,6 +1645,8 @@ export class FabricExecutionService {
                   return matches.map(action => ({ name: action.ref, description: action.description }));
                 }
                 if (ref === "fabric.$allTools") {
+                  // Projected search and setup calls look identical. A journal may replay setup without tracing it.
+                  nativeStoreBootstrap = !journal && !python && sandboxBase.nativeStoreEnabled && codemodeProfile === "additive";
                   const { actions } = await this.registry.listDetailed({ limit: 1_000 }, callContext, visibleAction);
                   return actions.map(action => ({ name: action.ref, description: action.description }));
                 }
@@ -2073,6 +2077,7 @@ export class FabricExecutionService {
       // Guest and provider error text may embed tool output or source
       // literals, so the durable trace records only safe causes.
       trace: traceRecorder.seal(runOutcome, phases),
+      ...(!succeeded && nativeStoreBootstrap ? { nativeStoreBootstrap: true as const } : {}),
       ...(assessment ? { assessment: assessment.seal(runOutcome) } : {}),
       elapsedMs: performance.now() - startedAt,
       ...(sandboxResult.error

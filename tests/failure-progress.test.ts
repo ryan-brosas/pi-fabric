@@ -69,6 +69,38 @@ describe("formatFailureProgress", () => {
     }]))).toBeUndefined();
   });
 
+  const setup = ["fabric.discovery.compatibility", "native.load"].map((ref, sequence) => ({
+    type: "call" as const, ref, sequence, args: {}, outcome: "succeeded" as const,
+  }));
+
+  it("warns about a failed command without reporting setup as completed work", () => {
+    const run = trace("failed", [...setup, {
+      type: "call", sequence: 2, ref: "pi.bash", args: {}, outcome: "failed",
+    }]);
+    expect(formatFailureProgress(run, true)).toBe("Check for partial changes before retrying mutations.");
+    expect(formatFailureProgress(run)).toContain("fabric.discovery.compatibility; native.load");
+    expect(run.operations.map(op => op.ref)).toEqual(["fabric.discovery.compatibility", "native.load", "pi.bash"]);
+  });
+
+  it("reserves all eight completion slots for user work after setup", () => {
+    const edits = Array.from({ length: 9 }, (_, i) => ({
+      type: "call" as const, sequence: i + 2, ref: "pi.edit", args: { path: `${i}.ts` }, outcome: "succeeded" as const,
+    }));
+    const text = formatFailureProgress(trace("timed_out", [...setup, ...edits]), true);
+    expect(text).toContain("pi.edit(7.ts); +1 more");
+    expect(text).toContain("inspect before repeating mutations");
+    expect(text).not.toContain("native.load");
+  });
+
+  it("keeps explicit discovery and later load calls visible", () => {
+    const explicit = { ...setup[0]!, args: { query: "foo" } };
+    const text = formatFailureProgress(trace("failed", [explicit, setup[1]!]), true);
+    expect(text).toContain("fabric.discovery.compatibility; native.load");
+    expect(formatFailureProgress(trace("failed", [setup[0]!]), true)).toContain("fabric.discovery.compatibility");
+    const later = { ...setup[1]!, sequence: 2 };
+    expect(formatFailureProgress(trace("failed", [...setup, later]), true)).toContain("native.load.");
+  });
+
   it("bounds long call lists and paths", () => {
     const operations: FabricExecutionTraceV1["operations"] = Array.from(
       { length: 12 },
