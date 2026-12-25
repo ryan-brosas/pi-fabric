@@ -80,7 +80,10 @@ export function activeBudgetState(): BudgetLedgerState | undefined {
  * variables that descendants inherit. Only call at the tree root (depth 0)
  * when no budget has been inherited and a positive budget is configured.
  */
-export function initBudgetLedger(budget: number): BudgetLedgerState {
+export function initBudgetLedger(
+  budget: number,
+  options?: { seedProcessEnv?: boolean },
+): BudgetLedgerState {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-budget-"));
   const file = path.join(directory, "cost.jsonl");
   try {
@@ -90,9 +93,11 @@ export function initBudgetLedger(budget: number): BudgetLedgerState {
     throw error;
   }
   const id = randomUUID().replaceAll("-", "").slice(0, 16);
-  process.env[ENV_BUDGET] = String(budget);
-  process.env[ENV_BUDGET_FILE] = file;
-  process.env[ENV_BUDGET_ID] = id;
+  if (options?.seedProcessEnv !== false) {
+    process.env[ENV_BUDGET] = String(budget);
+    process.env[ENV_BUDGET_FILE] = file;
+    process.env[ENV_BUDGET_ID] = id;
+  }
   return { budget, file, id };
 }
 

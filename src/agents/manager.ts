@@ -802,6 +802,8 @@ export class AgentManager {
   readonly #piModelPreparations = new Map<string, Promise<string | undefined>>();
   readonly #budget: BudgetLedgerState | undefined;
   readonly #budgetOwned: boolean;
+  readonly #budgetSeededProcessEnv: boolean;
+  readonly #budgetIsolated: boolean;
   readonly #uiListeners = new Set<() => void>();
   readonly #activeWaiters = new Map<string, number>();
   readonly #runWaiters = new Map<string, Set<(result: AgentRunResult) => void>>();
@@ -850,6 +852,8 @@ export class AgentManager {
       onRunEvent?: (event: FabricAgentRunEventV1) => void;
       /** agents.childQuestions "route": answer a child dialog via parent UI or a decision. */
       onChildQuestion?: (request: AgentChildQuestionRequest) => Promise<AgentChildQuestionResponse>;
+      /** Keep this manager's budget ledger private instead of reading or mutating process.env. */
+      isolateBudgetLedger?: boolean;
       preparePiModel?: (model: string | undefined, options?: { modelMatch?: FabricModelMatch }) => Promise<string | void>;
       resolveHandoffCompactionBudget?: (model: string | undefined, cwd: string) => Promise<FabricCompactionBudget>;
       resolveParticipantGuidance?: AgentParticipantGuidanceResolver;
@@ -923,14 +927,17 @@ export class AgentManager {
       options.projectRoot ?? process.env.PI_FABRIC_PROJECT_ROOT ?? cwd;
     this.#hostId = options.hostId ?? process.env.PI_FABRIC_HOST_ID;
     this.#identityId = options.identityId ?? process.env.PI_FABRIC_IDENTITY_ID;
-    const inheritedBudget = activeBudgetState();
+    const isolateBudget = options.isolateBudgetLedger === true;
+    const inheritedBudget = isolateBudget ? undefined : activeBudgetState();
     this.#budget =
       inheritedBudget ??
       (this.#currentDepth === 0 && config.budgetUsd > 0
-        ? initBudgetLedger(config.budgetUsd)
+        ? initBudgetLedger(config.budgetUsd, { seedProcessEnv: !isolateBudget })
         : undefined);
     this.#budgetOwned =
       !inheritedBudget && this.#currentDepth === 0 && config.budgetUsd > 0;
+    this.#budgetIsolated = isolateBudget;
+    this.#budgetSeededProcessEnv = this.#budgetOwned && !isolateBudget;
     const adapters: AgentTransportAdapter[] = [
       new ProcessTransport(),
       new TmuxTransport(),
@@ -1315,6 +1322,13 @@ export class AgentManager {
         throw new Error('holdQuestions requires agents.childQuestions "route" and a runner that declares questions');
       }
     }
+    if (request.maxTurns !== undefined && (!Number.isInteger(request.maxTurns) || request.maxTurns < 1)) {
+      throw new Error("maxTurns must be a positive integer");
+    }
+    const effectiveMaxTurns =
+      request.maxTurns !== undefined && this.config.maxTurnsPerChild > 0
+        ? Math.min(request.maxTurns, this.config.maxTurnsPerChild)
+        : request.maxTurns ?? (this.config.maxTurnsPerChild > 0 ? this.config.maxTurnsPerChild : undefined);
     const scope = launchScope(request.scope, request.inheritedScope);
     checkedTraceContext(request);
     const thinkingBounds = this.childThinkingBounds(request.thinkingBounds);
@@ -1690,8 +1704,8 @@ export class AgentManager {
         ...(this.config.maxTokensPerChild > 0
           ? ["--max-tokens", String(this.config.maxTokensPerChild)]
           : []),
-        ...(this.config.maxTurnsPerChild > 0
-          ? ["--max-turns", String(this.config.maxTurnsPerChild)]
+        ...(effectiveMaxTurns && effectiveMaxTurns > 0
+          ? ["--max-turns", String(effectiveMaxTurns)]
           : []),
         "--transport",
         adapter.kind,
@@ -1749,6 +1763,11 @@ export class AgentManager {
         ...(worktree ? ["--worktree", worktree] : []),
         ...(writePolicy ? ["--write-policy", JSON.stringify(writePolicy)] : []),
         ...(scope ? ["--scope", JSON.stringify(scope)] : []),
+        ...(this.#budget
+          ? ["--budget-ledger", JSON.stringify(this.#budget)]
+          : this.#budgetIsolated
+            ? ["--budget-ledger", "none"]
+            : []),
         "--lineage",
         JSON.stringify(lineage),
         ...(traceContext ? ["--trace-context", JSON.stringify(traceContext)] : []),
@@ -3091,7 +3110,7 @@ export class AgentManager {
         await removeTree(path.dirname(this.#budget.file)).catch(() => undefined);
       }
     }
-    if (this.#budgetOwned) clearOwnedBudgetEnv();
+    if (this.#budgetSeededProcessEnv) clearOwnedBudgetEnv();
     this.#sharedDaemonRunner?.close();
     this.#sharedDaemonRunner = undefined;
     this.#sharedDaemonRunnerPromise = undefined;

@@ -1,5 +1,6 @@
 import type { FabricModelAliases } from "../core/model-aliases.js";
 import { DaemonShard } from "./shard.js";
+import type { AgentChildQuestionRequest } from "../agents/types.js";
 import type {
   DaemonAnswerApprovalParams,
   DaemonBashExecParams,
@@ -150,12 +151,14 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       onConversationUpdated: (summary) => send({ type: "event", event: { kind: "conversation_updated", summary } }),
       onApprovalRequested: (approval) => send({ type: "event", event: { kind: "approval_requested", approval } }),
       onUiEffect: (conversationId, effect) => send({ type: "event", event: { kind: "ui_effect", conversationId, effect } }),
-      requestUiPrompt: (conversationId, prompt) =>
-        callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt }),
+      requestUiPrompt: (conversationId, prompt, requestId) =>
+        callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt, requestId }),
+      cancelUiPrompt: (requestId) => send({ type: "event", event: { kind: "cancel_ui_prompt", requestId } }),
       onSubmissionSettled: (settled) => send({ type: "event", event: { kind: "submission_settled", ...settled } }),
     },
   });
 
+  const childQuestions = new Map<string, AbortController>();
   const dispatch = async (method: string, params: unknown): Promise<unknown> => {
     switch (method) {
       case "status":
@@ -238,7 +241,39 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       case "conversation.syncUiState":
         await shard.syncUiClientState(params as DaemonSyncUiClientStateParams);
         return { ok: true };
+      case "conversation.childQuestion": {
+        const p = params as {
+          questionId: string;
+          conversationId: string;
+          request: Omit<AgentChildQuestionRequest, "signal" | "onDecision">;
+          questionRenderers?: boolean;
+        };
+        const controller = new AbortController();
+        childQuestions.set(p.questionId, controller);
+        try {
+          const response = await shard.routeChildQuestion(
+            p.conversationId,
+            {
+              ...p.request,
+              signal: controller.signal,
+              onDecision: (decisionId) =>
+                send({ type: "event", event: { kind: "child_question_decision", questionId: p.questionId, decisionId } }),
+            },
+            { questionRenderers: p.questionRenderers === true },
+          );
+          return response ?? null;
+        } finally {
+          childQuestions.delete(p.questionId);
+        }
+      }
+      case "conversation.childQuestionCancel": {
+        const { questionId, withdrawn } = params as { questionId: string; withdrawn?: boolean };
+        const reason = withdrawn ? Object.assign(new Error("Child withdrew question"), { name: "ChildQuestionWithdrawnError" }) : undefined;
+        childQuestions.get(questionId)?.abort(reason);
+        return { ok: true };
+      }
       case "close":
+        for (const controller of childQuestions.values()) controller.abort();
         await shard.close();
         setImmediate(() => process.exit(0));
         return { ok: true };
@@ -266,13 +301,13 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
     }
   });
 
-  process.on("disconnect", () => {
+  const shutdown = (): void => {
+    for (const controller of childQuestions.values()) controller.abort();
     void shard.close().finally(() => process.exit(0));
-  });
+  };
+  process.on("disconnect", shutdown);
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.once(sig, () => {
-      void shard.close().finally(() => process.exit(0));
-    });
+    process.once(sig, shutdown);
   }
 
   send({ type: "ready", shardId: config.shardId, pid: process.pid });

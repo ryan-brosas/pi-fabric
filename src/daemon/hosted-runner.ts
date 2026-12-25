@@ -97,7 +97,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
   let clientPromise: Promise<FabricDaemonClient> | undefined = options.client
     ? Promise.resolve(options.client)
     : undefined;
-  const ownsClient = !options.client;
+  let ownsClient = !options.client;
   const watches = new Map<string, ActiveWatch>();
   let closed = false;
 
@@ -110,10 +110,12 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       if (existing && !existing.closed) return existing;
       if (clientPromise === current) {
         clientPromise = FabricDaemonClient.ensureConnected(options);
+        ownsClient = true;
       }
       return clientPromise!;
     }
     clientPromise = FabricDaemonClient.ensureConnected(options);
+    ownsClient = true;
     return clientPromise;
   };
 

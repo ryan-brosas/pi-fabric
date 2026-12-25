@@ -3,11 +3,12 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { normalizeScope } from "../src/scope.js";
 import { encodeWireMessage, NdjsonDecoder, type DaemonPendingApproval } from "../src/daemon/protocol.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
@@ -371,6 +372,509 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(conversations.length).toBe(1);
     expect(conversations[0]!.name).toBe("helper");
   });
+
+  it("routes non-pi-durable runner requests through AgentManager and honors agents.launchWrapper", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-work-");
+    const root = makeTempDir("pf-daemon-ext-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const wrapperMarker = path.join(root, "wrapper-env.json");
+    const fakeWrapper = path.join(root, "fake-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        `fs.writeFileSync(${JSON.stringify(wrapperMarker)}, JSON.stringify({ cwd: process.env.PI_FABRIC_LAUNCH_CWD, runId: process.env.PI_FABRIC_LAUNCH_RUN_ID }));`,
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeClaude = path.join(root, "fake-claude.mjs");
+    fs.writeFileSync(
+      fakeClaude,
+      [
+        "#!/usr/bin/env node",
+        "import readline from 'node:readline';",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.once('line', () => {",
+        "  process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'claude-sess-1', model: 'claude-sonnet-4-6' }) + '\\n');",
+        "  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'external-claude-ok' }], usage: { input_tokens: 5, output_tokens: 3 } } }) + '\\n');",
+        "  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'external-claude-ok', total_cost_usd: 0.001, num_turns: 1, usage: { input_tokens: 5, output_tokens: 3 } }) + '\\n');",
+        "  rl.close();",
+        "});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          notifyOnComplete: false,
+          launchWrapper: [process.execPath, fakeWrapper],
+          claude: { binary: fakeClaude, model: "claude/claude-sonnet-4-6" },
+        },
+      }),
+      "utf8",
+    );
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`final:${lastMessageText(ctx.messages)}`);
+      }
+      const code = [
+        `const child = await agents.run({ name: "ext-claude", runner: "claude", tools: ["read"], task: "hello" });`,
+        `await agents.spawn({ name: "unattended", runner: "claude", tools: ["read"], task: "hello" });`,
+        `const listed = await agents.list();`,
+        `return { status: child.status, text: child.text, listedCount: listed.length };`,
+      ].join("\n");
+      return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testext01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testext01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const parent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    await client!.submit({ conversationId: parent.id, content: "run-external-child" });
+    const settled = await client!.wait(parent.id, 20_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toContain("external-claude-ok");
+    expect(settled.text).toContain("completed");
+    await vi.waitFor(async () => {
+      expect(await server.status()).toMatchObject({ totalConversations: 3, activeConversations: 0 });
+    }, { timeout: 10_000 });
+    expect(fs.existsSync(wrapperMarker)).toBe(true);
+    const seen = JSON.parse(fs.readFileSync(wrapperMarker, "utf8")) as { cwd?: string; runId?: string };
+    expect(seen.cwd).toBe(fs.realpathSync(workDir));
+    expect(typeof seen.runId).toBe("string");
+  });
+
+  it("preserves write confinement and coding-pipeline overrides when routing external children through AgentManager", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-policy-work-");
+    const root = makeTempDir("pf-daemon-ext-policy-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const marker = path.join(root, "policy-marker.json");
+    const verifyMarker = path.join(root, "verify-ran.txt");
+    const fakePi = path.join(root, "fake-pi-ok.mjs");
+    fs.writeFileSync(
+      fakePi,
+      [
+        "#!/usr/bin/env node",
+        "import readline from 'node:readline';",
+        "const send = (e) => process.stdout.write(JSON.stringify(e) + '\\n');",
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        "rl.on('line', (line) => {",
+        "  if (!line.trim()) return;",
+        "  const cmd = JSON.parse(line);",
+        "  if (cmd.type === 'prompt') {",
+        "    send({ type: 'response', command: 'prompt', success: true });",
+        "    send({ type: 'agent_start' });",
+        "    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'confined-ok' }] } });",
+        "    setTimeout(() => send({ type: 'agent_settled' }), 10);",
+        "  }",
+        "});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeWrapper = path.join(root, "policy-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const wpIdx = args.indexOf('--write-policy');",
+        "const writePolicy = wpIdx >= 0 ? JSON.parse(args[wpIdx + 1]) : null;",
+        `fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ writePolicy }));`,
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const savedPi = process.env.PI_FABRIC_PI_BINARY;
+    process.env.PI_FABRIC_PI_BINARY = fakePi;
+    cleanups.push(() => {
+      if (savedPi === undefined) delete process.env.PI_FABRIC_PI_BINARY;
+      else process.env.PI_FABRIC_PI_BINARY = savedPi;
+    });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          notifyOnComplete: false,
+          launchWrapper: [process.execPath, fakeWrapper],
+          codingPipeline: {
+            defaultVerifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(verifyMarker)}, 'ran')"`,
+            defaultAutoCommit: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`done:${lastMessageText(ctx.messages)}`);
+      }
+      const code = [
+        "const r = await agents.run({",
+        "  name: 'confined-ext',",
+        "  runner: 'pi',",
+        "  readOnly: true,",
+        "  verify: false,",
+        "  autoCommit: false,",
+        "  autoMerge: false,",
+        "  task: 'NO_QUESTION',",
+        "});",
+        "return { status: r.status, text: r.text };",
+      ].join("\n");
+      return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextpol01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextpol01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const parent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    await client!.submit({ conversationId: parent.id, content: "run-confined-external" });
+    const settled = await client!.wait(parent.id, 25_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toContain("confined-ok");
+    expect(fs.existsSync(marker)).toBe(true);
+    const seen = JSON.parse(fs.readFileSync(marker, "utf8")) as { writePolicy: { readOnly?: boolean; shell?: string } | null };
+    expect(seen.writePolicy).toMatchObject({ readOnly: true, shell: "deny" });
+    // Explicit verify: false must NOT fall back to agents.codingPipeline.defaultVerifyCommand.
+    expect(fs.existsSync(verifyMarker)).toBe(false);
+  }, 30_000);
+
+  it("forwards scope narrowing, skills selection, maxTurns, appendSystemPrompt, and parent-delete cleanup on external Pi launches", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-scope-work-");
+    const root = makeTempDir("pf-daemon-ext-scope-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const marker = path.join(root, "launch-args.json");
+    const fakePi = path.join(root, "fake-pi-ok.mjs");
+    fs.writeFileSync(
+      fakePi,
+      [
+        "#!/usr/bin/env node",
+        "import readline from 'node:readline';",
+        "const send = (e) => process.stdout.write(JSON.stringify(e) + '\\n');",
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        "rl.on('line', (line) => {",
+        "  if (!line.trim()) return;",
+        "  const cmd = JSON.parse(line);",
+        "  if (cmd.type === 'prompt') {",
+        "    send({ type: 'response', command: 'prompt', success: true });",
+        "    send({ type: 'agent_start' });",
+        "    const payload = JSON.stringify({",
+        "      ok: 'scoped-ext-ok',",
+        "      budget: process.env.PI_FABRIC_BUDGET ?? null,",
+        "      budgetFile: process.env.PI_FABRIC_BUDGET_FILE ?? null,",
+        "    });",
+        "    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: payload }] } });",
+        "    setTimeout(() => send({ type: 'agent_settled' }), 10);",
+        "  }",
+        "});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeWrapper = path.join(root, "args-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };",
+        "const scope = flag('--scope') ? JSON.parse(flag('--scope')) : null;",
+        "const skills = flag('--skills') ? JSON.parse(flag('--skills')) : null;",
+        "const maxTurns = flag('--max-turns') ? Number(flag('--max-turns')) : null;",
+        "const systemPrompt = flag('--system-prompt');",
+        `fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ scope, skills, maxTurns, systemPrompt }));`,
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const savedPi = process.env.PI_FABRIC_PI_BINARY;
+    process.env.PI_FABRIC_PI_BINARY = fakePi;
+    cleanups.push(() => {
+      if (savedPi === undefined) delete process.env.PI_FABRIC_PI_BINARY;
+      else process.env.PI_FABRIC_PI_BINARY = savedPi;
+    });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          notifyOnComplete: false,
+          budgetUsd: 5,
+          maxTurnsPerChild: 10,
+          launchWrapper: [process.execPath, fakeWrapper],
+        },
+      }),
+      "utf8",
+    );
+
+    const parentScope = normalizeScope({
+      principal: { id: "user:alice" },
+      grants: [
+        { resource: "mesh:proj/**", actions: ["read", "write"] },
+        { resource: "state:proj/**", actions: ["read"] },
+      ],
+    });
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`done:${lastMessageText(ctx.messages)}`);
+      }
+      const promptText = lastMessageText(ctx.messages);
+      if (promptText.includes("sibling-unscoped")) {
+        const code = [
+          "let narrowErr = null;",
+          "try {",
+          "  await agents.run({ name: 'bad-narrow', runner: 'pi', scope: { grants: [{ resource: 'mesh:proj/**', actions: ['read'] }] }, task: 'NO_QUESTION' });",
+          "} catch (err) {",
+          "  narrowErr = err instanceof Error ? err.message : String(err);",
+          "}",
+          "const r = await agents.run({ name: 'sibling-ext', runner: 'pi', task: 'NO_QUESTION' });",
+          "return { status: r.status, text: r.text, narrowErr };",
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      const code = [
+        "let widenError = null;",
+        "try {",
+        "  await agents.run({",
+        "    name: 'widened-ext',",
+        "    runner: 'pi',",
+        "    scope: { grants: [{ resource: 'mesh:other/**', actions: ['read'] }] },",
+        "    task: 'NO_QUESTION',",
+        "  });",
+        "} catch (err) {",
+        "  widenError = err instanceof Error ? err.message : String(err);",
+        "}",
+        "let invalidResourceError = null;",
+        "try {",
+        "  await agents.run({",
+        "    name: 'invalid-res-ext',",
+        "    runner: 'pi',",
+        "    scope: { grants: [{ resource: 'not-a-valid-resource', actions: ['read'] }] },",
+        "    task: 'NO_QUESTION',",
+        "  });",
+        "} catch (err) {",
+        "  invalidResourceError = err instanceof Error ? err.message : String(err);",
+        "}",
+        "const r = await agents.run({",
+        "  name: 'narrow-ext',",
+        "  runner: 'pi',",
+        "  skills: false,",
+        "  maxTurns: 2,",
+        "  systemPrompt: 'base-prompt',",
+        "  appendSystemPrompt: 'extra-guidance',",
+        "  scope: { grants: [{ resource: 'mesh:proj/sub/*', actions: ['read'] }] },",
+        "  task: 'NO_QUESTION',",
+        "});",
+        "const listed = await agents.list();",
+        "return { status: r.status, text: r.text, widenError, invalidResourceError, listedCount: listed.length };",
+      ].join("\n");
+      return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextscope01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextscope01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const parent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+      scope: parentScope,
+    });
+    const sibling = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    const prevBudgetEnv = process.env.PI_FABRIC_BUDGET_FILE;
+    // Launch BOTH Parent A and Sibling B while both are alive (concurrent private budget ledgers).
+    await client!.submit({ conversationId: parent.id, content: "run-scoped-external" });
+    const settled = await client!.wait(parent.id, 25_000);
+    expect(settled.status).toBe("done");
+    const parsed = JSON.parse((settled.text ?? "").replace(/^done:/, "")) as {
+      status: string;
+      text: string;
+      widenError: string | null;
+      invalidResourceError: string | null;
+      listedCount: number;
+    };
+    expect(parsed.status).toBe("completed");
+    const childAEnv = JSON.parse(parsed.text) as { ok: string; budget: string | null; budgetFile: string | null };
+    expect(childAEnv.ok).toBe("scoped-ext-ok");
+    expect(childAEnv.budget).toBe("5");
+    expect(typeof childAEnv.budgetFile).toBe("string");
+    expect(fs.existsSync(childAEnv.budgetFile!)).toBe(true);
+    expect(parsed.widenError).toContain("not covered by the parent scope");
+    expect(parsed.invalidResourceError).toContain("Invalid scope resource");
+    expect(parsed.listedCount).toBe(1);
+    // Daemon external managers must isolate their budget ledgers and never pollute process.env.
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
+    expect(fs.existsSync(marker)).toBe(true);
+    const seen = JSON.parse(fs.readFileSync(marker, "utf8")) as {
+      scope: { principal?: { id?: string }; grants?: Array<{ resource: string; actions: string[] }> } | null;
+      skills: string[] | null;
+      maxTurns: number | null;
+      systemPrompt: string | null;
+    };
+    expect(seen.scope?.principal?.id).toBe("user:alice");
+    expect(seen.scope?.grants).toEqual([{ resource: "mesh:proj/sub/*", actions: ["read"] }]);
+    expect(seen.skills).toEqual([]);
+    expect(seen.maxTurns).toBe(2);
+    expect(seen.systemPrompt).toContain("base-prompt");
+    expect(seen.systemPrompt).toContain("extra-guidance");
+
+    // Launch Sibling B BEFORE deleting Parent A so both managers own concurrent live ledgers.
+    await client!.submit({ conversationId: sibling.id, content: "sibling-unscoped" });
+    const sibSettled1 = await client!.wait(sibling.id, 25_000);
+    expect(sibSettled1.status).toBe("done");
+    const sibParsed1 = JSON.parse((sibSettled1.text ?? "").replace(/^done:/, "")) as {
+      status: string;
+      text: string;
+      narrowErr: string | null;
+    };
+    expect(sibParsed1.status).toBe("completed");
+    expect(sibParsed1.narrowErr).toContain("scope narrowing requires a scoped parent session");
+    const childBEnv1 = JSON.parse(sibParsed1.text) as { ok: string; budget: string | null; budgetFile: string | null };
+    expect(childBEnv1.ok).toBe("scoped-ext-ok");
+    expect(childBEnv1.budget).toBe("5");
+    expect(typeof childBEnv1.budgetFile).toBe("string");
+    expect(childBEnv1.budgetFile).not.toBe(childAEnv.budgetFile);
+    expect(fs.existsSync(childAEnv.budgetFile!)).toBe(true);
+    expect(fs.existsSync(childBEnv1.budgetFile!)).toBe(true);
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
+
+    // Deleting Parent A removes A's private ledger while leaving Sibling B's live ledger intact.
+    const deleted = await client!.deleteConversation(parent.id);
+    expect(deleted.deleted).toBe(true);
+    expect(fs.existsSync(childAEnv.budgetFile!)).toBe(false);
+    expect(fs.existsSync(childBEnv1.budgetFile!)).toBe(true);
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
+
+    // Sibling B continues launching against its own surviving ledger after Parent A's deletion.
+    await client!.submit({ conversationId: sibling.id, content: "sibling-unscoped" });
+    const sibSettled2 = await client!.wait(sibling.id, 25_000);
+    expect(sibSettled2.status).toBe("done");
+    const sibParsed2 = JSON.parse((sibSettled2.text ?? "").replace(/^done:/, "")) as {
+      status: string;
+      text: string;
+    };
+    expect(sibParsed2.status).toBe("completed");
+    const childBEnv2 = JSON.parse(sibParsed2.text) as { budgetFile: string | null };
+    expect(childBEnv2.budgetFile).toBe(childBEnv1.budgetFile);
+
+    const deletedSib = await client!.deleteConversation(sibling.id);
+    expect(deletedSib.deleted).toBe(true);
+    expect(fs.existsSync(childBEnv1.budgetFile!)).toBe(false);
+    const postStatus = await server.status();
+    expect(postStatus.activeConversations).toBe(0);
+    expect(postStatus.totalConversations).toBe(0);
+  }, 30_000);
 
   it.skipIf(process.platform === "win32")("preserves the live daemon socket when a racing start fails (#505)", async () => {
     const offline = createOfflineModels(() => fauxAssistantMessage("ok"));

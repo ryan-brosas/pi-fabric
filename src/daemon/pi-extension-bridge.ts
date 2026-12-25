@@ -49,22 +49,28 @@ import {
   type Tx,
   type Wrap,
 } from "@earendil-works/pi-durable";
+import type { AgentChildQuestionRequest, AgentChildQuestionResponse } from "../agents/types.js";
 import { DecisionChangeFeed } from "../decisions/changes.js";
 import {
   answerFabricDecisionAnswerRequest,
   answerFabricDecisionRequest,
   answerFabricDecisionsCapability,
 } from "../decisions/events.js";
+import { routeChildQuestion } from "../decisions/host.js";
 import type { DecisionStore } from "../decisions/store.js";
 import {
   FABRIC_DECISION_ANSWER_EVENT,
   FABRIC_DECISION_REQUEST_EVENT,
   FABRIC_DECISIONS_CAPABILITY_EVENT,
   FABRIC_DECISIONS_CHANGED_EVENT,
+  FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
+  readFabricQuestionRendererRegistrationV1,
   type FabricDecisionAnswerRequestV1,
   type FabricDecisionRequestV1,
   type FabricDecisionsCapabilityRequestV1,
+  type FabricQuestionRendererV1,
 } from "../protocol.js";
+import { FabricQuestionRendererRegistry, registerQuestionRendererRegistration } from "../core/action-policy-hooks.js";
 import {
   discoverAndClassifyPiExtensions,
   type ClassifiedPiExtension,
@@ -334,6 +340,19 @@ export interface PiExtensionBridge {
     context: Context,
   ): Promise<BridgedUserBashResult>;
   notifyRunAborted(conversationId: ConversationId, meta: DaemonConversationMeta, context: Context): Promise<void>;
+  /**
+   * Answer a question from a child agent of this conversation. With an
+   * interactive client attached it goes through the bridged extension context
+   * and, when `questionRenderers` is true, the conversation's registered
+   * question renderers; otherwise it becomes a project decision.
+   */
+  routeChildQuestion(
+    conversationId: ConversationId,
+    meta: DaemonConversationMeta,
+    request: AgentChildQuestionRequest,
+    routeOptions: { questionRenderers?: boolean },
+    context: Context,
+  ): Promise<AgentChildQuestionResponse>;
   evictConversation(conversationId: ConversationId): Promise<void>;
   close(): Promise<void>;
 }
@@ -437,6 +456,8 @@ interface ConversationBridgeState {
   abortController: AbortController;
   decisionFeed?: DecisionChangeFeed;
   decisionFeedStop?: () => void;
+  /** Renderers this conversation's extensions registered over `pi-fabric:question-renderer:register:v1`. */
+  questionRenderers: FabricQuestionRendererRegistry<FabricQuestionRendererV1>;
   sessionStartEmitted: boolean;
 }
 
@@ -1080,6 +1101,12 @@ export async function createPiExtensionBridge(
     const probeBus = createMiniEventBus(() => {
       subscribedAnyEvent = true;
     });
+    // Registration-only extensions may emit at factory time without subscribing.
+    const emit = probeBus.emit;
+    probeBus.emit = (channel, data) => {
+      if (channel === FABRIC_QUESTION_RENDERER_REGISTER_EVENT) subscribedAnyEvent = true;
+      emit(channel, data);
+    };
     probeBuses.push(probeBus);
     const { api, instance } = createScopedExtensionApi({
       sourcePath: item.sourcePath,
@@ -1192,6 +1219,8 @@ export async function createPiExtensionBridge(
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
   const pendingStates = new Map<ConversationId, Promise<ConversationBridgeState>>();
+  let closed = false;
+  const closeController = new AbortController();
 
   const emitUiPromptEventToState = async (
     state: ConversationBridgeState,
@@ -1387,6 +1416,7 @@ export async function createPiExtensionBridge(
       editor: async (title: string, prefill?: string): Promise<string | undefined> => {
         const res = await runBlockingPrompt({
           kind: "editor",
+          ...(signal ? { signal } : {}),
           title: String(title),
           ...(prefill !== undefined ? { prefill: String(prefill) } : {}),
         });
@@ -1545,6 +1575,9 @@ export async function createPiExtensionBridge(
     state.eventBus.on(FABRIC_DECISION_ANSWER_EVENT, (req) => {
       void answerFabricDecisionAnswerRequest(req as FabricDecisionAnswerRequestV1, resolveStore);
     });
+    state.eventBus.on(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, (value) => {
+      registerQuestionRendererRegistration(state.questionRenderers, readFabricQuestionRendererRegistrationV1(value));
+    });
   };
 
   const ensureDecisionFeed = (state: ConversationBridgeState): void => {
@@ -1586,6 +1619,7 @@ export async function createPiExtensionBridge(
     const state = convStates.get(conversationId);
     if (!state) return;
     convStates.delete(conversationId);
+    state.abortController.abort();
     state.decisionFeedStop?.();
     const ctx = makeExtensionContext(state, undefined);
     for (const inst of state.instances) {
@@ -1597,8 +1631,8 @@ export async function createPiExtensionBridge(
         }
       }
     }
-    state.abortController.abort();
     state.eventBus.clear();
+    state.questionRenderers.clear();
   };
 
 
@@ -1654,6 +1688,7 @@ export async function createPiExtensionBridge(
         idleWaiters: new Set(),
         lastAccessedAt: Date.now(),
         abortController: new AbortController(),
+        questionRenderers: new FabricQuestionRendererRegistry<FabricQuestionRendererV1>(),
         sessionStartEmitted: false,
       };
 
@@ -2964,10 +2999,42 @@ export async function createPiExtensionBridge(
       }
       await persistDirtyEntries(state, undefined, context);
     },
+    routeChildQuestion: async (conversationId, meta, request, routeOptions, context) => {
+      if (closed || request.signal.aborted) return { cancelled: true };
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      if (closed || request.signal.aborted || state.abortController.signal.aborted) {
+        return { cancelled: true };
+      }
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
+      const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
+      // Pi's editor API has no dialog signal. Retire its prompt even when a timeout
+      // or an external decision finishes the question before the editor returns.
+      const lifetime = new AbortController();
+      const signal = AbortSignal.any([
+        request.signal,
+        state.abortController.signal,
+        closeController.signal,
+        lifetime.signal,
+      ]);
+      try {
+        return await routeChildQuestion({ ...request, signal }, {
+          context: makeExtensionContext(state, meta, signal),
+          ...(store ? { store } : {}),
+          ...(renderers ? { renderers } : {}),
+        });
+      } finally {
+        lifetime.abort();
+      }
+    },
     evictConversation,
     close: async () => {
-      for (const id of [...convStates.keys()]) {
-        await evictConversation(id);
+      closed = true;
+      closeController.abort();
+      while (convStates.size > 0 || pendingStates.size > 0) {
+        const ids = new Set<ConversationId>([...convStates.keys(), ...pendingStates.keys()]);
+        for (const id of ids) {
+          await evictConversation(id);
+        }
       }
       for (const bus of probeBuses) bus.clear();
     },

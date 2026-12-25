@@ -427,3 +427,13 @@ gdp-wired changed these claims:
 These boundaries are deliberate. Executed kernels and mandatory result checks
 remove the parallel-model gap for the specified decisions. They do not turn
 unverified host observations or adapters into proven facts.
+
+## Runtime timer bounds
+
+Both Node and Monty schedule deadlines with `src/runtime/deadline-delay.ts`.
+`tests/verified-deadline-delay.test.ts` runs gdp-wired's ordinary TypeScript
+function verifier on that source. For integer delays it checks that expired
+timers clamp to zero, in-range delays are unchanged, and oversized delays
+clamp to 2,147,483,647 ms. A mutant drops the upper bound and must produce
+a counterexample. Runtime examples also cover fractional delays.
+The proof covers the clamp, not the clock or timer delivery.
