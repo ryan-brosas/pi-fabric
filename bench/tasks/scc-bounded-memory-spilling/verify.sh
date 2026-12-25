@@ -44,12 +44,18 @@ if [[ -x "$BIN" ]]; then
 
   # 5. Stats line: exactly one stderr line beginning with "bounded-memory:", spills>0 at max=1
   rm -rf "$OUT/spill"
-  run_scc --format-multi json:stdout --bounded-memory --bounded-memory-dir "$OUT/spill" --bounded-memory-max-in-memory-files 1 --bounded-memory-stats ./processor
-  nlines=$(grep -c '^bounded-memory:' "$OUT/c.err" || true)
-  if [[ "$nlines" -eq 1 ]] && grep -Eq '^bounded-memory:.*spills=[0-9]+' "$OUT/c.err" && grep -Eq 'peak_in_memory_files=[0-9]+' "$OUT/c.err"; then
-    spills=$(grep -o 'spills=[0-9]*' "$OUT/c.err" | head -1 | cut -d= -f2)
-    if [[ "${spills:-0}" -gt 0 ]]; then check stats_line 1; else check stats_line 0; fi
-  else check stats_line 0; fi
+  max_files=1
+  run_scc --format-multi json:stdout --bounded-memory --bounded-memory-dir "$OUT/spill" --bounded-memory-max-in-memory-files "$max_files" --bounded-memory-stats ./processor
+  if [[ $EXIT -eq 0 ]] && awk -v max="$max_files" '
+    /^bounded-memory:/ {
+      lines++
+      for (i=2; i<=NF; i++) {
+        if ($i ~ /^spills=[0-9]+$/) { spills++; split($i, s, "=") }
+        if ($i ~ /^peak_in_memory_files=[0-9]+$/) { peaks++; split($i, p, "=") }
+      }
+    }
+    END { exit !(lines == 1 && spills == 1 && peaks == 1 && s[2]+0 > 0 && p[2]+0 <= max) }
+  ' "$OUT/c.err"; then check stats_line 1; else check stats_line 0; fi
 
   # 6. Spill artefact: >=1 non-empty regular file remains in spill dir
   if [[ -d "$OUT/spill" ]] && find "$OUT/spill" -type f -size +0c | grep -q .; then check spill_artifact 1; else check spill_artifact 0; fi
