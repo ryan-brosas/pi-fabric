@@ -108,8 +108,8 @@ stdio) and fallback paths (`--isolated`, `PI_FABRIC_SHARED_HOST=0`, or unsupport
 architectures) use `dist/cli/index.js`. Headless and daemon modes do not import
 `@earendil-works/pi-coding-agent` at startup.
 
-On Windows without a POSIX shell, run `pi-fabric-node` instead of `pi-fabric`.
-It starts the same Node entry point without the `#!/bin/sh` launcher.
+On Windows without a POSIX shell, run `pi-fabric-node`. It starts the same
+Node entry point and skips the `#!/bin/sh` launcher.
 
 | Environment variable | Default | Description |
 | --- | --- | --- |
