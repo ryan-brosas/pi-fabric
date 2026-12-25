@@ -20,7 +20,7 @@ const READ_TOOLS = new Set(["read", "grep", "find", "ls", "agy_read"]);
 const FILE_READ_TOOLS = new Set(["read", "agy_read"]);
 const SHELL_TOOLS = new Set(["bash", "powershell", "agy_bash"]);
 
-export const REQUIRED_ANTIGRAVITY_GATE_TOOLS = [
+const REQUIRED_ANTIGRAVITY_GATE_TOOLS = [
   "agy_bash",
   "agy_write",
   "agy_edit",

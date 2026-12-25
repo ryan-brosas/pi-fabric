@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import {
   exceedsThreshold,
@@ -11,10 +11,7 @@ import {
   extractKnipEntries,
   formatGithubAnnotation,
 } from "../scripts/check-dead-exports-ratchet.mjs";
-import {
-  parseCompilerDiagnostics,
-  STRICT_CFLAGS,
-} from "../scripts/check-native-c.mjs";
+import { checkNativeRust } from "../scripts/check-native-rust.mjs";
 
 type WorkflowStep = {
   id?: string;
@@ -71,9 +68,15 @@ describe("CI verify workflow", () => {
     expect(summaryStep?.if).toBe("always()");
   });
 
-  it("runs strict native C compiler checks and writes a summary", () => {
+  it("runs pinned locked Rust checks and writes a summary", () => {
     const steps = verifyWorkflow.jobs.native?.steps ?? [];
-    expect(steps.some((step) => step.run === "node scripts/check-native-c.mjs")).toBe(true);
+    expect(steps.some((step) => step.uses === "dtolnay/rust-toolchain@1.101.0")).toBe(true);
+    expect(steps.some((step) => step.run === "node scripts/check-native-rust.mjs")).toBe(true);
+    const pkg = JSON.parse(fs.readFileSync(new URL("package.json", root), "utf8"));
+    expect(pkg.scripts["lint:native"]).toBe("node scripts/check-native-rust.mjs");
+    expect(pkg.files.filter((file: string) => file.startsWith("native/"))).toEqual([
+      "native/Cargo.toml", "native/Cargo.lock", "native/src/",
+    ]);
     const summaryStep = steps.find((step) => step.run?.includes("GITHUB_STEP_SUMMARY"));
     expect(summaryStep?.if).toBe("always()");
   });
@@ -174,46 +177,64 @@ describe("dead-export ratchet helpers", () => {
   });
 });
 
-describe("native C check helpers", () => {
-  it("enforces strict C11 warning flags", () => {
-    for (const flag of [
-      "-std=c11",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-Wpedantic",
-      "-Wconversion",
-      "-Wshadow",
-      "-Wformat=2",
-      "-fsyntax-only",
-    ]) {
-      expect(STRICT_CFLAGS).toContain(flag);
+describe("native Rust checks", () => {
+  it("runs locked checks and tests for all native crate targets with warnings denied", () => {
+    const run = vi.fn().mockReturnValue({ status: 0 });
+    checkNativeRust(run);
+    expect(run).toHaveBeenCalledTimes(2);
+    for (const [index, command] of ["check", "test"].entries()) {
+      expect(run.mock.calls[index]?.[0]).toBe("cargo");
+      expect(run.mock.calls[index]?.[1]).toEqual([
+        command, "--locked", "--all-targets", "--manifest-path", "native/Cargo.toml",
+      ]);
+      expect(run.mock.calls[index]?.[2]).toMatchObject({
+        stdio: "inherit", env: { RUSTFLAGS: expect.stringContaining("-Dwarnings") },
+      });
     }
   });
 
-  it("parses gcc and clang diagnostic lines into relative GitHub paths", () => {
-    const sample = [
-      "native/pi-fabric-exec.c:120:15: error: conversion from 'size_t' to 'int' [-Werror=conversion]",
-      "native/pi-fabric-tty.c:44:9: warning: unused variable 'x' [-Wunused-variable]",
-      "note: expanded from macro",
-    ].join("\n");
-    const parsed = parseCompilerDiagnostics(sample);
-    expect(parsed).toEqual([
-      {
-        file: "native/pi-fabric-exec.c",
-        line: 120,
-        col: 15,
-        severity: "error",
-        message: "conversion from 'size_t' to 'int' [-Werror=conversion]",
-      },
-      {
-        file: "native/pi-fabric-tty.c",
-        line: 44,
-        col: 9,
-        severity: "warning",
-        message: "unused variable 'x' [-Wunused-variable]",
-      },
-    ]);
+  it.each([1, null])("fails closed for unsuccessful Cargo status %s", (status) => {
+    const run = vi.fn().mockReturnValue({ status });
+    expect(() => checkNativeRust(run)).toThrow(/cargo check failed/);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails when Cargo is absent and when native tests fail", () => {
+    expect(() => checkNativeRust(vi.fn().mockReturnValue({ error: new Error("ENOENT") }))).toThrow("ENOENT");
+    const run = vi.fn().mockReturnValueOnce({ status: 0 }).mockReturnValueOnce({ status: 1 });
+    expect(() => checkNativeRust(run)).toThrow(/cargo test failed/);
+  });
+});
+
+describe("Rust release prerequisites", () => {
+  it("retains the fork release guard, hosted runner, dry-run and root-only package scope", () => {
+    const publish = parse(fs.readFileSync(new URL(".github/workflows/publish.yml", root), "utf8"));
+    const job = publish.jobs.publish;
+    expect(Object.keys(publish.jobs)).toEqual(["publish"]);
+    expect(job["runs-on"]).toBe("ubuntu-latest");
+    expect(job.if).toBe("github.repository == 'fabric-runtime/pi-fabric' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)");
+    expect(publish.permissions).toEqual({ contents: "read", "id-token": "write" });
+    expect(publish.concurrency).toEqual({ group: "publish", "cancel-in-progress": false });
+    expect(publish.on.push.paths).toEqual(["package.json"]);
+    const steps = job.steps as Array<WorkflowStep & { env?: Record<string, string> }>;
+    const release = steps.findIndex((step) => step.id === "release");
+    for (const action of ["dtolnay/rust-toolchain@1.101.0", "messense/setup-cargo-portable@a5d27f52155066817f33984aeae56dbe3a4477b4"]) {
+      const index = steps.findIndex((step) => step.uses === action);
+      expect(index).toBeGreaterThan(release);
+      expect(steps[index]?.if).toBe("steps.release.outputs.mode != 'skip'");
+      expect(String(steps[index]?.with?.targets).split(",")).toEqual([
+        "aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl", "x86_64-pc-windows-gnullvm", "aarch64-pc-windows-gnullvm",
+      ]);
+    }
+    expect(steps.find((step) => step.uses === "messense/setup-cargo-portable@a5d27f52155066817f33984aeae56dbe3a4477b4")?.with?.prepare).toBe("true");
+    expect(steps.find((step) => step.name === "Pack")?.env?.PI_FABRIC_REQUIRE_NATIVE_ALL).toBe("1");
+    expect(steps.find((step) => step.name === "Publish")?.run).toContain('if [ "$MODE" = "dry-run" ]');
+    expect(steps.find((step) => step.name === "Publish")?.run).toContain("--provenance");
+    for (const step of steps) {
+      expect(step.run ?? "").not.toContain("packages/pi-recall");
+      expect(step.uses ?? "").not.toContain("setup-zig");
+    }
   });
 });
 

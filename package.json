@@ -1,6 +1,6 @@
 {
   "name": "pi-fabric",
-  "version": "0.149.7",
+  "version": "0.154.3",
   "description": "A programmable tool and agent runtime for Pi",
   "type": "module",
   "main": "./dist/index.js",
@@ -73,7 +73,9 @@
   },
   "files": [
     "dist/",
-    "native/",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "native/src/",
     "skillsets/",
     "contrib/",
     "docs/",
@@ -117,7 +119,7 @@
     "lint:dead": "knip --no-gitignore",
     "lint:dead:structural": "knip --no-gitignore --include files,dependencies,unlisted,unresolved,binaries",
     "lint:dead:ratchet": "node scripts/check-dead-exports-ratchet.mjs",
-    "lint:native": "node scripts/check-native-c.mjs",
+    "lint:native": "node scripts/check-native-rust.mjs",
     "audit:summary": "node scripts/check-audit-summary.mjs",
     "assert:lazy-graph": "node scripts/assert-lazy-graph-host-free.mjs",
     "assert:build-artifacts": "node scripts/assert-build-artifacts.mjs",

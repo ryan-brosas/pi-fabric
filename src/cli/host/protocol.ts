@@ -24,7 +24,7 @@ const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 256;
 const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
 /**
  * Version byte of the optional window-identity section at the end of a Binary v2
- * ATTACH frame (`native/pi-fabric-tty.c` sends it). Layout:
+ * ATTACH frame (`native/src/window_env.rs` encodes it). Layout:
  * `[u8 version][u16 n]{u16 str name}*n [u16 n]{u32 str arg}*n [u16 n]{u16 str name, u32 str value}*n`:
  * the client's listed `PI_FABRIC_WINDOW_ENV` names, its argv (empty: the host
  * builds it), and its forwarded variables. A frame that ends before the section
@@ -54,6 +54,7 @@ const BinaryHostTag = {
   EXIT: 0x88,
   ERROR: 0x89,
   REDIRECT: 0x8a,
+  REEXEC: 0x8b,
 } as const;
 
 export interface InteractiveHostPaths {
@@ -134,6 +135,8 @@ export interface InteractiveHostStatusSnapshot {
   activeWindows: number;
   detachedWindows: number;
   sharedModelRuntimes: number;
+  /** True once the host is moving its windows to a newer build. */
+  draining: boolean;
   windows: InteractiveHostWindowSummary[];
 }
 
@@ -190,6 +193,12 @@ export type ClientToHostMessage =
   | {
       type: "shutdown_host";
       reqId: number;
+    }
+  | {
+      /** Move every attached window to a fresh client process; `now` skips the idle wait. */
+      type: "drain_host";
+      reqId: number;
+      now?: boolean;
     };
 
 export type HostToClientMessage =
@@ -253,6 +262,20 @@ export type HostToClientMessage =
   | {
       type: "redirect";
       shardIndex: number;
+    }
+  | {
+      /** The window has closed; the client replaces itself with `pi-fabric <argv>` in `cwd`. */
+      type: "reexec";
+      argv: string[];
+      cwd: string;
+    }
+  | {
+      type: "drain_ok";
+      reqId: number;
+      /** Attached windows the host will move. */
+      windows: number;
+      /** Why the host will not drain (it is already the installed build). */
+      refused?: string;
     };
 
 export type InteractiveHostWireMessage = ClientToHostMessage | HostToClientMessage;
@@ -294,7 +317,7 @@ export function parseWindowShardIndex(windowId: string | undefined): number | un
  * installs automatically start a fresh host daemon rather than talking to stale
  * compiled code.
  */
-function computeInteractiveHostBuildHash(moduleUrl = import.meta.url): string {
+export function computeInteractiveHostBuildHash(moduleUrl = import.meta.url): string {
   try {
     const file = fileURLToPath(moduleUrl);
     let current = path.dirname(file);
@@ -525,8 +548,18 @@ export function encodeBinaryHostMessage(message: HostToClientMessage): Buffer {
       shardBuf.writeUInt16BE(message.shardIndex & 0xffff, 0);
       return packBinaryFrame(BinaryHostTag.REDIRECT, shardBuf);
     }
+    case "reexec": {
+      const count = Buffer.allocUnsafe(2);
+      count.writeUInt16BE(message.argv.length, 0);
+      return packBinaryFrameParts(BinaryHostTag.REEXEC, [
+        encodeU32Str(message.cwd),
+        count,
+        ...message.argv.map(encodeU32Str),
+      ]);
+    }
     case "status_result":
     case "shutdown_ok":
+    case "drain_ok":
       return packBinaryFrame(BinaryHostTag.ERROR, Buffer.from(`Unsupported binary host message: ${message.type}`, "utf8"));
   }
 }
@@ -604,6 +637,7 @@ export function encodeBinaryClientMessage(message: ClientToHostMessage): Buffer 
       return packBinaryFrame(BinaryClientTag.DETACH, Buffer.alloc(0));
     case "status":
     case "shutdown_host":
+    case "drain_host":
       throw new Error(`Binary client message not supported: ${message.type}`);
   }
 }
@@ -825,6 +859,13 @@ function decodeBinaryHostFrame(tag: number, payload: Buffer): HostToClientMessag
       return { type: "error", message: payload.toString("utf8") };
     case BinaryHostTag.REDIRECT:
       return { type: "redirect", shardIndex: c.u16() };
+    case BinaryHostTag.REEXEC: {
+      const cwd = c.u32Str();
+      const count = c.u16();
+      const argv: string[] = [];
+      for (let i = 0; i < count; i++) argv.push(c.u32Str());
+      return { type: "reexec", argv, cwd };
+    }
     default:
       throw new Error(`Unknown binary host frame tag: 0x${tag.toString(16)}`);
   }

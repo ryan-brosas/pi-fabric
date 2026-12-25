@@ -13,6 +13,8 @@ against `src/`, so green tests alone are not enough: without a build the
 change is invisible in the TUI and unpublished. Rebuild so the user can
 verify immediately.
 
+Local native builds use Cargo. Use cargo-portable for the six-target release build and ABI audits.
+
 ## Startup: budget the transitive graph, not just the entrypoint
 
 A warm jiti filesystem cache avoids transpilation, **not V8 compilation** in a

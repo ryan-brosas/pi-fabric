@@ -7,6 +7,7 @@ dist/
 .native-cache/
 .tsc-cache/
 .dts-cache/
+native/target/
 coverage/
 .pi/fabric-runs/
 .pi/fabric/mesh/
@@ -14,3 +15,4 @@ coverage/
 .veda/
 *.log
 .DS_Store
+native-proof/target/

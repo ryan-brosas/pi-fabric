@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AGENT_TRANSPORTS } from "../agents/constants.js";
 import type { FabricMainAgentInfo } from "../main-agent.js";
 import { MeshStore, type MeshIdentity, type MeshStateEntry } from "../mesh/store.js";
 import type {
@@ -53,17 +54,7 @@ const RUNNER_ID_PATTERN = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
 const isRunnerId = (value: unknown): value is string =>
   typeof value === "string" && value.length <= 64 && RUNNER_ID_PATTERN.test(value);
 
-const transports = new Set([
-  "host",
-  "hosted",
-  "auto",
-  "process",
-  "tmux",
-  "screen",
-  "localterm",
-  "herdr",
-  "herdr-core",
-]);
+const transports = new Set(["host", "hosted", ...AGENT_TRANSPORTS]);
 const capabilities = new Set([
   "steer",
   "followUp",
