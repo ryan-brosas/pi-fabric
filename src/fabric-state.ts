@@ -305,6 +305,9 @@ export class FabricState {
   decisionStore(): DecisionStore | undefined {
     return this.#managedHost ? undefined : this.#current()?.decisionStore();
   }
+  headlessApproval(): ReturnType<FabricRuntimeState["headlessApproval"]> {
+    return this.#managedHost ? undefined : this.#current()?.headlessApproval();
+  }
   componentGraph(): FabricComponentGraph {
     return this.#current()?.componentGraph() ?? { components: [], edges: [], cycles: [] };
   }

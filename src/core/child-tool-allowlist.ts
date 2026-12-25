@@ -82,3 +82,32 @@ export function resolveNativeToolSelection(
 export function nativeFabricExecExclusions(tools: readonly string[] | undefined): string[] {
   return tools?.includes("fabric_exec") || tools?.includes("+fabric_exec") ? [] : ["fabric_exec"];
 }
+
+/** Internal Antigravity ACP bridge tools that Pi must keep active for approval gating on antigravity/* workers. */
+export const ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS = [
+  "antigravity",
+  "agy_bash",
+  "agy_write",
+  "agy_edit",
+  "agy_read",
+  "agy_tool",
+] as const;
+
+/** Append deduplicated Antigravity bridge tools to child --tools only when tools are non-empty and model is antigravity/*. */
+const ANTIGRAVITY_INTERNAL_BRIDGE_TOOL_SET = new Set<string>(ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS);
+
+export function workerCliToolsForModel(
+  tools: readonly string[],
+  model: string | undefined,
+): string[] {
+  if (tools.length === 0) return [];
+  if (!model?.startsWith("antigravity/")) return [...tools];
+  if (tools.some(modifier)) {
+    const preserved = tools.filter((entry) => {
+      const stripped = modifier(entry) ? entry.slice(1) : entry;
+      return !ANTIGRAVITY_INTERNAL_BRIDGE_TOOL_SET.has(stripped);
+    });
+    return [...preserved, ...ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS.map((name) => `+${name}`)];
+  }
+  return [...new Set([...tools, ...ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS])];
+}

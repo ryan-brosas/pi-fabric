@@ -11,7 +11,7 @@ import { hasWorkerRecovery } from "./agents/worker-recovery.js";
 import { durableTypeScriptNodeArgs } from "./durable/node-runtime-options.js";
 import { explainMissingInstall } from "./worker/missing-install.js";
 import { normalizeRunDisplay } from "./run-display.js";
-import { nativeFabricExecExclusions } from "./core/child-tool-allowlist.js";
+import { nativeFabricExecExclusions, workerCliToolsForModel } from "./core/child-tool-allowlist.js";
 
 import { StringDecoder } from "node:string_decoder";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -405,8 +405,9 @@ const main = async (): Promise<void> => {
     const guard = import.meta.url.endsWith(".ts") ? "./agents/model-pin-guard.ts" : "./agents/model-pin-guard.js";
     piArguments.push("-e", fileURLToPath(new URL(guard, import.meta.url)));
   }
-  if (options.tools.length > 0) piArguments.push("--tools", options.tools.join(","));
-  else piArguments.push("--no-tools"); // explicit empty allowlist => no tools, not Pi defaults
+  if (options.tools.length > 0) {
+    piArguments.push("--tools", workerCliToolsForModel(options.tools, options.model).join(","));
+  } else piArguments.push("--no-tools"); // explicit empty allowlist => no tools, not Pi defaults
   // A skills option replaces the child's own skill discovery with the files the
   // parent resolved; an empty list leaves it with none.
   if (options.skills) {
@@ -528,6 +529,10 @@ const main = async (): Promise<void> => {
         ? { TRACEPARENT: options.traceContext.traceparent, TRACESTATE: options.traceContext.tracestate }
         : {}),
       ...(options.writePolicy ? { PI_FABRIC_WRITE_POLICY: options.writePolicy } : {}),
+      // Force full dedicated gate coverage on confined antigravity/* workers so native reads and generic tools reach write-guard.
+      ...(isPi && options.writePolicy && options.model?.startsWith("antigravity/")
+        ? { AGY_APPROVALS: "dedicated", AGY_APPROVALS_GATE_TOOLS: "all" }
+        : {}),
       // Undefined drops an inherited pin: only an exact run's own child carries one.
       [MODEL_PIN_ENV]: options.modelMatch === "exact" ? options.model : undefined,
       // Exactly the manager's derived scope; undefined drops an inherited value.

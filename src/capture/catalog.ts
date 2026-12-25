@@ -3,6 +3,15 @@ import { wrapRegisteredToolForCapture } from "./wrapper.js";
 import type { FabricToolCaptureConfig } from "../config.js";
 import type { FabricRisk } from "../protocol.js";
 
+const INTERNAL_ANTIGRAVITY_BRIDGE_TOOLS = new Set([
+  "antigravity",
+  "agy_bash",
+  "agy_write",
+  "agy_edit",
+  "agy_read",
+  "agy_tool",
+]);
+
 export interface CapturedToolEntry {
   name: string;
   definition: ToolDefinition<any, any, any>;
@@ -78,7 +87,12 @@ export class CapturedToolCatalog {
 
     for (const registeredTool of registeredTools) {
       const { definition, sourceInfo } = registeredTool;
-      if (sourceInfo.path === ownSourcePath || definition.exposure === "hidden") continue;
+      if (
+        sourceInfo.path === ownSourcePath ||
+        definition.exposure === "hidden" ||
+        definition.exposure === "model-only" ||
+        INTERNAL_ANTIGRAVITY_BRIDGE_TOOLS.has(definition.name)
+      ) continue;
       this.#tools.set(definition.name, {
         name: definition.name,
         definition,

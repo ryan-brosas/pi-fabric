@@ -15,8 +15,8 @@ export { FabricQuestionRendererRegistry, registerQuestionRendererRegistration } 
 // - no opinion leaves the configured policy alone.
 // A hook that throws, times out, or answers malformed fails closed as a deny.
 
-/** "program": a fabric_exec program. "jev": a Jev program launched from one. */
-type FabricActionPolicyCallerV1 = "program" | "jev";
+/** "direct": a direct Pi tool call. "program": a fabric_exec program. "jev": a Jev program launched from one. */
+export type FabricActionPolicyCallerV1 = "direct" | "program" | "jev";
 
 export interface FabricActionPolicyContextV1 {
   caller: FabricActionPolicyCallerV1;
