@@ -11,6 +11,7 @@ import {
   NativeExecForwarderPool,
   resolveNativeExecBinary,
 } from "../src/core/native-exec-forwarder.js";
+import { loadHostSdk } from "../src/core/host-sdk.js";
 import { FabricShellJobStore } from "../src/core/shell-jobs.js";
 import { DaemonWorkspaceCache } from "../src/daemon/repo-index.js";
 import { createDaemonCodingExtensions } from "../src/daemon/tools.js";
@@ -714,6 +715,30 @@ process.stdin.once("data", frame => {
     },
   );
 
+  it.skipIf(!binPath || process.platform === "win32").each([
+    ["sh -c 'echo err >&2' 2>&1 | tr a-z A-Z", "ERR"],
+    ["sh -c 'echo out' >/dev/null | cat", ""],
+    ["sh -c 'echo err >&2' >/dev/null 2>&1", ""],
+    ["sh -c 'echo err >&2' 2>&1 >/dev/null", "err"],
+  ])("preserves shell redirect order and pipe destinations: %s", async (command, expected) => {
+    const cwd = makeTempDir("fabric-exec-redirect-");
+    const pool = new NativeExecForwarderPool({ binPath: binPath! });
+    const jobs = new FabricShellJobStore();
+    const job = jobs.begin("bash", command, { cwd });
+    const shell = (await loadHostSdk()).createLocalBashOperations();
+    const ops = createNativeExecBashOperations(shell, job, pool);
+    const chunks: Buffer[] = [];
+    try {
+      const result = await ops.exec(command, cwd, { onData: chunk => chunks.push(chunk) });
+      expect(result.exitCode).toBe(0);
+      expect(Buffer.concat(chunks).toString().trim()).toBe(expected);
+    } finally {
+      pool.dispose();
+      await job.finish(0);
+      await jobs.close();
+    }
+  });
+
   it("allows fallback when the worker cannot start", async () => {
     const cwd = makeTempDir("fabric-exec-no-worker-");
     const pool = new NativeExecForwarderPool({ binPath: path.join(cwd, "missing") });
@@ -829,6 +854,17 @@ process.stdin.once("data", frame => {
         });
         expect(chainRes).toEqual({ status: "done", exitCode: 127 });
         expect(fs.readFileSync(onceFile, "utf8")).toBe("x");
+
+        const assignedChunks: Buffer[] = [];
+        const assigned = await pool.exec({
+          cwd,
+          argv: [`${nodeQuoted} -e "require('fs').appendFileSync('assigned.txt','x')" && FOO="two words" ${nodeQuoted} -e "process.stdout.write(process.env.FOO)"`],
+          shellSubset: true,
+          onData: chunk => assignedChunks.push(chunk),
+        });
+        expect(assigned).toEqual({ status: "done", exitCode: 0 });
+        expect(Buffer.concat(assignedChunks).toString()).toBe("two words");
+        expect(fs.readFileSync(path.join(cwd, "assigned.txt"), "utf8")).toBe("x");
 
         // 7. Missing executable returns fallback
         const missing = await pool.exec({

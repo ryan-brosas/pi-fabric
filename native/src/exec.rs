@@ -321,7 +321,7 @@ struct ShellPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
-    Word { text: String, quoted: bool },
+    Word { text: String, assignment: bool },
     Pipe,
     And,
     Or,
@@ -507,14 +507,13 @@ fn tokenize_shell_subset(input: &str) -> Option<Vec<Token>> {
 
         // Parse a word (supporting single quotes, double quotes without `$`/`\`` expansion, and `\` escapes).
         let mut word = String::new();
-        let mut quoted = false;
+        let word_start = i;
         while i < len {
             let ch = bytes[i];
             if matches!(ch, b' ' | b'\t' | b';' | b'|' | b'&') {
                 break;
             }
             if ch == b'\'' {
-                quoted = true;
                 i += 1;
                 let start = i;
                 while i < len && bytes[i] != b'\'' {
@@ -531,7 +530,6 @@ fn tokenize_shell_subset(input: &str) -> Option<Vec<Token>> {
                 continue;
             }
             if ch == b'"' {
-                quoted = true;
                 i += 1;
                 while i < len && bytes[i] != b'"' {
                     let c = bytes[i];
@@ -565,7 +563,6 @@ fn tokenize_shell_subset(input: &str) -> Option<Vec<Token>> {
                 if i + 1 >= len || matches!(bytes[i + 1], b'\n' | b'\r') {
                     return None;
                 }
-                quoted = true;
                 i += 1;
                 let rest = &input[i..];
                 let ch_unicode = rest.chars().next()?;
@@ -586,8 +583,11 @@ fn tokenize_shell_subset(input: &str) -> Option<Vec<Token>> {
             i += ch_unicode.len_utf8();
         }
 
-        // Verify with shlex sanity if needed; push token.
-        tokens.push(Token::Word { text: word, quoted });
+        // Only the name and '=' must be literal. Quotes in the value are allowed.
+        let assignment = input[word_start..i]
+            .split_once('=')
+            .is_some_and(|(key, _)| is_valid_env_name(key));
+        tokens.push(Token::Word { text: word, assignment });
     }
 
     if tokens.is_empty() {
@@ -596,7 +596,7 @@ fn tokenize_shell_subset(input: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
-fn parse_simple_command(slice: &[Token]) -> Option<SimpleCommand> {
+fn parse_simple_command(slice: &[Token], piped: bool) -> Option<SimpleCommand> {
     if slice.is_empty() {
         return None;
     }
@@ -607,25 +607,19 @@ fn parse_simple_command(slice: &[Token]) -> Option<SimpleCommand> {
 
     for tok in slice {
         match tok {
-            Token::RedirStderrToStdout => {}
-            Token::RedirStdoutNull => stdout_null = true,
+            // A non-final stage has a fixed stdout pipe. Decline rewiring it before starting any stage.
+            Token::RedirStderrToStdout if !piped => stderr_null = stdout_null,
+            Token::RedirStdoutNull if !piped => stdout_null = true,
             Token::RedirStderrNull => stderr_null = true,
-            Token::RedirAllNull => {
+            Token::RedirAllNull if !piped => {
                 stdout_null = true;
                 stderr_null = true;
             }
-            Token::Word { text, quoted } => {
-                if argv.is_empty() && !quoted {
-                    if let Some(eq) = text.find('=') {
-                        let key = &text[..eq];
-                        if is_valid_env_name(key) {
-                            env_assigns.push((key.to_string(), text[eq + 1..].to_string()));
-                            continue;
-                        }
-                    }
-                }
-                argv.push(text.clone());
+            Token::Word { text, assignment: true } if argv.is_empty() => {
+                let (key, value) = text.split_once('=')?;
+                env_assigns.push((key.to_string(), value.to_string()));
             }
+            Token::Word { text, .. } => argv.push(text.clone()),
             _ => return None,
         }
     }
@@ -637,8 +631,7 @@ fn parse_simple_command(slice: &[Token]) -> Option<SimpleCommand> {
     if bin.is_empty() || is_shell_builtin_fallback(bin) {
         return None;
     }
-    // `cd` with env prefix or >2 args falls back to real shell.
-    if bin == "cd" && (!env_assigns.is_empty() || argv.len() != 2 || argv[1] == "-") {
+    if bin == "cd" && (stderr_null || !env_assigns.is_empty() || argv.len() != 2 || argv[1] == "-") {
         return None;
     }
     Some(SimpleCommand {
@@ -657,11 +650,11 @@ fn parse_pipeline(slice: &[Token]) -> Option<Pipeline> {
     let mut start = 0usize;
     for (idx, tok) in slice.iter().enumerate() {
         if *tok == Token::Pipe {
-            stages.push(parse_simple_command(&slice[start..idx])?);
+            stages.push(parse_simple_command(&slice[start..idx], true)?);
             start = idx + 1;
         }
     }
-    stages.push(parse_simple_command(&slice[start..])?);
+    stages.push(parse_simple_command(&slice[start..], false)?);
     if stages.is_empty() || stages.len() > 16 {
         return None;
     }
@@ -1319,6 +1312,32 @@ mod tests {
             vec!["rg", "hello world", "src"]
         );
         assert_eq!(plan.rest[0].1.stages[1].argv, vec!["head", "-n", "5"]);
+    }
+
+    #[test]
+    fn recognizes_assignments_only_with_a_literal_name_and_equals() {
+        let plan = parse_shell_plan(r#"FOO="two words" B='x=y' C=one\ two env D="arg""#).unwrap();
+        let command = &plan.first.stages[0];
+        assert_eq!(command.env_assigns, [
+            ("FOO".into(), "two words".into()),
+            ("B".into(), "x=y".into()),
+            ("C".into(), "one two".into()),
+        ]);
+        assert_eq!(command.argv, ["env", "D=arg"]);
+        for cmd in [r#"'FOO'=bar env"#, r#"FOO\=bar env"#, r#""FOO=bar" env"#] {
+            let plan = parse_shell_plan(cmd).unwrap();
+            assert!(plan.first.stages[0].env_assigns.is_empty());
+        }
+    }
+
+    #[test]
+    fn checks_redirects_before_running_any_part_of_a_chain() {
+        for redirect in ["2>&1", ">/dev/null", "&>/dev/null"] {
+            let cmd = format!("touch marker && rg term {redirect} | head");
+            assert!(parse_shell_plan(&cmd).is_none(), "{cmd}");
+        }
+        assert!(parse_shell_plan("rg term 2>/dev/null | head 2>&1").is_some());
+        assert!(parse_shell_plan("cd missing 2>/dev/null").is_none());
     }
 
     #[test]
