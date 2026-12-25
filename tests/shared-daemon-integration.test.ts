@@ -862,4 +862,69 @@ describe("createSharedDaemonHostedRunner watch reconnect", () => {
     expect(recs.every((r) => r.finished[0]!.status === "completed" && r.failures.length === 0)).toBe(true);
     expect(tracker.calls()).toBe(2);
   });
+
+  it("shares one retry when concurrent callers observe a failed daemon connection", async () => {
+    const client = { listModels: async () => ({ models: [] }), close: vi.fn() };
+    const connect = vi.spyOn(FabricDaemonClient, "ensureConnected")
+      .mockRejectedValueOnce(new Error("startup timed out"))
+      .mockResolvedValue(client as unknown as FabricDaemonClient);
+    cleanups.push(() => connect.mockRestore());
+    const runner = createSharedDaemonHostedRunner();
+    const requests = Array.from({ length: 4 }, () => runner.models!({ cwd: process.cwd(), refresh: false }));
+    const results = await Promise.allSettled(requests);
+    runner.close();
+    await Promise.resolve();
+
+    expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled", "fulfilled", "fulfilled"]);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(client.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes a replacement client created after an injected client closes", async () => {
+    const injected = { closed: true, listModels: async () => ({ models: [] }), close: vi.fn() };
+    const replacement = { closed: false, listModels: async () => ({ models: [] }), close: vi.fn() };
+    const connect = vi.spyOn(FabricDaemonClient, "ensureConnected")
+      .mockResolvedValue(replacement as unknown as FabricDaemonClient);
+    cleanups.push(() => connect.mockRestore());
+    const runner = createSharedDaemonHostedRunner({ client: injected as unknown as FabricDaemonClient });
+    await runner.models!({ cwd: process.cwd(), refresh: false });
+    runner.close();
+    await Promise.resolve();
+
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(injected.close).not.toHaveBeenCalled();
+    expect(replacement.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps one shared daemon client across concurrent first-use runs", async () => {
+    const daemon = await startOfflineDaemon("conc0001");
+    const probe = await connectProbe(daemon);
+    const manager = new AgentManager(
+      daemon.workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always" },
+      },
+      {
+        runRoot: makeTempDir("pf-conc-runs-"),
+        fullCodeMode: false,
+        sharedDaemon: daemon.options,
+      },
+    );
+    cleanups.push(() => manager.close());
+
+    const results = await Promise.all(
+      Array.from({ length: 4 }, (_, index) =>
+        manager.run({ task: `concurrent ${index}`, name: `scout-${index}`, runner: "pi-durable" }),
+      ),
+    );
+    for (const result of results) {
+      expect(result.status).toBe("completed");
+      expect(result.transport).toBe("hosted");
+    }
+    expect((await probe.status()).connectedClients).toBe(2);
+    await manager.close();
+    await expect.poll(async () => (await probe.status()).connectedClients).toBe(1);
+  });
 });
