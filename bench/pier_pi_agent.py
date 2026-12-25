@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from pier.agents.installed.base import BaseInstalledAgent, with_prompt_template
@@ -28,6 +29,7 @@ class PiCodingAgent(BaseInstalledAgent):
         fabric_package_path: str | None = None,
         thinking_level: str = "low",
         pi_version: str = "1.11.0",
+        fabric_compact_at: int | str | None = None,
         **kwargs: Any,
     ) -> None:
         self._pi_agent_dir = Path(pi_agent_dir or os.environ["PIER_PI_AGENT_DIR"]).resolve()
@@ -48,6 +50,47 @@ class PiCodingAgent(BaseInstalledAgent):
             with self._fabric_package_path.open("rb") as package:
                 self._fabric_sha256 = hashlib.file_digest(package, "sha256").hexdigest()
         super().__init__(*args, version=pi_version, **kwargs)
+        self._profile_overrides: dict[str, dict[str, Any]] = {}
+        self._fabric_compact_at = None
+        if fabric_compact_at is not None:
+            if not self._fabric_package_path:
+                raise ValueError("fabric_compact_at requires fabric-local")
+            if (self._pi_agent_dir / "fabric.json").exists():
+                raise ValueError("Refusing to replace an existing fabric.json")
+            if not str(fabric_compact_at).isdecimal():
+                raise ValueError("fabric_compact_at must be an integer")
+            threshold = int(fabric_compact_at)
+            window = self._context_window()
+            if not 1000 <= threshold <= min(100_000_000, window - 16_384):
+                raise ValueError(
+                    f"Invalid fabric_compact_at={threshold} for {self.model_name}: "
+                    f"context window {window}, Pi reserve 16384"
+                )
+            settings_path = self._pi_agent_dir / "settings.json"
+            settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+            if "compaction" in settings:
+                raise ValueError("Refusing to replace existing Pi compaction settings")
+            self._fabric_compact_at = threshold
+            # Pi checks before a model request. Fabric also checks at agent_settled.
+            settings["compaction"] = {"modelOverrides": {
+                self.model_name: {"reserveTokens": window - threshold},
+            }}
+            self._profile_overrides = {
+                "settings.json": settings,
+                "fabric.json": {"compaction": {"tokenThresholds": {self.model_name: threshold}}},
+            }
+
+    def _context_window(self) -> int:
+        profile = self._pi_agent_dir / "models.json"
+        provider, _, model_id = (self.model_name or "").partition("/")
+        providers = json.loads(profile.read_text()).get("providers", {}) if profile.exists() else {}
+        if (provider not in providers and self._pi_version == "1.11.0"
+                and self.model_name == "openai-codex/gpt-5.6-sol"):
+            return 272_000
+        for model in providers.get(provider, {}).get("models", []):
+            if model.get("id") == model_id and type(model.get("contextWindow")) is int:
+                return model["contextWindow"]
+        raise ValueError(f"Unknown context window for {self.model_name}")
 
     @staticmethod
     def name() -> str:
@@ -96,6 +139,12 @@ class PiCodingAgent(BaseInstalledAgent):
     async def setup(self, environment: BaseEnvironment) -> None:
         await super().setup(environment)
         await environment.upload_dir(self._pi_agent_dir, "/tmp/pi-agent")
+        if self._profile_overrides:
+            with TemporaryDirectory() as directory:
+                for name, data in self._profile_overrides.items():
+                    config = Path(directory) / name
+                    config.write_text(json.dumps(data))
+                    await environment.upload_file(config, f"/tmp/pi-agent/{name}")
         ownership = ""
         if environment.default_user is not None:
             user = shlex.quote(str(environment.default_user))
@@ -208,6 +257,10 @@ class PiCodingAgent(BaseInstalledAgent):
             "repeated_reads": metrics["repeated_reads"],
             "overlapping_reads": metrics["overlapping_reads"],
             "pi_version": self._pi_version,
+            "pi_model": self.model_name,
+            "pi_thinking": self._thinking_level,
+            "fabric_compact_at": self._fabric_compact_at,
+            "compaction_events": metrics["compaction_events"],
             "fabric_sha256": self._fabric_sha256,
             "fabric_enabled": self._fabric_package_path is not None,
         }
@@ -229,7 +282,7 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
     same_file_extra_edits = 0
     model_visible_result_chars = 0
     max_result_chars = 0
-    summarization_count = 0
+    compaction_events: list[dict[str, int | None]] = []
     whole_file_reads = 0
     bounded_reads = 0
     results_over_50kb = 0
@@ -237,13 +290,17 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
     ranges = ReadRanges()
 
     for session_path in sorted(session_dir.rglob("*.jsonl")):
+        pending = None
         for raw_line in session_path.read_text(errors="replace").splitlines():
             try:
                 record = json.loads(raw_line)
             except json.JSONDecodeError:
                 continue
             if record.get("type") == "compaction":
-                summarization_count += 1
+                before = record.get("tokensBefore")
+                pending = {"tokens_before": before if type(before) is int else None,
+                           "next_input_tokens": None}
+                compaction_events.append(pending)
             message = record.get("message")
             if not isinstance(message, dict):
                 continue
@@ -256,6 +313,10 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
                 )
                 cached = int(usage.get("cacheRead") or 0)
                 output = int(usage.get("output") or 0)
+                if pending is not None:
+                    if "input" in usage:
+                        pending["next_input_tokens"] = fresh + cached
+                    pending = None
                 input_tokens += fresh + cached
                 fresh_input_tokens += fresh
                 cache_tokens += cached
@@ -334,7 +395,8 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
         "same_file_extra_edits": same_file_extra_edits,
         "model_visible_result_chars": model_visible_result_chars,
         "max_result_chars": max_result_chars,
-        "summarization_count": summarization_count,
+        "summarization_count": len(compaction_events),
+        "compaction_events": compaction_events,
         "whole_file_reads": whole_file_reads,
         "bounded_reads": bounded_reads,
         "repeated_reads": ranges.repeated,

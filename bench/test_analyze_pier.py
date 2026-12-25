@@ -49,8 +49,11 @@ class AnalyzePierTest(unittest.TestCase):
                 "cost_usd": tokens / 1_000_000,
                 "peak_context_tokens": 1_000,
                 "n_agent_steps": 4,
+                "summarization_count": 1 if fabric else None,
                 "metadata": {
                     "combined_total_tokens": tokens,
+                    "fabric_compact_at": 128000 if fabric else None,
+                    "compaction_events": [{"tokens_before": 129000, "next_input_tokens": 32000}] if fabric else None,
                     "fresh_input_tokens": 100,
                     "outer_tool_calls": outer_calls,
                     "nested_tool_calls": 5 if fabric else 0,
@@ -85,6 +88,10 @@ class AnalyzePierTest(unittest.TestCase):
             self.assertEqual([cell["rep"] for cell in left_cells], [0, 1])
             self.assertEqual([pair["delta"]["tokens"] for pair in pairs], [-20, -40])
             self.assertEqual(summarize(right_cells)["solves"], 2)
+            self.assertEqual(right_cells[0]["fabric_compact_at"], 128000)
+            self.assertEqual(right_cells[0]["compaction_events"][0]["next_input_tokens"], 32000)
+            self.assertEqual(summarize(right_cells)["compactions"], 2)
+            self.assertIsNone(summarize(left_cells)["compactions"])
             self.assertEqual(summarize(right_cells)["repeated_reads"], 4)
             self.assertEqual(summarize(right_cells)["overlapping_reads"], 6)
             self.assertEqual(summarize(right_cells)["whole_read_rate"], 0.25)
