@@ -482,6 +482,137 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(typeof seen.runId).toBe("string");
   });
 
+  it("preserves write confinement and coding-pipeline overrides when routing external children through AgentManager", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-policy-work-");
+    const root = makeTempDir("pf-daemon-ext-policy-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const marker = path.join(root, "policy-marker.json");
+    const verifyMarker = path.join(root, "verify-ran.txt");
+    const fakePi = path.join(root, "fake-pi-ok.mjs");
+    fs.writeFileSync(
+      fakePi,
+      [
+        "#!/usr/bin/env node",
+        "import readline from 'node:readline';",
+        "const send = (e) => process.stdout.write(JSON.stringify(e) + '\\n');",
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        "rl.on('line', (line) => {",
+        "  if (!line.trim()) return;",
+        "  const cmd = JSON.parse(line);",
+        "  if (cmd.type === 'prompt') {",
+        "    send({ type: 'response', command: 'prompt', success: true });",
+        "    send({ type: 'agent_start' });",
+        "    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'confined-ok' }] } });",
+        "    setTimeout(() => send({ type: 'agent_settled' }), 10);",
+        "  }",
+        "});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeWrapper = path.join(root, "policy-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const wpIdx = args.indexOf('--write-policy');",
+        "const writePolicy = wpIdx >= 0 ? JSON.parse(args[wpIdx + 1]) : null;",
+        `fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ writePolicy }));`,
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const savedPi = process.env.PI_FABRIC_PI_BINARY;
+    process.env.PI_FABRIC_PI_BINARY = fakePi;
+    cleanups.push(() => {
+      if (savedPi === undefined) delete process.env.PI_FABRIC_PI_BINARY;
+      else process.env.PI_FABRIC_PI_BINARY = savedPi;
+    });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          notifyOnComplete: false,
+          launchWrapper: [process.execPath, fakeWrapper],
+          codingPipeline: {
+            defaultVerifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(verifyMarker)}, 'ran')"`,
+            defaultAutoCommit: true,
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`done:${lastMessageText(ctx.messages)}`);
+      }
+      const code = [
+        "const r = await agents.run({",
+        "  name: 'confined-ext',",
+        "  runner: 'pi',",
+        "  readOnly: true,",
+        "  verify: false,",
+        "  autoCommit: false,",
+        "  autoMerge: false,",
+        "  task: 'NO_QUESTION',",
+        "});",
+        "return { status: r.status, text: r.text };",
+      ].join("\n");
+      return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextpol01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextpol01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const parent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    await client!.submit({ conversationId: parent.id, content: "run-confined-external" });
+    const settled = await client!.wait(parent.id, 25_000);
+    expect(settled.status).toBe("done");
+    expect(settled.text).toContain("confined-ok");
+    expect(fs.existsSync(marker)).toBe(true);
+    const seen = JSON.parse(fs.readFileSync(marker, "utf8")) as { writePolicy: { readOnly?: boolean; shell?: string } | null };
+    expect(seen.writePolicy).toMatchObject({ readOnly: true, shell: "deny" });
+    // Explicit verify: false must NOT fall back to agents.codingPipeline.defaultVerifyCommand.
+    expect(fs.existsSync(verifyMarker)).toBe(false);
+  }, 30_000);
+
   it.skipIf(process.platform === "win32")("preserves the live daemon socket when a racing start fails (#505)", async () => {
     const offline = createOfflineModels(() => fauxAssistantMessage("ok"));
     const { agentDir, runtimeDir, stateDir, server } = await startTestDaemon(offline);

@@ -635,6 +635,8 @@ function buildExternalAgentRequest(
       ? (request.schema as Record<string, unknown>)
       : undefined;
   const effectivePolicy = writePolicy ?? parentMeta.writePolicy;
+  const sanitizedVerify = sanitizeVerifyInput(request.verify);
+  const sanitizedAutoMerge = sanitizeAutoMergeInput(request.autoMerge);
   return {
     task,
     cwd: targetCwd,
@@ -650,13 +652,31 @@ function buildExternalAgentRequest(
     ...(typeof request.recursive === "boolean" ? { recursive: request.recursive } : {}),
     ...(typeof request.worktree === "boolean" ? { worktree: request.worktree } : {}),
     ...(typeof request.branch === "string" && request.branch.trim() ? { branch: request.branch } : {}),
+    ...(typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()
+      ? { worktreeSetup: request.worktreeSetup }
+      : {}),
+    ...(sanitizedVerify !== undefined ? { verify: sanitizedVerify } : {}),
+    ...(typeof request.autoCommit === "boolean" ? { autoCommit: request.autoCommit } : {}),
+    ...(sanitizedAutoMerge !== undefined ? { autoMerge: sanitizedAutoMerge } : {}),
+    ...(typeof request.commitMessage === "string" && request.commitMessage.trim()
+      ? { commitMessage: request.commitMessage }
+      : {}),
     ...(schema ? { schema } : {}),
     ...(typeof request.persona === "string" && request.persona.trim() ? { persona: request.persona } : {}),
     ...(typeof request.persistSession === "boolean" ? { persistSession: request.persistSession } : {}),
     ...(typeof request.runnerSessionId === "string" && request.runnerSessionId.trim()
       ? { runnerSessionId: request.runnerSessionId }
       : {}),
-    ...(effectivePolicy ? { writePolicy: effectivePolicy } : {}),
+    ...(effectivePolicy
+      ? {
+          readOnly: effectivePolicy.readOnly,
+          ...(effectivePolicy.readOnly ? {} : { writableRoots: [...effectivePolicy.writableRoots] }),
+          ...(effectivePolicy.deniedReadRoots?.length
+            ? { deniedReadRoots: [...effectivePolicy.deniedReadRoots] }
+            : {}),
+          shell: effectivePolicy.shell,
+        }
+      : {}),
   };
 }
 
@@ -2396,21 +2416,29 @@ export class FabricDaemonServer {
     };
     try {
       if (this.#findInteractiveWatcher(conversationId)) {
+        const { shard } = await this.#shardForConversation(conversationId);
         try {
-          const { shard } = await this.#shardForConversation(conversationId);
           const response = await shard.routeChildQuestion(conversationId, routed, {
             questionRenderers: fabricConfig.ui.questionRenderers === true,
           });
           if (routed.signal.aborted) return { cancelled: true };
           if (response !== undefined) return response;
         } catch (error) {
-          // The shard may have died after publishing the decision. Never ask twice.
+          // The shard may have died after publishing the decision (even before
+          // onDecision IPC arrived). Reconcile any open question decision owned
+          // by this child run and never fall back to creating a duplicate.
+          const store = this.#headlessDecisionStore(parentMeta);
           if (raisedId) {
-            const store = this.#headlessDecisionStore(parentMeta);
             await store.cancel(raisedId, { answeredBy: store.identity.id, via: "abort" }).catch(() => undefined);
-            throw error;
+          } else {
+            const open = await store.list({ status: "open" }).catch(() => []);
+            for (const record of open) {
+              if (record.kind === "question" && record.raisedBy.runId === request.runId) {
+                await store.cancel(record.id, { answeredBy: store.identity.id, via: "abort" }).catch(() => undefined);
+              }
+            }
           }
-          if (routed.signal.aborted) throw error;
+          throw error;
         }
       }
       return await routeChildQuestion(routed, { store: this.#headlessDecisionStore(parentMeta) });
@@ -2544,6 +2572,10 @@ export class FabricDaemonServer {
           projectTrusted: false,
         });
         const hasLaunchWrapper = Boolean(fabricConfig.agents.launchWrapper && fabricConfig.agents.launchWrapper.length > 0);
+        const effectiveReadOnly = policyReq.readOnly ?? parentMeta.writePolicy?.readOnly ?? false;
+        if (effectiveReadOnly && typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()) {
+          throw new Error("Read-only agents cannot run worktreeSetup");
+        }
         const routeThroughAgentManager =
           (requestedRunner !== undefined && requestedRunner !== "pi-durable") ||
           (hasLaunchWrapper && !this.#options.models);
@@ -2558,10 +2590,6 @@ export class FabricDaemonServer {
             requestedRunner,
             externalPolicy,
           );
-        }
-        const effectiveReadOnly = policyReq.readOnly ?? parentMeta.writePolicy?.readOnly ?? false;
-        if (effectiveReadOnly && typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()) {
-          throw new Error("Read-only agents cannot run worktreeSetup");
         }
         const cpDefaults = this.#resolveCodingPipelineDefaultsForCwd(requestedCwd);
         const sanitizedVerify = sanitizeVerifyInput(request.verify);
@@ -3855,6 +3883,7 @@ export class FabricDaemonServer {
     this.#pipelineAborts.get(summary.id)?.abort();
     this.#pipelineActive.delete(summary.id);
     this.#pipelineAborts.delete(summary.id);
+    for (const controller of this.#questionAborts.get(summary.id) ?? []) controller.abort();
     this.#wakeAllTurnWaiters(summary.id, {
       conversationId: summary.id,
       submissionId: 0,
@@ -4913,6 +4942,11 @@ export class FabricDaemonServer {
         kind: "submission_settled",
         ...settled,
       });
+    }
+    for (const [convId, controllers] of [...this.#questionAborts]) {
+      if (affected.has(convId) || this.#indexDb.get(convId)?.shardId === shardId) {
+        for (const controller of controllers) controller.abort();
+      }
     }
     for (const [key, approval] of [...this.#pendingApprovals]) {
       if (affected.has(approval.conversationId) || this.#indexDb.get(approval.conversationId)?.shardId === shardId) {

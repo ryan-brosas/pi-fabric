@@ -409,10 +409,10 @@ export class InteractiveHostServer {
   #armIdleTimer(): void {
     this.#clearIdleTimer();
     if (this.#closed || this.#idleExitMs <= 0) return;
-    if (this.#activeWindows.size > 0 || this.#detachedWindows.size > 0) return;
+    if (this.#activeWindows.size > 0 || this.#detachedWindows.size > 0 || this.#pendingAttaches > 0) return;
     runOutsideWindowScope(() => {
       this.#idleTimer = setTimeout(() => {
-        if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
+        if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0 && this.#pendingAttaches === 0) {
           void this.close();
         }
       }, this.#idleExitMs);

@@ -3002,9 +3002,9 @@ export async function createPiExtensionBridge(
       // Pi's editor API has no dialog signal. Retire its prompt even when a timeout
       // or an external decision finishes the question before the editor returns.
       const lifetime = new AbortController();
-      const signal = AbortSignal.any([request.signal, lifetime.signal]);
+      const signal = AbortSignal.any([request.signal, state.abortController.signal, lifetime.signal]);
       try {
-        return await routeChildQuestion(request, {
+        return await routeChildQuestion({ ...request, signal }, {
           context: makeExtensionContext(state, meta, signal),
           ...(store ? { store } : {}),
           ...(renderers ? { renderers } : {}),

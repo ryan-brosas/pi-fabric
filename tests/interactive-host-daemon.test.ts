@@ -547,4 +547,72 @@ export default function (pi) {
     await client.shutdownHost();
     client.close();
   });
+
+  it("does not arm idle shutdown when one startup prompt cancels while another attach is still pending", async () => {
+    const root = makeTempDir("pf-ui-host-pending-idle-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "rt");
+    const projectA = path.join(root, "project-a");
+    const projectB = path.join(root, "project-b");
+    const sessionDir = path.join(agentDir, "sessions");
+    for (const dir of [agentDir, runtimeDir, projectA, projectB, sessionDir]) fs.mkdirSync(dir, { recursive: true });
+
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    const source = sdk.SessionManager.create(projectA, sessionDir);
+    source.appendMessage({ role: "user", content: "from A", timestamp: Date.now() });
+    source.appendMessage(fauxAssistantMessage("ok"));
+    const sourceId = source.getSessionId();
+
+    const server = await InteractiveHostServer.start({
+      agentDir,
+      runtimeDir,
+      buildHash: "test-pending-idle",
+      idleExitMs: 80,
+      skipPrewarm: true,
+      modelRuntimeFactory: createOfflineModelRuntime,
+    });
+    cleanup.push(() => server.close());
+
+    const openPromptClient = async () => {
+      const client = await InteractiveHostClient.connectExisting({
+        agentDir: server.paths.agentDir,
+        runtimeDir: server.paths.runtimeDir,
+        buildHash: server.paths.buildHash,
+      });
+      if (!client) throw new Error("Failed to connect to InteractiveHostServer");
+      cleanup.push(() => client.close());
+      let output = "";
+      let exited: number | undefined;
+      client.onMessage((msg) => {
+        if (msg.type === "output") output += msg.data;
+        if (msg.type === "exit") exited = msg.code;
+      });
+      client.send({
+        type: "attach",
+        cwd: projectB,
+        argv: ["--no-extensions", "--no-mcp", "--no-skills", "--no-themes", "--offline", "--session-dir", sessionDir, "--session", sourceId],
+        columns: 200,
+        rows: 40,
+      });
+      await vi.waitFor(() => expect(output).toContain("Fork this session into current directory?"), { timeout: 10_000 });
+      return { client, exited: () => exited };
+    };
+
+    const c1 = await openPromptClient();
+    const c2 = await openPromptClient();
+
+    // Cancel client 1 while client 2 is still in its startup prompt.
+    c1.client.send({ type: "input", data: "\x1b" });
+    await vi.waitFor(() => expect(c1.exited()).toBe(0), { timeout: 5_000 });
+
+    // Wait well past idleExitMs (80 ms): server must stay alive because c2 is still pending!
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(c2.exited()).toBeUndefined();
+    const st = await c2.client.status();
+    expect(st.activeWindows).toBe(0);
+
+    // Cancel client 2 cleanly as well.
+    c2.client.send({ type: "input", data: "\x1b" });
+    await vi.waitFor(() => expect(c2.exited()).toBe(0), { timeout: 5_000 });
+  }, 20_000);
 });

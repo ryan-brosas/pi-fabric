@@ -299,4 +299,63 @@ describe("daemon external child questions", () => {
     expect(prompts).toEqual([expect.objectContaining({ kind: "select", options: ["A", "B"] })]);
     expect(answers(log)).toEqual([expect.objectContaining({ type: "extension_ui_response", id: "ui-1", value: "B" })]);
   }, 60_000);
+
+  it("cancels an active external child question when the parent conversation is deleted", async () => {
+    const declineExt = (pi: any) => {
+      pi.on("session_start", () => {
+        pi.events.emit(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, {
+          version: 1,
+          name: "decline",
+          render: () => undefined,
+        });
+      });
+    };
+    const { client, parent, workDir, log, bridge } = await setup({
+      questionRenderers: true,
+      piExtensionFactories: [{ name: "decline", factory: declineExt }],
+    });
+    const { shown, cancelled } = await watchPrompts(client, parent.id);
+    const child = await bridge.spawnAgent({
+      ...parent, externalId: parent.id, recursive: false, approvalMode: "allow",
+    }, { name: "asker-del", runner: "pi", task: "ASK" });
+    const prompt = await shown;
+    const store = new DecisionStore(new MeshStore(path.join(workDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000),
+      { id: "test-operator", name: "test-operator", kind: "main" });
+    const [decision] = await store.list({ status: "open" });
+    expect(decision).toBeDefined();
+
+    await client.deleteConversation(parent.id);
+    await bridge.waitAgent(child.id, 15_000);
+    expect(cancelled).toContain(prompt.requestId);
+    expect(await store.list()).toEqual([expect.objectContaining({ id: decision!.id, status: "cancelled" })]);
+    expect(answers(log)).toEqual([expect.objectContaining({ cancelled: true })]);
+  }, 30_000);
+
+  it("reconciles and never raises a duplicate headless decision if a shard fails after persisting a decision", async () => {
+    const { client, parent, workDir, log, bridge } = await setup({ questionRenderers: true });
+    await watchPrompts(client, parent.id);
+    const store = new DecisionStore(new MeshStore(path.join(workDir, ".pi", "fabric", "mesh"), 256 * 1024, 1_000),
+      { id: "test-operator", name: "test-operator", kind: "main" });
+
+    // Inject a shard failure right after persisting the decision, before onDecision IPC arrives.
+    const spy = vi.spyOn(DaemonShard.prototype, "routeChildQuestion").mockImplementationOnce(async (_convId, req) => {
+      await store.raise(
+        { kind: "question", title: "Pick", input: "select", options: [{ id: "o1", label: "A" }, { id: "o2", label: "B" }], timeoutMs: 30_000 },
+        { participantId: req.runId, runId: req.runId },
+      );
+      // Crash BEFORE calling req.onDecision(record.id)!
+      throw new Error("Simulated shard crash before onDecision IPC");
+    });
+    cleanups.push(() => { spy.mockRestore(); });
+
+    const child = await bridge.spawnAgent({
+      ...parent, externalId: parent.id, recursive: false, approvalMode: "allow",
+    }, { name: "asker-crash", runner: "pi", task: "ASK" });
+    await bridge.waitAgent(child.id, 15_000);
+
+    const all = await store.list();
+    expect(all).toHaveLength(1);
+    expect(all[0]!.status).toBe("cancelled");
+    expect(answers(log)).toEqual([expect.objectContaining({ cancelled: true })]);
+  }, 30_000);
 });
