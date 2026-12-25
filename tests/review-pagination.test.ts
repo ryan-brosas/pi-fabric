@@ -14,14 +14,85 @@ const context: FabricInvocationContext = {
   nestedToolCallId: "pagination", extensionContext: {} as ExtensionContext, update() {},
 };
 
+const catalog = () => Array.from({ length: 1505 }, (_, index) => ({
+  name: `action${index}`, description: "enumerated action", namespace: "all",
+  inputSchema: { type: "object" }, risk: "read" as const,
+}));
+
+const guest = (registry: ActionRegistry) => {
+  const config = structuredClone(DEFAULT_FABRIC_CONFIG);
+  config.fullCodeMode = false;
+  config.approvals.read = "allow";
+  const service = new FabricExecutionService(registry, config);
+  let id = 0;
+  return async (code: string) => {
+    const result = await service.execute({
+      code, signal: undefined, parentToolCallId: `discovery-${++id}`,
+      context: { cwd: process.cwd(), hasUI: false } as ExtensionContext, onPartial() {},
+    });
+    expect(result.success, result.error).toBe(true);
+    return result.value;
+  };
+};
+
 describe("discovery enumeration before pagination", () => {
+  it.each([1, 1000, 1001, 1505])("discovers and invokes exactly once at position %i", async (position) => {
+    const registry = new ActionRegistry();
+    const actions = catalog();
+    const target = { ...actions.pop()!, name: "quasarnectar" };
+    actions.splice(position - 1, 0, target);
+    const effects: string[] = [];
+    registry.register({
+      name: "demo", description: "records",
+      async list() { return actions; },
+      async describe(name) { return actions.find((action) => action.name === name); },
+      async invoke(name) { effects.push(name); return effects.length; },
+    });
+    const run = guest(registry);
+    try {
+      expect(await run(`const hits = await searchTools("quasarnectar", {namespace:"demo",limit:1});
+        return hits.length ? (await describeTool(hits[0]!.name))?.name : undefined;`)).toBe("demo.quasarnectar");
+      expect(effects).toHaveLength(0);
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        expect(await run(`const hits = await tools.search({query:"quasarnectar",limit:1});
+          return hits.length ? tools.call({ref:hits[0]!.ref,args:{}}) : "miss";`)).toBe(attempt);
+        expect(effects).toEqual(Array(attempt).fill(target.name));
+      }
+    } finally { await registry.close(); }
+  }, 30_000);
+
+  it("filters hidden actions before top-k and enumerates once per compatibility search", async () => {
+    const registry = new ActionRegistry();
+    const actions = catalog().slice(0, 110).map(action => ({ ...action, description: "quasarnectar" }));
+    const reader = { ...actions[0]!, name: "reader", namespace: "reports" };
+    actions.push(reader);
+    let lists = 0;
+    for (const [name, descriptors] of [
+      ["extensions", [{ ...reader, name: "quasarnectar" }]], ["demo", actions],
+    ] as const) {
+      registry.register({
+        name, description: "records",
+        async list() { if (name === "demo") lists++; return [...descriptors]; },
+        async describe(key) { return descriptors.find(action => action.name === key); },
+        async invoke() {},
+      });
+    }
+    const run = guest(registry);
+    try {
+      await run("return 1;");
+      const before = lists;
+      const found = await run('return searchTools("quasarnectar", {namespace:"reports",limit:1});');
+      expect.soft(lists - before).toBe(1);
+      expect.soft(found).toEqual([{ name: "demo.reader", description: "quasarnectar" }]);
+      expect(await run('return (await tools.search({query:"quasarnectar",limit:1})).map(t => t.provider);'))
+        .toEqual(["demo"]);
+    } finally { await registry.close(); }
+  });
+
   it("does not pass the user page limit or a hidden 1000 cap to providers", async () => {
     const registry = new ActionRegistry();
     const requests: FabricProviderListRequest[] = [];
-    const descriptors = Array.from({ length: 1505 }, (_, index) => ({
-      name: `action${index}`, description: "enumerated action", namespace: "all",
-      inputSchema: { type: "object" }, risk: "read" as const,
-    }));
+    const descriptors = catalog();
     registry.register({
       name: "demo", description: "Limit-aware provider",
       async list(request) {

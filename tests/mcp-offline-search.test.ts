@@ -53,6 +53,22 @@ describe("corpus BM25 action search and offline MCP discovery", () => {
     }
   });
 
+  it("scores current names, namespaces and schema fields after a descriptor is reused", () => {
+    const inputSchema = { type: "object", properties: { oldfield: {} } as Record<string, object> };
+    const action = { name: "oldname", ref: "demo.oldname", provider: "demo", namespace: "oldspace",
+      description: "original", inputSchema };
+    const score = (query: string) => scoreActionSearchCorpus(query, [action])[0]!.score;
+    expect(score("oldfield")).toBeGreaterThan(0);
+    inputSchema.properties = { newfield: {} };
+    expect(score("oldfield")).toBe(0);
+    expect(score("newfield")).toBeGreaterThan(0);
+    action.namespace = "newspace";
+    expect(score("oldspace")).toBe(0);
+    Object.assign(action, { name: "newname", ref: "demo.newname" });
+    expect(score("oldname")).toBe(0);
+    expect(score("newname")).toBeGreaterThan(0);
+  });
+
   it("ranks rare domain terms higher than ubiquitous verbs via corpus IDF", () => {
     const common = {
       name: "list",

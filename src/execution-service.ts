@@ -999,6 +999,8 @@ export class FabricExecutionService {
       const provider = separator > 0 ? value.slice(0, separator) : value;
       return provider === "pi" || provider === "extensions" ? provider : undefined;
     };
+    const visibleAction = (action: ResolvedFabricAction) =>
+      effectiveFullCodeMode || !fullCodeProvider(action.provider);
     const guardFullCodeRef = (ref: string): void => {
       if (effectiveFullCodeMode) return;
       const provider = fullCodeProvider(ref);
@@ -1632,24 +1634,28 @@ export class FabricExecutionService {
             case "fabric.$nativeDescribe":
             case "fabric.$describeNamespace":
               return traceAttempt("fabric.discovery.compatibility", args, runtimeSignal, async () => {
-                const actions = (await this.registry.list({ limit: 1_000 }, callContext)).filter(action => effectiveFullCodeMode || !fullCodeProvider(action.provider));
+                if (ref === "fabric.$nativeSearch") {
+                  const matches = await this.registry.search(
+                    String(args.query ?? ""), callContext, typeof args.limit === "number" ? args.limit : 8,
+                    (action) => visibleAction(action) && (args.namespace === undefined ||
+                      action.namespace === args.namespace || action.provider === args.namespace),
+                  );
+                  return matches.map(action => ({ name: action.ref, description: action.description }));
+                }
+                if (ref === "fabric.$allTools") {
+                  const { actions } = await this.registry.listDetailed({ limit: 1_000 }, callContext, visibleAction);
+                  return actions.map(action => ({ name: action.ref, description: action.description }));
+                }
+                const actions = await this.registry.enumerate({}, callContext, visibleAction);
                 if (ref === "fabric.$describeNamespace") {
                   const { describeNativeNamespace } = await import("./native-discovery.js");
                   return describeNativeNamespace(String(args.name ?? ""), actions, this.capturedTools, nativeMcpIdentity);
                 }
-                if (ref === "fabric.$nativeDescribe") {
-                  const matches = actions.filter(action => action.ref === args.name || action.name === args.name);
-                  if (matches.length !== 1) return undefined;
-                  const action = matches[0]!;
-                  const { describeFabricActionDeclaration } = await import("./runtime/dynamic-guest-types.js");
-                  return { name: action.ref, description: action.description, declaration: describeFabricActionDeclaration(action.ref, action.inputSchema) };
-                }
-                if (ref === "fabric.$nativeSearch") {
-                  const candidates = await this.registry.search(String(args.query ?? ""), callContext, 1_000);
-                  const visible = new Set(actions.filter(action => args.namespace === undefined || action.namespace === args.namespace || action.provider === args.namespace).map(action => action.ref));
-                  return candidates.filter(action => visible.has(action.ref)).slice(0, Math.max(1, Math.min(typeof args.limit === "number" ? args.limit : 8, 1_000))).map(action => ({ name: action.ref, description: action.description }));
-                }
-                return actions.map(action => ({ name: action.ref, description: action.description }));
+                const matches = actions.filter(action => action.ref === args.name || action.name === args.name);
+                if (matches.length !== 1) return undefined;
+                const action = matches[0]!;
+                const { describeFabricActionDeclaration } = await import("./runtime/dynamic-guest-types.js");
+                return { name: action.ref, description: action.description, declaration: describeFabricActionDeclaration(action.ref, action.inputSchema) };
               });
             case "fabric.$providers":
               return traceAttempt(
@@ -1743,7 +1749,7 @@ export class FabricExecutionService {
                     const { actions: page, total, truncated } = await this.registry.listDetailed(
                       { ...request, limit },
                       callContext,
-                      (action) => effectiveFullCodeMode || !fullCodeProvider(action.provider),
+                      visibleAction,
                     );
                     return {
                       kind: "pi-fabric.action-list",
@@ -1754,10 +1760,7 @@ export class FabricExecutionService {
                       limit,
                     };
                   }
-                  const actions = await this.registry.list(request, callContext);
-                  return actions.filter(
-                    (action) => effectiveFullCodeMode || !fullCodeProvider(action.provider),
-                  );
+                  return (await this.registry.listDetailed(request, callContext, visibleAction)).actions;
                 },
               );
             case "fabric.$search":
@@ -1776,17 +1779,13 @@ export class FabricExecutionService {
                   ) {
                     throw new Error("invalid_search_mode");
                   }
-                  const visible = (actions: Awaited<ReturnType<ActionRegistry["search"]>>) =>
-                    actions.filter(
-                      (action) => effectiveFullCodeMode || !fullCodeProvider(action.provider),
-                    );
                   if (searchMode === "semantic") {
                     if (!this.config.mcp.jev.semanticSearch) {
                       throw new Error(
                         "Jev semantic search is disabled. Enable it in /fabric settings → MCP.",
                       );
                     }
-                    const listed = visible(await this.registry.list({ limit: 1_000 }, callContext));
+                    const listed = await this.registry.enumerate({}, callContext, visibleAction);
                     const result = await semanticSearchActions({
                       query,
                       actions: listed,
@@ -1833,7 +1832,7 @@ export class FabricExecutionService {
                       backend: result.backend,
                     };
                   }
-                  return visible(await this.registry.search(query, callContext, limit));
+                  return this.registry.search(query, callContext, limit, visibleAction);
                 },
               );
             case "fabric.$describe":
