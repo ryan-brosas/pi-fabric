@@ -108,7 +108,7 @@ export class FabricDirectToolApproval {
       headless,
       policyGate,
     );
-    await controller.approve(action, isRecord(event.input) ? event.input : {});
+    await controller.approve(action, isRecord(event.input) ? event.input : {}, undefined, context.signal);
   }
 
   takeUsage(toolCallId: string): Usage | undefined {

@@ -20,6 +20,20 @@ const READ_TOOLS = new Set(["read", "grep", "find", "ls", "agy_read"]);
 const FILE_READ_TOOLS = new Set(["read", "agy_read"]);
 const SHELL_TOOLS = new Set(["bash", "powershell", "agy_bash"]);
 
+export const REQUIRED_ANTIGRAVITY_GATE_TOOLS = [
+  "agy_bash",
+  "agy_write",
+  "agy_edit",
+  "agy_read",
+  "agy_tool",
+] as const;
+
+/** Return required Antigravity gate tools absent from activeTools (empty when all-tool gate coverage is active). */
+export const missingAntigravityGateTools = (activeTools: readonly string[]): string[] => {
+  const active = new Set(activeTools);
+  return REQUIRED_ANTIGRAVITY_GATE_TOOLS.filter((name) => !active.has(name));
+};
+
 /** Malformed policy text fails closed to read-only with shell denied. */
 export const readWritePolicy = (
   raw = process.env.PI_FABRIC_WRITE_POLICY,
@@ -89,14 +103,7 @@ export const writePolicyDenial = (
   cwd: string,
 ): string | undefined => {
   if (toolName === "agy_tool") {
-    if (
-      policy.readOnly ||
-      policy.shell !== "unconfined" ||
-      (policy.deniedReadRoots && policy.deniedReadRoots.length > 0)
-    ) {
-      return `Fabric write policy refuses ${toolName}: generic Antigravity tool cannot be confined under active write/read/shell restrictions`;
-    }
-    return undefined;
+    return `Fabric write policy refuses ${toolName}: generic Antigravity tool cannot be confined under an active Fabric write policy`;
   }
   if (SHELL_TOOLS.has(toolName)) {
     return policy.shell === "unconfined"
@@ -152,6 +159,24 @@ export const writePolicyDenial = (
 export default function fabricWriteGuard(pi: ExtensionAPI): void {
   const policy = readWritePolicy();
   if (!policy) return;
+  const verifyAntigravityCoverage = (context: { model?: { provider?: unknown } | undefined }): void => {
+    if (context.model?.provider !== "antigravity") return;
+    const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
+    const missing = missingAntigravityGateTools(active);
+    if (missing.length === 0) return;
+    try {
+      fs.writeSync(
+        2,
+        `\nFabric write policy requires full Antigravity gate coverage (AGY_APPROVALS=dedicated, AGY_APPROVALS_GATE_TOOLS=all); missing active tools: ${missing.join(", ")}\n`,
+      );
+    } catch {
+      // Exit code still fails closed.
+    }
+    process.exit(1);
+  };
+  pi.on("context", (_event, context) => { verifyAntigravityCoverage(context); });
+  pi.on("context_with_system", (_event, context) => { verifyAntigravityCoverage(context); });
+  pi.on("before_provider_request", (_event, context) => { verifyAntigravityCoverage(context); });
   pi.on("tool_call", (event, context) => {
     const reason = writePolicyDenial(policy, event.toolName, event.input, context.cwd);
     return reason ? { block: true, reason } : undefined;

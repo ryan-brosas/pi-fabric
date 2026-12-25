@@ -253,6 +253,14 @@ const ACP_EDIT_TOOLS = new Set([
   "multi_replace_file_content",
 ]);
 
+const ACP_READ_TOOLS = new Set([
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+  "read_file",
+  "read",
+]);
+
 const isInternalAgyArtifactPath = (filePath: string): boolean => {
   const normalized = filePath.replaceAll("\\", "/");
   return normalized.includes("/brain/") || normalized.includes("/.system_generated/");
@@ -486,7 +494,10 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
           ? "write"
           : ACP_EDIT_TOOLS.has(rawName)
             ? "edit"
-            : "read";
+            : ACP_READ_TOOLS.has(rawName)
+              ? "read"
+              : undefined;
+        if (!toolName) continue;
         const toolCallId = typeof event.callId === "string" && event.callId
           ? event.callId
           : `agy-native:${entry.id}`;

@@ -94,15 +94,20 @@ export const ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS = [
 ] as const;
 
 /** Append deduplicated Antigravity bridge tools to child --tools only when tools are non-empty and model is antigravity/*. */
+const ANTIGRAVITY_INTERNAL_BRIDGE_TOOL_SET = new Set<string>(ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS);
+
 export function workerCliToolsForModel(
   tools: readonly string[],
   model: string | undefined,
 ): string[] {
   if (tools.length === 0) return [];
   if (!model?.startsWith("antigravity/")) return [...tools];
-  const relative = tools.some(modifier);
-  const additions = relative
-    ? ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS.map((name) => `+${name}`)
-    : ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS;
-  return [...new Set([...tools, ...additions])];
+  if (tools.some(modifier)) {
+    const preserved = tools.filter((entry) => {
+      const stripped = modifier(entry) ? entry.slice(1) : entry;
+      return !ANTIGRAVITY_INTERNAL_BRIDGE_TOOL_SET.has(stripped);
+    });
+    return [...preserved, ...ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS.map((name) => `+${name}`)];
+  }
+  return [...new Set([...tools, ...ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS])];
 }

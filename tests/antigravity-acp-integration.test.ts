@@ -9,7 +9,11 @@ import type {
   ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { writePolicyDenial, type FabricWritePolicy } from "../src/agents/write-guard.js";
+import {
+  missingAntigravityGateTools,
+  writePolicyDenial,
+  type FabricWritePolicy,
+} from "../src/agents/write-guard.js";
 import { CapturedToolCatalog } from "../src/capture/catalog.js";
 import { normalizeEntries } from "../src/compaction/normalize.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
@@ -17,6 +21,7 @@ import { FabricActionPolicyHooks } from "../src/core/action-policy-hooks.js";
 import { FabricSessionApprovals } from "../src/core/approval-controller.js";
 import {
   ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS,
+  resolveNativeToolSelection,
   workerCliToolsForModel,
 } from "../src/core/child-tool-allowlist.js";
 import { FabricDirectToolApproval } from "../src/core/direct-tool-approval.js";
@@ -242,6 +247,42 @@ describe("Antigravity ACP integration", () => {
         denyApproval.approve(mkToolCallEvent("agy_bash", { command: "echo hi" }), noUiContext),
       ).rejects.toThrow("extensions.agy_bash approval was denied, cancelled, or expired");
     });
+
+    it("cancels a pending headless direct approval immediately when context.signal aborts", async () => {
+      const config = structuredClone(DEFAULT_FABRIC_CONFIG);
+      config.approvals.execute = "ask";
+      config.approvals.headless = "decision";
+
+      const ac = new AbortController();
+      let observedSignal: AbortSignal | undefined;
+      let markEntered!: () => void;
+      const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+      const headlessWait = vi.fn(
+        (_action, _ctx, _reason, signal?: AbortSignal) =>
+          new Promise<boolean>((_resolve, reject) => {
+            observedSignal = signal;
+            markEntered();
+            signal?.addEventListener("abort", () => reject(new Error("aborted-wait")), { once: true });
+          }),
+      );
+
+      const approval = new FabricDirectToolApproval(
+        { getAllTools: () => [mkToolInfo("agy_bash")] } as never,
+        () => config,
+        new FabricSessionApprovals(),
+        undefined,
+        undefined,
+        { headlessApproval: headlessWait },
+      );
+
+      const ctxWithSignal = { ...noUiContext, signal: ac.signal } as ExtensionContext;
+      const pending = approval.approve(mkToolCallEvent("agy_bash", { command: "sleep 1" }), ctxWithSignal);
+      await entered;
+      ac.abort(new Error("user cancelled"));
+      await expect(pending).rejects.toThrow(/abort|cancel/i);
+      expect(observedSignal).toBe(ac.signal);
+      expect(observedSignal?.aborted).toBe(true);
+    });
   });
 
   describe("4. Write-guard confinement and worker --tools allowance", () => {
@@ -277,14 +318,18 @@ describe("Antigravity ACP integration", () => {
       expect(writePolicyDenial(confinedPolicy, "agy_bash", { command: "ls" }, work)).toMatch(/shell: "unconfined"/);
       expect(writePolicyDenial({ ...confinedPolicy, shell: "unconfined" }, "agy_bash", { command: "ls" }, work)).toBeUndefined();
 
-      // agy_tool fail-closed under any restriction
+      // agy_tool always fails closed under any active Fabric write policy (including writableRoots with shell: "unconfined")
       expect(writePolicyDenial({ readOnly: true, writableRoots: [], shell: "unconfined" }, "agy_tool", {}, work)).toMatch(/cannot be confined/);
       expect(writePolicyDenial({ readOnly: false, writableRoots: [work], shell: "deny" }, "agy_tool", {}, work)).toMatch(/cannot be confined/);
       expect(writePolicyDenial({ readOnly: false, writableRoots: [work], shell: "unconfined", deniedReadRoots: [secrets] }, "agy_tool", {}, work)).toMatch(/cannot be confined/);
-      expect(writePolicyDenial({ readOnly: false, writableRoots: [work], shell: "unconfined" }, "agy_tool", {}, work)).toBeUndefined();
+      expect(writePolicyDenial({ readOnly: false, writableRoots: [work], shell: "unconfined" }, "agy_tool", {}, work)).toMatch(/cannot be confined/);
+
+      // missingAntigravityGateTools detects incomplete bridge gate coverage (e.g. gateTools="changes" missing agy_read/agy_tool)
+      expect(missingAntigravityGateTools(["agy_bash", "agy_write", "agy_edit"])).toEqual(["agy_read", "agy_tool"]);
+      expect(missingAntigravityGateTools(["agy_bash", "agy_write", "agy_edit", "agy_read", "agy_tool"])).toEqual([]);
     });
 
-    it("appends deduplicated Antigravity bridge tools only for antigravity/* models with non-empty tools", () => {
+    it("appends deduplicated Antigravity bridge tools and preserves mandatory order over relative exclusions", () => {
       expect(workerCliToolsForModel(["read", "agy_bash"], "antigravity/claude-sonnet-4")).toEqual([
         "read",
         "agy_bash",
@@ -303,6 +348,19 @@ describe("Antigravity ACP integration", () => {
         "+agy_read",
         "+agy_tool",
       ]);
+      const relativeWithExclusion = workerCliToolsForModel(
+        ["+read", "+agy_bash", "-agy_bash"],
+        "antigravity/gemini-2.5-pro",
+      );
+      expect(relativeWithExclusion.lastIndexOf("+agy_bash")).toBeGreaterThan(
+        relativeWithExclusion.lastIndexOf("-agy_bash"),
+      );
+      const resolved = resolveNativeToolSelection(
+        relativeWithExclusion,
+        ["read", "write", ...ANTIGRAVITY_INTERNAL_BRIDGE_TOOLS],
+      );
+      expect(resolved.active).toContain("agy_bash");
+      expect(resolved.active).toContain("agy_read");
       expect(workerCliToolsForModel([], "antigravity/claude-sonnet-4")).toEqual([]);
       expect(workerCliToolsForModel(["read", "write"], "anthropic/claude-sonnet-4")).toEqual([
         "read",
@@ -452,6 +510,31 @@ describe("Antigravity ACP integration", () => {
             mcpServer: "github",
             status: "completed",
             path: "/repo/src/mcp.ts",
+          },
+        },
+        // Excluded: non-file native tools with path argument must not become fictitious reads
+        {
+          type: "custom",
+          id: "e9",
+          parentId: "e8",
+          timestamp: "2026-01-01T00:00:08.000Z",
+          customType: "agy-native-event",
+          data: {
+            name: "list_directory",
+            status: "completed",
+            path: "/repo/src",
+          },
+        },
+        {
+          type: "custom",
+          id: "e10",
+          parentId: "e9",
+          timestamp: "2026-01-01T00:00:09.000Z",
+          customType: "agy-native-event",
+          data: {
+            name: "grep_search",
+            status: "completed",
+            path: "/repo/src",
           },
         },
       ];

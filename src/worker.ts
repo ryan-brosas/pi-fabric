@@ -529,6 +529,10 @@ const main = async (): Promise<void> => {
         ? { TRACEPARENT: options.traceContext.traceparent, TRACESTATE: options.traceContext.tracestate }
         : {}),
       ...(options.writePolicy ? { PI_FABRIC_WRITE_POLICY: options.writePolicy } : {}),
+      // Force full dedicated gate coverage on confined antigravity/* workers so native reads and generic tools reach write-guard.
+      ...(isPi && options.writePolicy && options.model?.startsWith("antigravity/")
+        ? { AGY_APPROVALS: "dedicated", AGY_APPROVALS_GATE_TOOLS: "all" }
+        : {}),
       // Undefined drops an inherited pin: only an exact run's own child carries one.
       [MODEL_PIN_ENV]: options.modelMatch === "exact" ? options.model : undefined,
       // Exactly the manager's derived scope; undefined drops an inherited value.
