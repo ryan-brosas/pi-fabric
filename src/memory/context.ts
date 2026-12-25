@@ -346,6 +346,20 @@ const flattenCandidates = (result: SearchResult): RecallCandidate[] => {
   return candidates;
 };
 
+type EntryCandidate = Extract<RecallCandidate, { kind: "entry" }>;
+
+/** Reorder only matched entries. Cold session digests have no FTS score and retain their slots. */
+export const rerankRecallEntries = (
+  result: SearchResult,
+  rank: (entries: EntryCandidate[]) => EntryCandidate[],
+): void => {
+  const candidates = flattenCandidates(result);
+  const ranked = rank(candidates.filter(candidate => candidate.kind === "entry"));
+  let next = 0;
+  recallCandidateCache.set(result, candidates.map(candidate =>
+    candidate.kind === "entry" ? ranked[next++]! : candidate));
+};
+
 const materializeCandidate = (
   candidate: RecallCandidate,
   query: string | undefined,

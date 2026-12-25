@@ -18,6 +18,8 @@ import statistics
 import sys
 from collections import Counter
 
+from read_ranges import ReadRanges
+
 
 def load_json(path):
     try:
@@ -29,11 +31,12 @@ def load_json(path):
 
 def session_records(cell):
     for f in sorted(glob.glob(os.path.join(cell, "session", "*.jsonl"))):
-        for line in open(f, errors="replace"):
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        with open(f, errors="replace") as trace:
+            for line in trace:
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
 
 
 def content_items(rec):
@@ -46,7 +49,8 @@ def content_items(rec):
 
 
 def read_metrics(cell, is_fabric):
-    """reads, whole-file reads, per-config result sizes over 50KB."""
+    """Count read requests, not bytes delivered by the host."""
+    ranges = ReadRanges()
     reads = 0
     whole = 0
     over50 = 0
@@ -55,28 +59,32 @@ def read_metrics(cell, is_fabric):
             if item.get("type") == "toolCall":
                 name = item.get("name")
                 args = item.get("arguments", {}) or {}
+                if not is_fabric:
+                    ranges.observe(name, args)
                 if not is_fabric and name == "read":
                     reads += 1
                     if not args.get("offset") and not args.get("limit"):
                         whole += 1
-            if msg.get("role") == "toolResult":
-                text = "".join(
-                    p.get("text", "")
-                    for p in msg.get("content", [])
-                    if isinstance(p, dict)
-                )
-                if len(text) > 50_000:
-                    over50 += 1
-                if is_fabric and msg.get("toolName") == "fabric_exec":
-                    details = msg.get("details") or {}
-                    trace = details.get("trace") or {}
-                    for op in trace.get("operations", []):
-                        if op.get("ref") == "pi.read":
-                            reads += 1
-                            a = op.get("args") or {}
-                            if "offset" not in a and "limit" not in a:
-                                whole += 1
-    return reads, whole, over50
+        msg = rec.get("message", {})
+        if msg.get("role") == "toolResult":
+            text = "".join(
+                p.get("text", "")
+                for p in msg.get("content", [])
+                if isinstance(p, dict)
+            )
+            if len(text) > 50_000:
+                over50 += 1
+            if is_fabric and msg.get("toolName") == "fabric_exec":
+                details = msg.get("details") or {}
+                trace = details.get("trace") or {}
+                for op in trace.get("operations", []):
+                    ranges.observe(op.get("ref"), op.get("args") or {})
+                    if op.get("ref") == "pi.read":
+                        reads += 1
+                        a = op.get("args") or {}
+                        if "offset" not in a and "limit" not in a:
+                            whole += 1
+    return reads, whole, over50, ranges
 
 
 def collect(run_dir):
@@ -127,6 +135,8 @@ def summarize(rows):
     reads = sum(r.get("reads", 0) for r in rows)
     whole = sum(r.get("whole_file_reads", 0) for r in rows)
     out["reads"] = reads
+    for key in ("repeated_reads", "overlapping_reads"):
+        out[key] = sum(r[key] for r in rows)
     out["whole_file_reads_pct"] = round(100.0 * whole / reads, 1) if reads else None
     out["results_over_50kb"] = sum(r.get("results_over_50kb", 0) for r in rows)
     return out
@@ -139,12 +149,14 @@ def main():
     for cell in cells:
         res = load_json(os.path.join(cell["path"], "result.json"))
         is_fabric = cell["config"] != "baseline"
-        reads, whole, over50 = read_metrics(cell["path"], is_fabric)
+        reads, whole, over50, ranges = read_metrics(cell["path"], is_fabric)
         rows.append({
             **cell,
             **res,
             "reads": reads,
             "whole_file_reads": whole,
+            "repeated_reads": ranges.repeated,
+            "overlapping_reads": ranges.overlapping,
             "results_over_50kb": over50,
         })
     configs = sorted({r["config"] for r in rows})

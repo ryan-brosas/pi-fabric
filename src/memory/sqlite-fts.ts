@@ -15,6 +15,8 @@ interface FtsSearchFilters {
   tool?: string;
   ref?: string;
   sessionFiles?: readonly string[];
+  entries?: readonly (readonly [string, number])[];
+  corpus?: readonly Shard[];
 }
 
 export interface MemoryFtsIndex {
@@ -136,25 +138,42 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
       `SELECT session_file, entry_index, bm25(fts_entries) AS rank
        FROM fts_entries
        WHERE fts_entries MATCH ?
-       ORDER BY rank ASC, CAST(entry_index AS INTEGER) ASC
+       ORDER BY rank ASC, CAST(entry_index AS INTEGER) ASC, session_file ASC
        LIMIT ?`,
     );
   }
 
   syncShards(shards: readonly Shard[]): void {
-    if (shards.length === 0) return;
-    this.db.exec("BEGIN");
+    if (shards.length) this.#sync(shards);
+  }
+
+  #sync(shards: readonly Shard[], rank?: () => FtsRankedEntry[]): FtsRankedEntry[] {
+    this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (rank) {
+        // BM25 reads table-wide statistics even with a WHERE filter. Keep only this
+        // recall's corpus, and rank in the same transaction so another worker can't change it.
+        const removed = this.db.prepare(
+          "DELETE FROM fts_sessions WHERE session_file NOT IN (SELECT value FROM json_each(?))",
+        ).run(JSON.stringify(shards.map(shard => shard.sessionFile)));
+        if (removed.changes) {
+          this.db.exec("DELETE FROM fts_entries WHERE session_file NOT IN (SELECT session_file FROM fts_sessions)");
+        }
+      }
       for (const shard of shards) {
         const existing = this.#selectSessionHash.get(shard.sessionFile) as
           | { source_hash?: unknown }
           | undefined;
-        if (existing?.source_hash === shard.sourceHash) continue;
+        const indexedSource = JSON.stringify([
+          shard.sourceHash, shard.lineageFingerprint, shard.policy,
+          shard.entries[0]?.index, shard.entries.at(-1)?.index, shard.entries.length,
+        ]);
+        if (existing?.source_hash === indexedSource) continue;
         this.#deleteSessionEntries.run(shard.sessionFile);
         this.#upsertSession.run(
           shard.sessionFile,
           shard.sessionId,
-          shard.sourceHash,
+          indexedSource,
           shard.mtime,
           "",
         );
@@ -171,7 +190,9 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
           );
         }
       }
+      const hits = rank?.() ?? [];
       this.db.exec("COMMIT");
+      return hits;
     } catch (error) {
       try {
         this.db.exec("ROLLBACK");
@@ -188,6 +209,10 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
     match: MemoryQueryMatch = "any",
     filters?: FtsSearchFilters,
   ): FtsRankedEntry[] {
+    if (filters?.corpus) {
+      const { corpus, ...eligible } = filters;
+      return this.#sync(corpus, () => this.search(query, limit, match, eligible));
+    }
     const matchExpr = buildFtsMatchQuery(query, match);
     if (!matchExpr) return [];
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
@@ -200,7 +225,7 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
       filters?.role !== undefined ||
         filters?.tool !== undefined ||
         filters?.ref !== undefined ||
-        (filters?.sessionFiles && filters.sessionFiles.length > 0 && filters.sessionFiles.length <= 200),
+        filters?.sessionFiles !== undefined || filters?.entries !== undefined,
     );
     if (!hasSqlFilters) {
       rows = this.#searchEntries.all(matchExpr, safeLimit) as typeof rows;
@@ -219,27 +244,29 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
         clauses.push("ref = ?");
         params.push(filters.ref);
       }
-      if (filters?.sessionFiles && filters.sessionFiles.length > 0 && filters.sessionFiles.length <= 200) {
-        clauses.push(`session_file IN (${filters.sessionFiles.map(() => "?").join(", ")})`);
-        params.push(...filters.sessionFiles);
+      if (filters?.sessionFiles) {
+        clauses.push("session_file IN (SELECT value FROM json_each(?))");
+        params.push(JSON.stringify(filters.sessionFiles));
+      }
+      if (filters?.entries) {
+        clauses.push(`(session_file, CAST(entry_index AS INTEGER)) IN (
+          SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+        )`);
+        params.push(JSON.stringify(filters.entries));
       }
       params.push(safeLimit);
       const stmt = this.db.prepare(
         `SELECT session_file, entry_index, bm25(fts_entries) AS rank
          FROM fts_entries
          WHERE ${clauses.join(" AND ")}
-         ORDER BY rank ASC, CAST(entry_index AS INTEGER) ASC
+         ORDER BY rank ASC, CAST(entry_index AS INTEGER) ASC, session_file ASC
          LIMIT ?`,
       );
       rows = stmt.all(...params) as typeof rows;
     }
-    const allowedFiles = filters?.sessionFiles && filters.sessionFiles.length > 200
-      ? new Set(filters.sessionFiles)
-      : undefined;
     const hits: FtsRankedEntry[] = [];
     for (const row of rows) {
       if (typeof row.session_file !== "string") continue;
-      if (allowedFiles && !allowedFiles.has(row.session_file)) continue;
       const entryIndex = typeof row.entry_index === "number"
         ? row.entry_index
         : Number(row.entry_index);
@@ -307,7 +334,7 @@ const openRawSqliteMemoryFtsIndex = async (
     const sqlite = await import("node:sqlite");
     fs.mkdirSync(ftsDir, { recursive: true });
     db = new sqlite.DatabaseSync(dbPath);
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA busy_timeout = 1000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
     db.exec(FTS_SCHEMA_SQL);
     return new SqliteMemoryFtsIndex(dbPath, db);
   } catch {

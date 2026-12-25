@@ -45,6 +45,18 @@ def _cell(path: Path) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "cost_usd": agent.get("cost_usd"),
         "peak_context_tokens": agent.get("peak_context_tokens"),
+        "compactions": agent.get("summarization_count"),
+        "compaction_events": metadata.get("compaction_events"),
+        "fabric_compact_at": metadata.get("fabric_compact_at"),
+        "pi_model": metadata.get("pi_model"),
+        "pi_thinking": metadata.get("pi_thinking"),
+        "environment_setup_s": _duration_seconds(data.get("environment_setup")),
+        "agent_setup_s": _duration_seconds(data.get("agent_setup")),
+        "verifier_s": _duration_seconds(data.get("verifier")),
+        "f2p_passed": rewards.get("f2p_passed"),
+        "f2p_total": rewards.get("f2p_total"),
+        "p2p_passed": rewards.get("p2p_passed"),
+        "p2p_total": rewards.get("p2p_total"),
         "agent_wall_s": _duration_seconds(data.get("agent_execution")),
         "steps": agent.get("n_agent_steps"),
         "outer_calls": metadata.get("outer_tool_calls"),
@@ -55,6 +67,12 @@ def _cell(path: Path) -> dict[str, Any]:
         "visible_result_chars": metadata.get("model_visible_result_chars"),
         "max_result_chars": metadata.get("max_result_chars"),
         "results_over_50kb": metadata.get("results_over_50kb"),
+        "repeated_reads": metadata.get("repeated_reads"),
+        "overlapping_reads": metadata.get("overlapping_reads"),
+        "pi_version": metadata.get("pi_version"),
+        "fabric_sha256": metadata.get("fabric_sha256"),
+        "nested_calls_by_ref": metadata.get("nested_calls_by_ref"),
+        "exception": (data.get("exception_info") or {}).get("exception_type"),
         "fabric_enabled": metadata.get("fabric_enabled"),
     }
 
@@ -87,7 +105,11 @@ def summarize(cells: list[dict[str, Any]]) -> dict[str, Any]:
         "trials": len(cells),
         "tasks": len({cell["task"] for cell in cells}),
         "solves": sum(cell.get("reward") == 1 for cell in cells),
-        "mean_partial": mean(_values(cells, "partial")),
+        "mean_partial": mean(_values(cells, "partial")) if _values(cells, "partial") else None,
+        "missing_rewards": sum(cell.get("reward") is None for cell in cells),
+        "exceptions": sum(bool(cell.get("exception")) for cell in cells),
+        "reads": reads,
+        "whole_reads": whole,
         "whole_read_rate": whole / reads if reads else None,
         "fabric_failures": sum(_values(cells, "fabric_failures")),
         "results_over_50kb": sum(_values(cells, "results_over_50kb")),
@@ -109,6 +131,9 @@ def summarize(cells: list[dict[str, Any]]) -> dict[str, Any]:
     ):
         values = _values(cells, key)
         summary[f"median_{key}"] = median(values) if values else None
+    for key in ("repeated_reads", "overlapping_reads", "compactions"):
+        values = _values(cells, key)
+        summary[key] = sum(values) if len(values) == len(cells) else None
     return summary
 
 
@@ -183,7 +208,11 @@ def print_report(labels: tuple[str, str], summaries: tuple[dict[str, Any], dict[
         ("Median steps", lambda s: _fmt(s["median_steps"], 1)),
         ("Median outer calls", lambda s: _fmt(s["median_outer_calls"], 1)),
         ("Median peak context", lambda s: _fmt(s["median_peak_context_tokens"], 0)),
+        ("Compactions", lambda s: _fmt(s["compactions"], 0)),
         ("Whole-read rate", lambda s: _fmt(100 * s["whole_read_rate"], 1) + "%" if s["whole_read_rate"] is not None else "n/a"),
+        ("Repeated requests", lambda s: _fmt(s["repeated_reads"], 0)),
+        ("Other overlapping requests", lambda s: _fmt(s["overlapping_reads"], 0)),
+        ("Missing rewards", lambda s: _fmt(s["missing_rewards"], 0)),
         ("Fabric failures", lambda s: _fmt(s["fabric_failures"], 0)),
         ("Results over 50KB", lambda s: _fmt(s["results_over_50kb"], 0)),
     ]

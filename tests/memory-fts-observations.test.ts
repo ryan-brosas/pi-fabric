@@ -195,6 +195,35 @@ describe("SQLite FTS5 sidecar and Reciprocal Rank Fusion", () => {
     }
   });
 
+  it("resyncs when the indexed range or branch changes without a source rewrite", async () => {
+    const fts = await openMemoryFtsIndex(makeTempDir("pi-fabric-fts-range-"));
+    if (!fts) throw new Error("SQLite FTS5 required");
+    try {
+      const shard = makeShard("history", "1".repeat(64), ["first", "second"]);
+      fts.syncShards([{ ...shard, entries: shard.entries.slice(1) }]);
+      fts.syncShards([shard]);
+      expect(fts.search("first")).toHaveLength(1);
+      const branch = makeShard("history", shard.sourceHash, ["other", "branch"]);
+      fts.syncShards([{ ...branch, lineageFingerprint: "b".repeat(64) }]);
+      expect(fts.search("first")).toHaveLength(0);
+      expect(fts.search("branch")).toHaveLength(1);
+    } finally { fts.close(); }
+  });
+
+  it.each([199, 200, 201])("filters %i eligible sessions before the SQL limit", async count => {
+    const fts = await openMemoryFtsIndex(makeTempDir("pi-fabric-fts-scope-"));
+    if (!fts) throw new Error("SQLite FTS5 required");
+    try {
+      fts.syncShards([
+        makeShard("outside", "1".repeat(64), Array(65).fill("nectar")),
+        makeShard("inside", "2".repeat(64), ["nectar record from here"]),
+      ]);
+      const sessionFiles = Array.from({ length: count }, (_, i) => i ? `other-${i}` : "inside");
+      expect(fts.search("nectar", 50, "all", { sessionFiles }).map(h => h.sessionFile)).toEqual(["inside"]);
+      expect(fts.search("nectar", 50, "all", { sessionFiles: [] })).toEqual([]);
+    } finally { fts.close(); }
+  });
+
   it("integrates with MemoryProvider recall only when memory.fts is true", async () => {
     expect(Object.hasOwn(DEFAULT_FABRIC_CONFIG.memory, "fts")).toBe(false);
     expect(normalizeFabricConfig({ memory: { fts: true } }).memory.fts).toBe(true);

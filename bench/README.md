@@ -77,6 +77,35 @@ trial metadata records fresh/cached/combined and peak context tokens, outer and 
 call mix, failures, same-file edit fragmentation, compactions, bounded versus
 whole-file reads, model-visible result volume, and results over 50 KB. Pass additional `pier run` flags after the config, such as timeout multipliers or dataset sampling flags. For the launcher's standard repetition and concurrency controls, use `PIER_N_ATTEMPTS` and `PIER_N_CONCURRENT`. Modal is recommended on ARM hosts because the official images are amd64. Set `PI_FABRIC_PACKAGE` to reuse one already-certified tarball across tasks. Run OAuth-backed cells serially.
 
+### Compaction experiments
+
+Use two `fabric-local` jobs with the **same** `PI_FABRIC_PACKAGE` and different
+matrix IDs. Omit the extra argument for the control. Preview the other job with:
+
+```sh
+PIER_DRY_RUN=1 PIER_N_ATTEMPTS=1 PIER_MATRIX_ID=compact-128k \
+  ./run-deepswe-matrix.sh subsets/deepswe-canary-8.txt fabric-local \
+  --agent-kwarg fabric_compact_at=128000
+```
+
+The dry run prints the command. The adapter validates the threshold when Pier
+constructs the agent. It writes the model's [Fabric token threshold](../docs/compaction.md)
+and Pi's matching `reserveTokens` override only inside the trial. Pi checks
+before a model request. Fabric also checks when the agent settles. The threshold
+is a trigger, not a hard limit or a way to enlarge a model's window.
+
+The pinned model has a 272,000-token window. The adapter leaves at least 16,384
+tokens free. `fabric_compact_at=300000` therefore requires a model profile
+with `contextWindow` of at least 316,384 in the isolated `models.json`. The
+stock launcher does not select such a model. Unknown windows fail closed.
+
+Inspect `compactions` and `compaction_events` in the comparison JSON. Each event
+holds `tokens_before` and `next_input_tokens`. The latter measures the first
+successful response after compaction, skipping failed or aborted attempts.
+A null value means no input was measured. Do not count it as context saved.
+Older jobs can have counts without event details. See the [paired canary](reports/deepswe-1214.md)
+for the unmodified baseline and the task most likely to exercise this setting.
+
 Notes:
 
 - Model is pinned to `openai-codex/gpt-5.6-sol` at thinking `low`, matching

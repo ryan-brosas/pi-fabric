@@ -41,10 +41,10 @@ if [[ ! -f "$PIER_ROOT/pyproject.toml" ]]; then
   exit 2
 fi
 
-RUNTIME="$BENCH/.runtime/pier-$CONFIG"
+RUNTIME=$(mktemp -d "${TMPDIR:-/tmp}/pi-pier.XXXXXXXX")
+trap 'rm -rf "$RUNTIME"' EXIT
 AGENT_DIR="$RUNTIME/agent"
 ARTIFACT_DIR="$BENCH/.artifacts"
-rm -rf "$RUNTIME"
 mkdir -p "$AGENT_DIR" "$ARTIFACT_DIR" "$BENCH/results/pier"
 chmod 700 "$RUNTIME" "$AGENT_DIR"
 
@@ -85,8 +85,9 @@ case "$CONFIG" in
       rm -f "$ARTIFACT_DIR"/pi-fabric-*.tgz
       (
         cd "$REPO_ROOT"
-        pnpm run build
-        npm pack --ignore-scripts --pack-destination "$ARTIFACT_DIR"
+        bun run build
+        node scripts/bundle-pi-packages.mjs
+        bun pm pack --ignore-scripts --destination "$ARTIFACT_DIR"
       )
       PACKAGES=("$ARTIFACT_DIR"/pi-fabric-*.tgz)
       FABRIC_PACKAGE=${PACKAGES[0]}
@@ -126,13 +127,15 @@ fi
 TASK_NAME=$(basename "$TASK_PATH")
 JOB_NAME=${PIER_JOB_NAME:-"pi-$CONFIG-$TASK_NAME-$(date +%Y%m%d-%H%M%S)"}
 export PYTHONPATH="$BENCH${PYTHONPATH:+:$PYTHONPATH}"
+# Keep the randomized credential path out of Pier’s resumable JobConfig.
+export PIER_PI_AGENT_DIR="$AGENT_DIR"
 
 PIER_ARGS=(
   uv run --directory "$PIER_ROOT" pier run
   --path "$TASK_PATH"
   --agent-import-path pier_pi_agent:PiCodingAgent
   --model openai-codex/gpt-5.6-sol
-  --agent-kwarg "pi_agent_dir=$AGENT_DIR"
+  --agent-kwarg "pi_version=1.11.0"
 )
 PIER_ARGS+=("${FABRIC_ARGS[@]}")
 PIER_ARGS+=(

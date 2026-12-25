@@ -323,7 +323,9 @@ interface ActionSearchFeatures {
   docLength: number;
 }
 
-const extractActionSearchFeatures = (
+const actionSearchFeatureCache = new WeakMap<object, ActionSearchFeatures & { provider: string; namespace: string }>();
+
+const cachedActionSearchFeatures = (
   action: {
     ref: string;
     name: string;
@@ -341,6 +343,11 @@ const extractActionSearchFeatures = (
   const providerBody = providerDescription.normalize("NFKC").toLowerCase();
   const namespace = (action.namespace ?? "").normalize("NFKC").toLowerCase();
   const schema = JSON.stringify(action.inputSchema ?? {}).normalize("NFKC").toLowerCase();
+  const key = action.inputSchema && typeof action.inputSchema === "object" ? action.inputSchema : action;
+  const cached = actionSearchFeatureCache.get(key);
+  if (cached && cached.ref === ref && cached.name === name && cached.description === description &&
+      cached.provider === provider && cached.providerBody === providerBody && cached.namespace === namespace &&
+      cached.schema === schema) return cached;
   const refTokens = discoveryTerms(ref);
   const nameTokens = discoveryTerms(name);
   const descriptionTokens = discoveryTerms(description);
@@ -362,7 +369,9 @@ const extractActionSearchFeatures = (
     for (const term of field) allTerms.add(term);
   }
   const docLength = Math.max(1, allTerms.size);
-  return { ref, name, description, providerBody, schema, tokenSets, allTerms, docLength };
+  const features = { ref, name, description, provider, providerBody, namespace, schema, tokenSets, allTerms, docLength };
+  actionSearchFeatureCache.set(key, features);
+  return features;
 };
 
 const scoreExtractedAction = (
@@ -403,31 +412,6 @@ const scoreExtractedAction = (
   }
   if (queryTerms.length > 0 && matchedTerms === queryTerms.length) score += 15;
   return score;
-};
-
-const actionSearchFeatureCache = new WeakMap<
-  object,
-  { providerDescription: string; features: ActionSearchFeatures }
->();
-
-const cachedActionSearchFeatures = (
-  action: {
-    ref: string;
-    name: string;
-    description: string;
-    provider: string;
-    namespace?: string;
-    inputSchema: unknown;
-  },
-  providerDescription = "",
-): ActionSearchFeatures => {
-  const cached = actionSearchFeatureCache.get(action);
-  if (cached && cached.providerDescription === providerDescription) {
-    return cached.features;
-  }
-  const features = extractActionSearchFeatures(action, providerDescription);
-  actionSearchFeatureCache.set(action, { providerDescription, features });
-  return features;
 };
 
 export const scoreActionSearch = (
@@ -869,6 +853,17 @@ export class ActionRegistry {
     context: FabricInvocationContext,
     include: (action: ResolvedFabricAction) => boolean = () => true,
   ): Promise<{ actions: ResolvedFabricAction[]; total: number; truncated: boolean }> {
+    const all = await this.enumerate(request, context, include);
+    const page = all.slice(0, fabricActionListLimit(request.limit));
+    return { actions: page, total: all.length, truncated: all.length > page.length };
+  }
+
+  /** Eligible corpus for ranking. Only presentation APIs should page it. */
+  async enumerate(
+    request: FabricProviderListRequest & { provider?: string; declared?: boolean },
+    context: FabricInvocationContext,
+    include: (action: ResolvedFabricAction) => boolean = () => true,
+  ): Promise<ResolvedFabricAction[]> {
     context = this.#scopeContext(context);
     if (context.capabilityView) {
       const refs = this.#policyRefs(this.#viewAuthority(context.capabilityView).bindings().map(binding => binding.ref))
@@ -877,14 +872,12 @@ export class ActionRegistry {
         .sort();
       const actions = await Promise.all(refs.map((ref) => this.describe(ref, context)));
       const query = request.query?.normalize("NFKC").trim().toLowerCase();
-      const filtered = actions
+      return actions
         .filter((action) => !request.namespace || action.namespace === request.namespace)
         .filter((action) =>
           !query || `${action.ref} ${action.description}`.toLowerCase().includes(query),
         )
         .filter(include);
-      const page = filtered.slice(0, fabricActionListLimit(request.limit));
-      return { actions: page, total: filtered.length, truncated: filtered.length > page.length };
     }
     const providers = this.#policyProviders(request.provider
       ? [this.#requireProvider(request.provider)]
@@ -920,9 +913,7 @@ export class ActionRegistry {
           });
       }),
     );
-    const all = this.#policyActions(lists.flat()).filter(include);
-    const page = all.slice(0, fabricActionListLimit(request.limit));
-    return { actions: page, total: all.length, truncated: all.length > page.length };
+    return this.#policyActions(lists.flat()).filter(include);
   }
   async list(
     request: FabricProviderListRequest & { provider?: string; declared?: boolean },
@@ -1026,10 +1017,11 @@ export class ActionRegistry {
     query: string,
     context: FabricInvocationContext,
     limit = 30,
+    include?: (action: ResolvedFabricAction) => boolean,
   ): Promise<ResolvedFabricAction[]> {
     const normalizedQuery = query.normalize("NFKC").trim().toLowerCase();
     if (!normalizedQuery) return [];
-    const listed = await this.list({ limit: 1_000 }, context);
+    const listed = await this.enumerate({}, context, include);
     return scoreActionSearchCorpus(
       normalizedQuery,
       listed,
