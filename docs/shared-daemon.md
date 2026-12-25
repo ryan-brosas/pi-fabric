@@ -87,12 +87,10 @@ agents. It is not a default.
 
 ## Standalone `pi-fabric` CLI & TUI
 
-Bare interactive `pi-fabric` launches a **zero-heap C11 native TTY proxy**
-(`native/pi-fabric-tty.c`, ~41 to 71 KiB stripped, cross-compiled for `darwin-arm64`,
-`darwin-x64`, `linux-x64`, and `linux-arm64` via `zig cc`) through a 35-line
-POSIX `exec` launcher (`dist/cli/pi-fabric`), so interactive windows keep **zero
-Node.js process** on the client side (~`97.4 KiB` PSS on Linux / ~`1.67 MiB` RSS
-on macOS). The proxy connects over an auto-detected **Binary v2 (`PFU2`)**
+On macOS and Linux, `dist/cli/pi-fabric` starts the Rust native binary
+(`dist/bin/pi-fabric-native-<os>-<arch>`) when available. Otherwise the launcher
+falls back to Node. The binary handles both interactive TTY sessions and the
+`PFX2` exec forwarder. Interactive windows use the **Binary v2 (`PFU2`)**
 `AF_UNIX` wire protocol to a lazily sharded **Interactive UI Host Daemon** pool
 (`src/cli/host/`, defaulting to 1 warm shard up to 256 windows and spilling
 lazily across up to 8 shards via `REDIRECT`). Inside each UI host shard, every
@@ -106,10 +104,12 @@ user Pi extension (editor overlays, `/fabric` dashboard, thinking traces,
 Spawned agents and persistent actors route through the shared sharded
 `pi-durable` daemon. Non-interactive subcommands (`daemon`, `mesh`, `decisions`,
 `attach`, `-p`, `--mode json|rpc`, `--thin-tui`, `--help`, `-v`, or non-TTY
-stdio) and fallback paths (`--isolated` or `PI_FABRIC_SHARED_HOST=0`, Windows,
-or unsupported architectures) immediately `execvp("node", ...)` into
-`dist/cli/index.js` (`pi-fabric-node` also points directly to `dist/cli/index.js`)
-without importing `@earendil-works/pi-coding-agent` for headless/daemon modes.
+stdio) and fallback paths (`--isolated`, `PI_FABRIC_SHARED_HOST=0`, or unsupported
+architectures) use `dist/cli/index.js`. Headless and daemon modes do not import
+`@earendil-works/pi-coding-agent` at startup.
+
+On Windows without a POSIX shell, run `pi-fabric-node` instead of `pi-fabric`.
+It starts the same Node entry point without the `#!/bin/sh` launcher.
 
 | Environment variable | Default | Description |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ without importing `@earendil-works/pi-coding-agent` for headless/daemon modes.
 | `PI_FABRIC_UI_HOST_DIR` | auto | Override the base runtime directory (`pf-ui-<uid>-<agentHash>-<buildTag>` under `os.tmpdir()` or `/tmp` to stay under macOS's 104-byte `sun_path` limit). |
 
 ```sh
-# Shared warm interactive Pi host (native C11 proxy -> Binary v2 -> sharded UI host)
+# Shared warm interactive Pi host (Rust proxy -> Binary v2 -> sharded UI host)
 pi-fabric
 pi-fabric -c                          # continue latest session in cwd
 pi-fabric -r                          # interactive session picker
@@ -149,6 +149,7 @@ pi-fabric daemon jobs enqueue <prompt> [--skill <name>]... [--skill-pack <name>]
 pi-fabric daemon schedules upsert <id> (--cron <expr> | --every <ms> | --at <ts>) (--prompt <text> | --task <text>) [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills]
 pi-fabric daemon actors upsert <name> --system-prompt <text> [--model <m>] [--skill <name>]... [--skill-pack <name>] [--no-inherit-skills]
 pi-fabric daemon decisions [list] [--cwd <dir>|--all] [--status open]
+pi-fabric daemon drain           # move idle windows to this build; --now interrupts active turns
 pi-fabric daemon reload          # drain and exit 75 for supervised restart
 pi-fabric daemon restart
 pi-fabric daemon stop

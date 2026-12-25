@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS } from "./agents/constants.js";
+import { type AGENT_TRANSPORTS, DEFAULT_AGENT_TIMEOUT_MS, isAgentTransport, MAX_AGENT_TIMEOUT_MS } from "./agents/constants.js";
 export { MAX_AGENT_TIMEOUT_MS };
 import type { VerifyOraclePolicy, VerifySandboxMode } from "./core/verify-types.js";
 import { DEFAULT_JEV_CONFIG, normalizeJevConfig, type FabricJevConfig } from "./jev/config.js";
@@ -44,14 +44,7 @@ import {
 } from "./ui/code-preview.js";
 
 type FabricApprovalMode = "allow" | "ask" | "auto" | "deny";
-export type FabricAgentTransport =
-  | "auto"
-  | "process"
-  | "tmux"
-  | "screen"
-  | "localterm"
-  | "herdr"
-  | "herdr-core";
+export type FabricAgentTransport = typeof AGENT_TRANSPORTS[number];
 /** Built-in runner ids, or a runner registered through pi-fabric/runners. */
 export type FabricAgentRunner = "pi-durable" | "pi" | "claude" | "veda" | (string & {});
 
@@ -1113,20 +1106,6 @@ const prewalkModeValue = (
 ): FabricPrewalkMode =>
   value === "in-place" || value === "trajectory" ? value : fallback;
 
-const transportValue = (
-  value: unknown,
-  fallback: FabricAgentTransport,
-): FabricAgentTransport =>
-  value === "auto" ||
-  value === "process" ||
-  value === "tmux" ||
-  value === "screen" ||
-  value === "localterm" ||
-  value === "herdr" ||
-  value === "herdr-core"
-    ? value
-    : fallback;
-
 const thinkingValue = (value: unknown, fallback: FabricThinking): FabricThinking =>
   isFabricThinking(value) ? value : fallback;
 
@@ -1596,7 +1575,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
     agents: {
       enabled: booleanValue(agents.enabled, DEFAULT_FABRIC_CONFIG.agents.enabled),
       runner: runnerValue(agents.runner, DEFAULT_FABRIC_CONFIG.agents.runner),
-      transport: transportValue(agents.transport, DEFAULT_FABRIC_CONFIG.agents.transport),
+      transport: isAgentTransport(agents.transport) ? agents.transport : DEFAULT_FABRIC_CONFIG.agents.transport,
       ...(agentModel ? { model: agentModel } : {}),
       claude: {
         binary: claudeBinary ?? DEFAULT_FABRIC_CONFIG.agents.claude.binary,

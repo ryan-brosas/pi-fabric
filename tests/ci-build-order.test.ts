@@ -26,7 +26,7 @@ describe("CI build prerequisites", () => {
     }
     // The split must not lose a testing job: the fixed/affected floor and the
     // curated smoke floor both execute built entrypoints.
-    expect(testing.sort()).toEqual(["check", "smoke"]);
+    expect(testing.sort()).toEqual(["check", "smoke", "smoke-arch"]);
   });
 
   it("proves the kernels with the receipt's pinned gdp-wired in its own job", () => {

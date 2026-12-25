@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { AGENT_TRANSPORTS } from "../agents/constants.js";
 import { getAgentRunner, isFabricRunnerId } from "../agents/runner-registry.js";
 import type { FabricCapabilityRequirement } from "../components/types.js";
 import {
@@ -53,15 +54,7 @@ const normalizeRequirements = (value: unknown): FabricCapabilityRequirement[] | 
     .map(([ref, optional]) => ({ ref, ...(optional ? { optional: true } : {}) }));
 };
 
-const TRANSPORTS = new Set<FabricAgentTransport>([
-  "auto",
-  "process",
-  "tmux",
-  "screen",
-  "localterm",
-  "herdr",
-  "herdr-core",
-]);
+const TRANSPORTS = new Set<FabricAgentTransport>(AGENT_TRANSPORTS);
 
 interface RegistryFile {
   format: 1;

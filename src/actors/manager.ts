@@ -2,6 +2,7 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { ActorMeshMonitor } from "./mesh-monitor.js";
+import { isAgentTransport } from "../agents/constants.js";
 import os from "node:os";
 import path from "node:path";
 import type { FabricCapabilityRequirement } from "../components/types.js";
@@ -2072,13 +2073,7 @@ export class ActorManager {
         ...(Array.isArray(record.tools)
           ? { tools: record.tools.filter((tool): tool is string => typeof tool === "string") }
           : {}),
-        ...(record.transport === "auto" ||
-        record.transport === "process" ||
-        record.transport === "tmux" ||
-        record.transport === "screen" ||
-        record.transport === "localterm" ||
-        record.transport === "herdr" ||
-        record.transport === "herdr-core"
+        ...(isAgentTransport(record.transport)
           ? { transport: record.transport }
           : {}),
         ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),

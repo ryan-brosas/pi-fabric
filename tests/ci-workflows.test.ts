@@ -89,6 +89,8 @@ const LEGACY_CHECK_COMMANDS: ReadonlyArray<{ run: string; os: readonly RunnerOs[
   { run: "sudo apt-get install -y ripgrep bubblewrap python3", os: ["linux"] },
   { run: "bun install --frozen-lockfile", os: ["linux", "windows"] },
   { run: "bun run proof:check", os: ["linux"] },
+  { run: "cargo run --locked --manifest-path native-proof/Cargo.toml", os: ["linux"] },
+  { run: "cargo test --locked --manifest-path native/Cargo.toml", os: ["linux", "windows"] },
   { run: "bun run typecheck", os: ["linux", "windows"] },
   { run: "bun run build", os: ["linux", "windows"] },
   { run: "bun run lint:commits", os: ["linux"] },
@@ -324,12 +326,12 @@ describe("Publish workflow", () => {
     expect(pack!.run).toContain("bun run --if-present prepublishOnly");
   });
 
-  it("prepares bun and zig only when a release is actually pending", () => {
+  it("prepares Bun and Rust tooling only when a release is actually pending", () => {
     const steps = stepsOf(readWorkflow("publish.yml"), "publish");
     const release = steps.findIndex((step) => step.name === "Find versions npm does not have");
     expect(release).toBeGreaterThanOrEqual(0);
     expect(steps[release]!.if).toBeUndefined();
-    for (const action of ["oven-sh/setup-bun@", "mlugg/setup-zig@"]) {
+    for (const action of ["oven-sh/setup-bun@", "dtolnay/rust-toolchain@", "messense/setup-cargo-portable@"]) {
       const index = steps.findIndex((step) => step.uses?.startsWith(action));
       expect(index, `${action} must move behind the release decision`).toBeGreaterThan(release);
       expect(steps[index]!.if).toBe("steps.release.outputs.mode != 'skip'");

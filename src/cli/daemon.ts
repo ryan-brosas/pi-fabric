@@ -70,7 +70,7 @@ function readPostMergeVerify(result: object): PostMergeVerifySummary | undefined
 
 function daemonUsage(): string {
   return [
-    "Usage: pi-fabric daemon <start|stop|reload|restart|status|ls|logs|abort|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|events|decisions|repos|service|omarchy|widget> [options]",
+    "Usage: pi-fabric daemon <start|stop|reload|restart|status|ls|logs|abort|drain|gc|jobs|job-diff|job-merge|parked|worktree|schedules|actors|breakers|events|decisions|repos|service|omarchy|widget> [options]",
     "",
     "Subcommands:",
     "  start            Ensure the shared sharded pi-durable daemon is running",
@@ -81,6 +81,7 @@ function daemonUsage(): string {
     "  ls               List conversations across all shards",
     "  logs             Show recent daemon log output",
     "  abort <id|--all> Abort a running daemon conversation (or all active runs)",
+    "  drain [--now]    Move windows on older interactive hosts to this build as they go idle",
     "  gc               Prune old terminal conversations, jobs, and legacy state dirs",
     "  jobs             List, inspect, or manage factory jobs (jobs [enqueue|get|retry|cancel])",
     "  job-diff <id>    Show diff for a factory job worktree",
@@ -98,6 +99,7 @@ function daemonUsage(): string {
     "  widget           Emit a compact snapshot for bar widgets (daemon + factory + open decisions)",
     "",
     "Options:",
+    "  --now                         Migrate without waiting for idle; interrupts running turns (drain)",
     "  --json                        Emit JSON output",
     "  --all                         Abort every active run (abort), include unparked worktrees (parked), or list decisions across all repos (decisions)",
     "  --dry-run                     Preview GC, worktree merge, or service/plugin changes without writing",
@@ -177,6 +179,7 @@ function daemonUsage(): string {
 interface DaemonSubOptions {
   json: boolean;
   all: boolean;
+  now: boolean;
   dryRun: boolean;
   olderThanDays?: number;
   pruneLegacyDirs: boolean;
@@ -325,6 +328,7 @@ function buildCliSkillsOption(opts: DaemonSubOptions): FabricSkillSelectionInput
 }
 
 const BOOLEAN_FLAG_HANDLERS: Record<string, (opts: DaemonSubOptions) => void> = {
+  "--now": (opts) => { opts.now = true; },
   "--json": (opts) => { opts.json = true; },
   "--all": (opts) => { opts.all = true; },
   "--dry-run": (opts) => { opts.dryRun = true; },
@@ -489,6 +493,7 @@ function parseDaemonOptions(argv: string[]): DaemonSubOptions {
   const opts: DaemonSubOptions = {
     json: false,
     all: false,
+    now: false,
     dryRun: false,
     pruneLegacyDirs: false,
     pruneParkedWorktrees: false,
@@ -1736,6 +1741,46 @@ async function runDaemonWidgetCli(
   return 0;
 }
 
+export interface DrainHostResult {
+  buildHash: string;
+  runtimeDir: string;
+  windows?: number;
+  refused?: string;
+  /** The host's build has no drain support, so it would never answer drain_host. */
+  unsupported?: true;
+  error?: string;
+}
+
+type DrainableHost = {
+  client: Pick<InteractiveHostClient, "status" | "drainHost" | "close">;
+  buildHash: string;
+  runtimeDir: string;
+};
+
+/** Ask each host to drain; hosts whose status lacks `draining` predate the feature and are skipped. */
+export async function drainInteractiveHosts(
+  hosts: DrainableHost[],
+  options: { now?: boolean },
+): Promise<DrainHostResult[]> {
+  const results: DrainHostResult[] = [];
+  for (const { client, buildHash, runtimeDir } of hosts) {
+    try {
+      const status = await client.status();
+      if (typeof (status as { draining?: unknown }).draining !== "boolean") {
+        results.push({ buildHash, runtimeDir, unsupported: true });
+        continue;
+      }
+      const result = await client.drainHost(options.now ? { now: true } : {});
+      results.push({ buildHash, runtimeDir, ...result });
+    } catch (error) {
+      results.push({ buildHash, runtimeDir, error: error instanceof Error ? error.message : String(error) });
+    } finally {
+      client.close();
+    }
+  }
+  return results;
+}
+
 export async function runDaemonCli(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
   if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
@@ -1826,6 +1871,33 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     } finally {
       client.close();
     }
+  }
+
+  if (sub === "drain") {
+    const hosts = await InteractiveHostClient.connectOtherBuilds(
+      opts.agentDir ? { agentDir: opts.agentDir } : {},
+    );
+    const results = await drainInteractiveHosts(hosts, opts.now ? { now: true } : {});
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify({ hosts: results }, null, 2)}\n`);
+    } else if (results.length === 0) {
+      process.stdout.write("No interactive hosts from other pi-fabric builds are running.\n");
+    } else {
+      for (const r of results) {
+        const label = `build ${r.buildHash.slice(0, 12)} (${r.runtimeDir})`;
+        if (r.error) process.stdout.write(`${label}: failed: ${r.error}\n`);
+        else if (r.unsupported)
+          process.stdout.write(
+            `${label}: predates drain support; close and reopen its windows manually\n`,
+          );
+        else if (r.refused) process.stdout.write(`${label}: refused: ${r.refused}\n`);
+        else
+          process.stdout.write(
+            `${label}: draining ${r.windows} window(s)${opts.now ? " now" : " as they go idle"}\n`,
+          );
+      }
+    }
+    return results.some((r) => r.error) ? 1 : 0;
   }
 
   if (sub === "stop") {

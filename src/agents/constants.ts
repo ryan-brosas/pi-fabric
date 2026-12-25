@@ -1,3 +1,7 @@
+export const AGENT_TRANSPORTS = ["auto", "process", "tmux", "screen", "localterm", "herdr", "herdr-core", "orca"] as const;
+export const isAgentTransport = (value: unknown): value is typeof AGENT_TRANSPORTS[number] =>
+  AGENT_TRANSPORTS.some(transport => transport === value);
+
 export const AGENT_STATUS_POLL_INTERVAL_MS = 250;
 export const EXTERNAL_TRANSPORT_LIVENESS_POLL_INTERVAL_MS = 2_000;
 export const AGENT_STARTUP_MAX_ATTEMPTS = 3;

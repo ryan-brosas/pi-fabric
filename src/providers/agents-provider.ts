@@ -55,7 +55,7 @@ import {
   effectiveAgentTimeoutMs,
   AgentManager,
 } from "../agents/manager.js";
-import { assertAgentWaitTimeoutMs, MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
+import { assertAgentWaitTimeoutMs, isAgentTransport, MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
 import { checkedHandoffCompaction } from "../agents/handoff.js";
 import {
   checkedSeed,
@@ -365,13 +365,7 @@ const actorRequest = (
         : {}),
     ...(isFabricThinking(args.thinking) ? { thinking: args.thinking } : {}),
     ...(tools ? { tools } : {}),
-    ...(args.transport === "auto" ||
-    args.transport === "process" ||
-    args.transport === "tmux" ||
-    args.transport === "screen" ||
-    args.transport === "localterm" ||
-    args.transport === "herdr" ||
-    args.transport === "herdr-core"
+    ...(isAgentTransport(args.transport)
       ? { transport: args.transport }
       : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),

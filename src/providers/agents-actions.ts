@@ -1,4 +1,5 @@
 import {
+  AGENT_TRANSPORTS,
   DEFAULT_AGENT_TIMEOUT_MS,
   formatAgentTimeoutDuration,
   MAX_AGENT_WAIT_TIMEOUT_MS,
@@ -76,7 +77,7 @@ const runProperties = {
   },
   transport: {
     type: "string",
-    enum: ["auto", "process", "tmux", "screen", "localterm", "herdr", "herdr-core"],
+    enum: [...AGENT_TRANSPORTS],
   },
   model: {
     type: "string",

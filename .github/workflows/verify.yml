@@ -79,21 +79,22 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   native:
-    name: Native C strict warnings
+    name: Native Rust locked checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version-file: package.json
-      - name: Check native C sources with gcc and clang
-        id: native_c
-        run: node scripts/check-native-c.mjs
-      - name: Write native C summary
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Check and test native Rust with warnings denied
+        id: native_rust
+        run: node scripts/check-native-rust.mjs
+      - name: Write native Rust summary
         if: always()
         shell: bash
         env:
-          NATIVE_STATUS: ${{ steps.native_c.outcome }}
+          NATIVE_STATUS: ${{ steps.native_rust.outcome }}
         run: |
           badge() {
             case "$1" in
@@ -104,11 +105,11 @@ jobs:
             esac
           }
           {
-            echo "### Native C Strict Warnings"
+            echo "### Native Rust Locked Checks"
             echo ""
             echo "| Gate | Flags | Status |"
             echo "| --- | --- | --- |"
-            echo "| native/*.c (gcc + clang) | \`-std=c11 -Os -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wformat=2\` | $(badge "$NATIVE_STATUS") |"
+            echo "| native/Cargo.toml (cargo check + test) | \`--locked --all-targets; RUSTFLAGS=-Dwarnings\` | $(badge "$NATIVE_STATUS") |"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 

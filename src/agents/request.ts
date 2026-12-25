@@ -1,4 +1,5 @@
 import type { AgentRunRequest } from "./types.js";
+import { isAgentTransport } from "./constants.js";
 import { isFabricThinking, normalizeThinkingBounds } from "../thinking.js";
 import { aliasThinking, assertExactModelRequest, type FabricModelAliases } from "../core/model-resolution.js";
 import { isFabricRunnerId } from "./runner-registry.js";
@@ -20,16 +21,7 @@ export const normalizeAgentRunRequest = (
   defaults: {runner: NonNullable<AgentRunRequest["runner"]>; model?: string; timeoutMs: number; inheritedModel?: {provider: string; id: string}; models?: {aliases?: FabricModelAliases}},
   options: {allowCwd?: boolean} = {},
 ): AgentRunRequest => {
-  const transport =
-    args.transport === "auto" ||
-    args.transport === "process" ||
-    args.transport === "tmux" ||
-    args.transport === "screen" ||
-    args.transport === "localterm" ||
-    args.transport === "herdr" ||
-    args.transport === "herdr-core"
-      ? args.transport
-      : undefined;
+  const transport = isAgentTransport(args.transport) ? args.transport : undefined;
   // An explicit call or actor level always wins; otherwise an alias can carry
   // the intended effort for the model it selects (e.g. a "cheap" alias that is
   // both cheaper and shallower), and the global agents.thinking default applies

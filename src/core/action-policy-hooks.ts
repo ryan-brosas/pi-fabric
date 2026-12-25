@@ -16,7 +16,7 @@ export { FabricQuestionRendererRegistry, registerQuestionRendererRegistration } 
 // A hook that throws, times out, or answers malformed fails closed as a deny.
 
 /** "direct": a direct Pi tool call. "program": a fabric_exec program. "jev": a Jev program launched from one. */
-export type FabricActionPolicyCallerV1 = "direct" | "program" | "jev";
+type FabricActionPolicyCallerV1 = "direct" | "program" | "jev";
 
 export interface FabricActionPolicyContextV1 {
   caller: FabricActionPolicyCallerV1;

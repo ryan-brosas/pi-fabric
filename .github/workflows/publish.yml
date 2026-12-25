@@ -84,10 +84,16 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: steps.release.outputs.mode != 'skip'
 
-      - uses: mlugg/setup-zig@v2
+      - uses: dtolnay/rust-toolchain@1.101.0
         if: steps.release.outputs.mode != 'skip'
         with:
-          version: 0.17.1
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+
+      - uses: messense/setup-cargo-portable@a5d27f52155066817f33984aeae56dbe3a4477b4
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+          prepare: "true"
 
       - uses: actions/cache@v6
         if: steps.release.outputs.mode != 'skip'
