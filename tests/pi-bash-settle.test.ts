@@ -145,6 +145,19 @@ describe.each(["quickjs", "node-process"] as const)("pi.bash settle via %s", (ru
     const result = await run(runtime, "suffix", { settle: false });
     expect(result.success).toBe(false);
     expect(result.error).toContain(annotation);
+    if (runtime === "quickjs") {
+      const { __fabricBashExit: exit } = JSON.parse(result.error!);
+      expect(exit.output).toContain("probe-output");
+      expect(exit.output).toContain(annotation);
+    }
+  });
+
+  it("renders unhandled shell output once without losing the exit status", async () => {
+    const result = await run(runtime, "none", { settle: false });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("Command exited with code 7");
+    expect(result.error?.match(/probe-output/g)).toHaveLength(1);
+    if (runtime === "quickjs") expect(JSON.parse(result.error!).__fabricBashExit.exitCode).toBe(7);
   });
 
   it("does not classify successful stdout as an exit failure", async () => {

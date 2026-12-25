@@ -1394,6 +1394,12 @@ export class QuickJsRuntime {
         stopForMemory();
         return memoryMessage;
       }
+      const exit = value?.__fabricBashExit;
+      if (value?.name === "Error" && typeof value.message === "string" &&
+          Number.isSafeInteger(exit?.exitCode) && exit.exitCode > 0 &&
+          typeof exit.output === "string" && exit.output.length > 0 && value.message.includes(exit.output)) {
+        delete exit.output;
+      }
       return value;
     };
     const emittedSnapshot = (): unknown[] => {
