@@ -51,8 +51,19 @@ export const defaultFabricExecutionGuidance = (fullCodeMode: boolean, kernel: Fa
 // Shape of CapturedToolCatalog entries this renderer needs (kept structural to avoid a runtime dependency on the capture layer from a guidance module).
 export interface ExtensionRosterToolSource {
   name: string;
+  exposure?: string | undefined;
+  definition?: { exposure?: string | undefined } | undefined;
   sourceInfo?: { source?: string; path?: string };
 }
+
+const INTERNAL_ANTIGRAVITY_BRIDGE_TOOLS = new Set([
+  "antigravity",
+  "agy_bash",
+  "agy_write",
+  "agy_edit",
+  "agy_read",
+  "agy_tool",
+]);
 
 // Namespace labels come from the extension package's own identity: the
 // package.json `name` nearest the tool's source file, mirroring how pi names
@@ -109,7 +120,15 @@ export const extensionToolRosterGuidance = (
   coreToolNames: ReadonlySet<string>,
   nativeProfile = false,
 ): string | undefined => {
-  const extensionTools = tools.filter((tool) => !coreToolNames.has(tool.name));
+  const extensionTools = tools.filter((tool) => {
+    const exposure = tool.exposure ?? tool.definition?.exposure;
+    return (
+      !coreToolNames.has(tool.name) &&
+      !INTERNAL_ANTIGRAVITY_BRIDGE_TOOLS.has(tool.name) &&
+      exposure !== "hidden" &&
+      exposure !== "model-only"
+    );
+  });
   if (extensionTools.length === 0) return undefined;
   const namespaceLabel = (tool: ExtensionRosterToolSource): string => {
     const source = tool.sourceInfo?.source?.trim();

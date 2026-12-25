@@ -15,9 +15,10 @@ export interface FabricWritePolicy {
 }
 
 const DENY_ALL: FabricWritePolicy = { readOnly: true, writableRoots: [], shell: "deny" };
-const WRITE_TOOLS = new Set(["write", "edit"]);
-const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
-const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const WRITE_TOOLS = new Set(["write", "edit", "agy_write", "agy_edit"]);
+const READ_TOOLS = new Set(["read", "grep", "find", "ls", "agy_read"]);
+const FILE_READ_TOOLS = new Set(["read", "agy_read"]);
+const SHELL_TOOLS = new Set(["bash", "powershell", "agy_bash"]);
 
 /** Malformed policy text fails closed to read-only with shell denied. */
 export const readWritePolicy = (
@@ -87,6 +88,16 @@ export const writePolicyDenial = (
   input: unknown,
   cwd: string,
 ): string | undefined => {
+  if (toolName === "agy_tool") {
+    if (
+      policy.readOnly ||
+      policy.shell !== "unconfined" ||
+      (policy.deniedReadRoots && policy.deniedReadRoots.length > 0)
+    ) {
+      return `Fabric write policy refuses ${toolName}: generic Antigravity tool cannot be confined under active write/read/shell restrictions`;
+    }
+    return undefined;
+  }
   if (SHELL_TOOLS.has(toolName)) {
     return policy.shell === "unconfined"
       ? undefined
@@ -95,9 +106,19 @@ export const writePolicyDenial = (
   const args = typeof input === "object" && input !== null ? input as Record<string, unknown> : {};
   const deniedReads = policy.deniedReadRoots;
   if (deniedReads && deniedReads.length > 0 && (READ_TOOLS.has(toolName) || WRITE_TOOLS.has(toolName))) {
-    const rawReadTarget = [args.path, args.file_path, args.filePath, args.cwd, args.dir, args.directory].find(
-      (value) => typeof value === "string" && value.length > 0,
-    ) as string | undefined;
+    const rawReadTarget = [
+      args.path,
+      args.file_path,
+      args.filePath,
+      args.TargetFile,
+      args.AbsolutePath,
+      args.cwd,
+      args.dir,
+      args.directory,
+    ].find((value) => typeof value === "string" && value.length > 0) as string | undefined;
+    if (rawReadTarget === undefined && (FILE_READ_TOOLS.has(toolName) || WRITE_TOOLS.has(toolName))) {
+      return `Fabric write policy refuses ${toolName}: no path argument`;
+    }
     try {
       const lexical = resolveToolPath(rawReadTarget ?? cwd, cwd);
       const real = nearestRealPath(lexical);
@@ -110,7 +131,9 @@ export const writePolicyDenial = (
   }
   if (!WRITE_TOOLS.has(toolName)) return undefined;
   if (policy.readOnly) return `Fabric write policy refuses ${toolName}: this agent is read-only`;
-  const raw = [args.path, args.file_path, args.filePath].find((value) => typeof value === "string");
+  const raw = [args.path, args.file_path, args.filePath, args.TargetFile, args.AbsolutePath].find(
+    (value) => typeof value === "string" && value.length > 0,
+  );
   if (typeof raw !== "string" || raw === "") return `Fabric write policy refuses ${toolName}: no path argument`;
   try {
     const lexical = resolveToolPath(raw, cwd);

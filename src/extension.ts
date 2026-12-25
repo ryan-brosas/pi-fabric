@@ -398,6 +398,17 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     pi,
     () => state.config,
     state.sessionApprovals,
+    undefined,
+    undefined,
+    {
+      actionPolicyHooks: state.actionPolicyHooks,
+      headlessApproval: async (action, context, reason, signal) => {
+        if (!state.initialized) await state.ensure(context);
+        const handler = state.headlessApproval();
+        if (!handler) return false;
+        return handler(action, reason, signal);
+      },
+    },
   );
   const pendingHandoffs = new Map<string, PendingFabricHandoff>();
   const toolOwnership = new FabricToolOwnership(pi);

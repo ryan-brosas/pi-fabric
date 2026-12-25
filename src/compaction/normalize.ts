@@ -241,6 +241,23 @@ const firstLine = (text: string): string => {
   return nl < 0 ? trimmed : trimmed.slice(0, nl);
 };
 
+const ACP_WRITE_TOOLS = new Set([
+  "write_to_file",
+  "create_file",
+  "write_file",
+]);
+
+const ACP_EDIT_TOOLS = new Set([
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+]);
+
+const isInternalAgyArtifactPath = (filePath: string): boolean => {
+  const normalized = filePath.replaceAll("\\", "/");
+  return normalized.includes("/brain/") || normalized.includes("/.system_generated/");
+};
+
 const MAX_READ_SYMBOL_SCAN_BYTES = 16 * 1024;
 const MAX_READ_SYMBOLS = 6;
 const LINE_PREFIX_PATTERN = /^(?:\s*\d+(?::[0-9a-zA-Z]+)?\||\s*\d+\t|\s*\d+→)/;
@@ -434,6 +451,66 @@ export const normalizeEntries = (entries: SessionEntry[]): CompactionEvent[] => 
   for (const entry of entries) {
     if (entry.type === "branch_summary") {
       pushBranchFacts(entry as SessionEntry & { details?: unknown });
+      continue;
+    }
+    if (entry.type === "custom") {
+      const custom = entry as SessionEntry & { customType?: unknown; data?: unknown };
+      if (custom.customType !== "agy-native-event") continue;
+      const data = custom.data;
+      if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+      const event = data as Record<string, unknown>;
+      if (event.status !== "completed" || event.mcpServer) continue;
+      const command = typeof event.command === "string" ? event.command : "";
+      if (command.trim().length > 0) {
+        const exitCode = typeof event.exitCode === "number" && Number.isFinite(event.exitCode)
+          ? event.exitCode
+          : null;
+        const isError = exitCode !== null && exitCode !== 0;
+        const output = typeof event.output === "string" ? event.output : "";
+        push({
+          kind: "bash",
+          entryId: entry.id,
+          sourceEntryId: entry.id,
+          toolCallId: typeof event.callId === "string" ? event.callId : "",
+          command,
+          isError,
+          exitCode,
+          ...(isError && output ? { error: output } : {}),
+        });
+        continue;
+      }
+      const filePath = typeof event.path === "string" ? event.path : "";
+      if (filePath.trim().length > 0 && !isInternalAgyArtifactPath(filePath)) {
+        const rawName = typeof event.name === "string" ? event.name : "";
+        const toolName = ACP_WRITE_TOOLS.has(rawName)
+          ? "write"
+          : ACP_EDIT_TOOLS.has(rawName)
+            ? "edit"
+            : "read";
+        const toolCallId = typeof event.callId === "string" && event.callId
+          ? event.callId
+          : `agy-native:${entry.id}`;
+        const output = typeof event.output === "string" ? event.output : "";
+        const symbols = toolName === "read" ? extractReadSymbols(output) : undefined;
+        push({
+          kind: "toolCall",
+          entryId: entry.id,
+          sourceEntryId: entry.id,
+          toolCallId,
+          name: toolName,
+          args: { path: filePath },
+        });
+        push({
+          kind: "toolResult",
+          entryId: entry.id,
+          sourceEntryId: entry.id,
+          toolCallId,
+          toolName,
+          isError: false,
+          text: output,
+          ...(symbols ? { symbols } : {}),
+        });
+      }
       continue;
     }
     if (entry.type === "custom_message") {

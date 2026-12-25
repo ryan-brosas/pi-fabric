@@ -843,6 +843,12 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
       fovea_focus: "read",
       fovea_dwell: "read",
       fovea_impact: "read",
+      agy_read: "read",
+      agy_write: "write",
+      agy_edit: "write",
+      agy_bash: "execute",
+      agy_tool: "execute",
+      antigravity: "read",
     },
   },
   ui: {

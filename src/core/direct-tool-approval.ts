@@ -5,6 +5,7 @@ import type {
   ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 import type { FabricConfig } from "../config.js";
+import type { FabricActionPolicyHooks } from "./action-policy-hooks.js";
 import type { ResolvedFabricAction } from "./action-registry.js";
 import type { FabricAutoApprovalAudit } from "./approval-controller.js";
 import type {
@@ -42,6 +43,18 @@ export const mergeFabricApprovalUsage = (
   approval: Usage,
 ): Usage => existing ? addUsage(existing, approval) : approval;
 
+export interface FabricDirectToolApprovalOptions {
+  /** Extension action policy hooks; consulted only when approvals.policyHooks is true. */
+  actionPolicyHooks?: FabricActionPolicyHooks;
+  /** No-UI approval handler; invoked only when approvals.headless is "decision" and interaction is required. */
+  headlessApproval?: (
+    action: ResolvedFabricAction,
+    context: ExtensionContext,
+    reason?: string,
+    signal?: AbortSignal,
+  ) => Promise<boolean>;
+}
+
 export class FabricDirectToolApproval {
   readonly #pendingUsage = new Map<string, Usage>();
   #classifierInstance: FabricAutoApprovalClassifierType | undefined;
@@ -56,6 +69,7 @@ export class FabricDirectToolApproval {
       audit: FabricAutoApprovalAudit,
       decision?: FabricAutoApprovalDecision,
     ) => void,
+    readonly options?: FabricDirectToolApprovalOptions,
   ) {}
 
   async approve(event: ToolCallEvent, context: ExtensionContext): Promise<void> {
@@ -69,6 +83,18 @@ export class FabricDirectToolApproval {
       (this.#classifierInstance ??= new FabricAutoApprovalClassifier(
         () => this.getConfig().jev,
       ));
+    const policyHooks = this.options?.actionPolicyHooks;
+    const policyGate = policyHooks && config.approvals.policyHooks === true
+      ? policyHooks.bind({
+          caller: "direct",
+          ...(event.toolCallId ? { parentToolCallId: event.toolCallId } : {}),
+        })
+      : undefined;
+    const headlessHandler = this.options?.headlessApproval;
+    const headless = config.approvals.headless === "decision" && headlessHandler
+      ? (resolvedAction: ResolvedFabricAction, reason?: string, signal?: AbortSignal) =>
+          headlessHandler(resolvedAction, context, reason, signal)
+      : undefined;
     const controller = new ApprovalController(
       config.approvals,
       context,
@@ -78,6 +104,9 @@ export class FabricDirectToolApproval {
         this.onAutoDecision?.(audit, decision);
         if (decision) this.#pendingUsage.set(event.toolCallId, decision.usage);
       },
+      undefined,
+      headless,
+      policyGate,
     );
     await controller.approve(action, isRecord(event.input) ? event.input : {});
   }

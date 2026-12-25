@@ -455,6 +455,21 @@ export class FabricRuntimeState {
     return this.#decisions;
   }
 
+  /** Headless approval requester backed by the project decision store, when available. */
+  headlessApproval(): ((
+    action: Pick<import("./core/action-registry.js").ResolvedFabricAction, "ref" | "risk" | "description">,
+    reason?: string,
+    signal?: AbortSignal,
+  ) => Promise<boolean>) | undefined {
+    const decisions = this.#decisions;
+    if (!decisions) return undefined;
+    return (action, reason, signal) => requestHeadlessApproval(decisions, action, {
+      ...(reason ? { reason } : {}),
+      ...(this.#config?.approvals.headlessTimeoutMs ? { timeoutMs: this.#config.approvals.headlessTimeoutMs } : {}),
+      ...(signal ? { signal } : {}),
+    });
+  }
+
   componentGraph(): FabricComponentGraph {
     return this.#componentLoader?.graph() ?? { components: [], edges: [], cycles: [] };
   }
@@ -1324,12 +1339,9 @@ export class FabricRuntimeState {
         console.warn(`[pi-fabric] Decision change feed failed to start (${detail}); continuing without live decision updates.`);
       }
     }
-    if (decisions) {
-      this.#execution.setHeadlessApproval((action, reason, signal) => requestHeadlessApproval(decisions, action, {
-        ...(reason ? { reason } : {}),
-        ...(this.#config?.approvals.headlessTimeoutMs ? { timeoutMs: this.#config.approvals.headlessTimeoutMs } : {}),
-        ...(signal ? { signal } : {}),
-      }));
+    const headless = this.headlessApproval();
+    if (headless) {
+      this.#execution.setHeadlessApproval(headless);
     }
     const discovery: FabricProviderDiscovery = {
       version: 1,
