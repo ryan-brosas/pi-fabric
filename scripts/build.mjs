@@ -107,7 +107,6 @@ const lazyEntryPoints = [
   "src/daemon/shard.ts",
   "src/daemon/shard-worker.ts",
   "src/agents/manager.ts",
-  "src/config.ts",
   "src/thinking-control.ts",
   "src/compaction/owner.ts",
   "src/compaction/claim-events.ts",
