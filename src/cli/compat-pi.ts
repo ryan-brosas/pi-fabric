@@ -353,7 +353,7 @@ function runTransientPrompt<T>(
 
 const EXIT_REQUESTED = Symbol("exit-requested");
 
-export async function pickSessionInteractively(
+async function pickSessionInteractively(
   cwd: string,
   sessionDir: string | undefined,
   agentDir: string,

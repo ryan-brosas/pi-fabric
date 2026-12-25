@@ -30,6 +30,7 @@ import type {
   AgentWorktreeDiffResult,
   AgentWorktreeMergeResult,
   AgentWorktreeMergeStrategy,
+  AgentWorktreeResult,
 } from "../agents/worktree-manager.js";
 import { validateAgentResult } from "../agents/result.js";
 import { DecisionStore, onLocalDecisionChange, type DecisionChange, type DecisionRecord } from "../decisions/store.js";
@@ -104,6 +105,7 @@ export interface DaemonShardCoordinatorBridge {
     usage?: AgentUsage;
     pipeline?: CodingPipelineSettlement;
     worktree?: DaemonConversationWorktreeMeta;
+    worktreeResult?: AgentWorktreeResult;
   }>;
   listAgents(parentId?: string): Promise<DaemonConversationSummary[]>;
   steerAgent(id: string, message: string): Promise<void>;
@@ -843,7 +845,7 @@ export class DaemonShard {
       },
     };
 
-    const SPAWN_REFUSAL_RE = /^(Nested agent depth limit exceeded|Nested agent concurrency limit reached|Root conversation budget exhausted|agents\.spawn requires)/;
+    const SPAWN_REFUSAL_RE = /^(Nested agent depth limit exceeded|Nested agent concurrency limit reached|Root conversation budget exhausted|agents\.spawn requires|Scope grant |Invalid forwarded Fabric scope|A forwarded Fabric scope|scope must be|Narrowing requires a scoped session|A read-only agent cannot|Read-only agents cannot|maxTurns must be|The skills option is supported|Unknown skill)/;
     const spawnAgentViaBridge = async (meta: DaemonConversationMeta, args: Record<string, unknown>) => {
       try {
         return await options.bridge.spawnAgent(meta, args);

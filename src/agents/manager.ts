@@ -1315,6 +1315,13 @@ export class AgentManager {
         throw new Error('holdQuestions requires agents.childQuestions "route" and a runner that declares questions');
       }
     }
+    if (request.maxTurns !== undefined && (!Number.isInteger(request.maxTurns) || request.maxTurns < 1)) {
+      throw new Error("maxTurns must be a positive integer");
+    }
+    const effectiveMaxTurns =
+      request.maxTurns !== undefined && this.config.maxTurnsPerChild > 0
+        ? Math.min(request.maxTurns, this.config.maxTurnsPerChild)
+        : request.maxTurns ?? (this.config.maxTurnsPerChild > 0 ? this.config.maxTurnsPerChild : undefined);
     const scope = launchScope(request.scope, request.inheritedScope);
     checkedTraceContext(request);
     const thinkingBounds = this.childThinkingBounds(request.thinkingBounds);
@@ -1690,8 +1697,8 @@ export class AgentManager {
         ...(this.config.maxTokensPerChild > 0
           ? ["--max-tokens", String(this.config.maxTokensPerChild)]
           : []),
-        ...(this.config.maxTurnsPerChild > 0
-          ? ["--max-turns", String(this.config.maxTurnsPerChild)]
+        ...(effectiveMaxTurns && effectiveMaxTurns > 0
+          ? ["--max-turns", String(effectiveMaxTurns)]
           : []),
         "--transport",
         adapter.kind,

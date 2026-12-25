@@ -8,6 +8,7 @@ import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { normalizeScope } from "../src/scope.js";
 import { encodeWireMessage, NdjsonDecoder, type DaemonPendingApproval } from "../src/daemon/protocol.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
@@ -611,6 +612,182 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(seen.writePolicy).toMatchObject({ readOnly: true, shell: "deny" });
     // Explicit verify: false must NOT fall back to agents.codingPipeline.defaultVerifyCommand.
     expect(fs.existsSync(verifyMarker)).toBe(false);
+  }, 30_000);
+
+  it("forwards scope narrowing, skills selection, maxTurns, appendSystemPrompt, and parent-delete cleanup on external Pi launches", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-scope-work-");
+    const root = makeTempDir("pf-daemon-ext-scope-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const marker = path.join(root, "launch-args.json");
+    const fakePi = path.join(root, "fake-pi-ok.mjs");
+    fs.writeFileSync(
+      fakePi,
+      [
+        "#!/usr/bin/env node",
+        "import readline from 'node:readline';",
+        "const send = (e) => process.stdout.write(JSON.stringify(e) + '\\n');",
+        "const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });",
+        "rl.on('line', (line) => {",
+        "  if (!line.trim()) return;",
+        "  const cmd = JSON.parse(line);",
+        "  if (cmd.type === 'prompt') {",
+        "    send({ type: 'response', command: 'prompt', success: true });",
+        "    send({ type: 'agent_start' });",
+        "    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'scoped-ext-ok' }] } });",
+        "    setTimeout(() => send({ type: 'agent_settled' }), 10);",
+        "  }",
+        "});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeWrapper = path.join(root, "args-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const flag = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };",
+        "const scope = flag('--scope') ? JSON.parse(flag('--scope')) : null;",
+        "const skills = flag('--skills') ? JSON.parse(flag('--skills')) : null;",
+        "const maxTurns = flag('--max-turns') ? Number(flag('--max-turns')) : null;",
+        "const systemPrompt = flag('--system-prompt');",
+        `fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ scope, skills, maxTurns, systemPrompt }));`,
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const savedPi = process.env.PI_FABRIC_PI_BINARY;
+    process.env.PI_FABRIC_PI_BINARY = fakePi;
+    cleanups.push(() => {
+      if (savedPi === undefined) delete process.env.PI_FABRIC_PI_BINARY;
+      else process.env.PI_FABRIC_PI_BINARY = savedPi;
+    });
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        agents: {
+          notifyOnComplete: false,
+          maxTurnsPerChild: 10,
+          launchWrapper: [process.execPath, fakeWrapper],
+        },
+      }),
+      "utf8",
+    );
+
+    const parentScope = normalizeScope({
+      principal: { id: "user:alice" },
+      grants: [
+        { resource: "mesh:proj/**", actions: ["read", "write"] },
+        { resource: "state:proj/**", actions: ["read"] },
+      ],
+    });
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`done:${lastMessageText(ctx.messages)}`);
+      }
+      const code = [
+        "let widenError = null;",
+        "try {",
+        "  await agents.run({",
+        "    name: 'widened-ext',",
+        "    runner: 'pi',",
+        "    scope: { grants: [{ resource: 'mesh:other/**', actions: ['read'] }] },",
+        "    task: 'NO_QUESTION',",
+        "  });",
+        "} catch (err) {",
+        "  widenError = err instanceof Error ? err.message : String(err);",
+        "}",
+        "const r = await agents.run({",
+        "  name: 'narrow-ext',",
+        "  runner: 'pi',",
+        "  skills: false,",
+        "  maxTurns: 2,",
+        "  systemPrompt: 'base-prompt',",
+        "  appendSystemPrompt: 'extra-guidance',",
+        "  scope: { grants: [{ resource: 'mesh:proj/sub/*', actions: ['read'] }] },",
+        "  task: 'NO_QUESTION',",
+        "});",
+        "const listed = await agents.list();",
+        "return { status: r.status, text: r.text, widenError, listedCount: listed.length };",
+      ].join("\n");
+      return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextscope01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextscope01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const parent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+      scope: parentScope,
+    });
+    await client!.submit({ conversationId: parent.id, content: "run-scoped-external" });
+    const settled = await client!.wait(parent.id, 25_000);
+    expect(settled.status).toBe("done");
+    const parsed = JSON.parse((settled.text ?? "").replace(/^done:/, "")) as {
+      status: string;
+      text: string;
+      widenError: string | null;
+      listedCount: number;
+    };
+    expect(parsed.status).toBe("completed");
+    expect(parsed.text).toContain("scoped-ext-ok");
+    expect(parsed.widenError).toContain("not covered by the parent scope");
+    expect(parsed.listedCount).toBe(1);
+    expect(fs.existsSync(marker)).toBe(true);
+    const seen = JSON.parse(fs.readFileSync(marker, "utf8")) as {
+      scope: { principal?: { id?: string }; grants?: Array<{ resource: string; actions: string[] }> } | null;
+      skills: string[] | null;
+      maxTurns: number | null;
+      systemPrompt: string | null;
+    };
+    expect(seen.scope?.principal?.id).toBe("user:alice");
+    expect(seen.scope?.grants).toEqual([{ resource: "mesh:proj/sub/*", actions: ["read"] }]);
+    expect(seen.skills).toEqual([]);
+    expect(seen.maxTurns).toBe(2);
+    expect(seen.systemPrompt).toContain("base-prompt");
+    expect(seen.systemPrompt).toContain("extra-guidance");
+
+    // Deleting the parent must clean up owned external agents and managers (status drops back to 0 active/tracked).
+    const deleted = await client!.deleteConversation(parent.id);
+    expect(deleted.deleted).toBe(true);
+    const postStatus = await server.status();
+    expect(postStatus.activeConversations).toBe(0);
+    expect(postStatus.totalConversations).toBe(0);
   }, 30_000);
 
   it.skipIf(process.platform === "win32")("preserves the live daemon socket when a racing start fails (#505)", async () => {

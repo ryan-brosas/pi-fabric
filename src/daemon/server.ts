@@ -636,6 +636,11 @@ function extractExternalWritePolicy(
   };
 }
 
+interface ExternalSkillsLaunch {
+  systemPrompt?: string;
+  childSkills: { catalog: string[]; noSkills?: boolean };
+}
+
 function buildExternalAgentRequest(
   parentMeta: DaemonConversationMeta,
   targetCwd: string,
@@ -643,6 +648,7 @@ function buildExternalAgentRequest(
   task: string,
   requestedRunner?: string,
   writePolicy?: DaemonConversationMeta["writePolicy"],
+  externalSkills?: ExternalSkillsLaunch,
 ): AgentRunRequest {
   const result: AgentRunRequest = {
     task,
@@ -650,14 +656,34 @@ function buildExternalAgentRequest(
     ...extractExternalWritePolicy(writePolicy ?? parentMeta.writePolicy),
   };
   if (requestedRunner) result.runner = requestedRunner as FabricAgentRunner;
+  if (parentMeta.scope) result.inheritedScope = parentMeta.scope;
+  if (request.scope !== undefined) result.scope = request.scope as NonNullable<AgentRunRequest["scope"]>;
+  if (externalSkills) {
+    result.childSkills = {
+      catalog: [...externalSkills.childSkills.catalog],
+      ...(externalSkills.systemPrompt ? { preload: externalSkills.systemPrompt } : {}),
+    };
+  }
   const stringFields = ["name", "model", "worktreeSetup", "commitMessage", "persona", "runnerSessionId"] as const;
   for (const key of stringFields) {
     const val = nonEmptyString(request[key]);
     if (val !== undefined) result[key] = val;
   }
-  if (typeof request.systemPrompt === "string") result.systemPrompt = request.systemPrompt;
+  const promptParts = [
+    typeof request.systemPrompt === "string" && request.systemPrompt.trim() ? request.systemPrompt : undefined,
+    typeof request.appendSystemPrompt === "string" && request.appendSystemPrompt.trim()
+      ? request.appendSystemPrompt
+      : undefined,
+  ].filter((part): part is string => part !== undefined);
+  if (promptParts.length > 0) result.systemPrompt = promptParts.join("\n\n");
   const timeoutMs = finiteNumber(request.timeoutMs);
   if (timeoutMs !== undefined) result.timeoutMs = timeoutMs;
+  if (request.maxTurns !== undefined) {
+    if (typeof request.maxTurns !== "number" || !Number.isInteger(request.maxTurns) || request.maxTurns < 1) {
+      throw new Error("maxTurns must be a positive integer");
+    }
+    result.maxTurns = request.maxTurns;
+  }
   const boolFields = ["recursive", "extensions", "worktree", "autoCommit", "persistSession"] as const;
   for (const key of boolFields) {
     const val = optionalBool(request[key]);
@@ -677,13 +703,6 @@ function buildExternalAgentRequest(
   if (sanitizedVerify !== undefined) result.verify = sanitizedVerify;
   const sanitizedAutoMerge = sanitizeAutoMergeInput(request.autoMerge);
   if (sanitizedAutoMerge !== undefined) result.autoMerge = sanitizedAutoMerge;
-  // Preserve non-typed passthrough fields if explicitly provided by callers.
-  const passthrough = result as unknown as Record<string, unknown>;
-  const branch = nonEmptyString(request.branch);
-  if (branch !== undefined) passthrough.branch = branch;
-  if (typeof request.appendSystemPrompt === "string") passthrough.appendSystemPrompt = request.appendSystemPrompt;
-  const maxTurns = finiteNumber(request.maxTurns);
-  if (maxTurns !== undefined) passthrough.maxTurns = maxTurns;
   return result;
 }
 
@@ -2481,6 +2500,37 @@ export class FabricDaemonServer {
     return store;
   }
 
+  async #cleanupExternalAgentsForParent(parentId: string): Promise<void> {
+    const ownedEntries: Array<[string, ExternalAgentEntry]> = [];
+    for (const [id, entry] of this.#externalAgents) {
+      if (entry.parentId === parentId || id === parentId) {
+        this.#externalAgents.delete(id);
+        ownedEntries.push([id, entry]);
+      }
+    }
+    const ownedManagers: AgentManager[] = [];
+    const prefix = `${parentId}:`;
+    for (const [key, manager] of this.#externalManagers) {
+      if (key.startsWith(prefix)) {
+        this.#externalManagers.delete(key);
+        ownedManagers.push(manager);
+      }
+    }
+    await Promise.allSettled(
+      ownedEntries.map(async ([id, entry]) => {
+        if (!entry.settled) {
+          try {
+            const stopped = await entry.manager.stop(id);
+            this.#markExternalAgentSettled(entry, stopped);
+          } catch {
+            this.#markExternalAgentSettled(entry);
+          }
+        }
+      }),
+    );
+    await Promise.allSettled(ownedManagers.map((manager) => manager.close()));
+  }
+
   async #spawnExternalAgent(
     parentMeta: DaemonConversationMeta,
     targetCwd: string,
@@ -2489,9 +2539,18 @@ export class FabricDaemonServer {
     task: string,
     requestedRunner?: string,
     writePolicy?: DaemonConversationMeta["writePolicy"],
+    externalSkills?: ExternalSkillsLaunch,
   ): Promise<DaemonConversationSummary> {
     const manager = await this.#getExternalAgentManager(parentMeta, targetCwd, fabricConfig);
-    const runRequest = buildExternalAgentRequest(parentMeta, targetCwd, request, task, requestedRunner, writePolicy);
+    const runRequest = buildExternalAgentRequest(
+      parentMeta,
+      targetCwd,
+      request,
+      task,
+      requestedRunner,
+      writePolicy,
+      externalSkills,
+    );
     this.#stepIdle({ type: "RunStart" });
     try {
       const handle = await manager.spawn(runRequest);
@@ -2605,6 +2664,7 @@ export class FabricDaemonServer {
           (hasLaunchWrapper && !this.#options.models);
         if (routeThroughAgentManager) {
           const externalPolicy = resolveChildWritePolicy(policyReq, parentMeta.writePolicy, requestedCwd);
+          const externalSkills = await this.#resolveSkillsLaunch(request.skills, requestedCwd);
           return this.#spawnExternalAgent(
             parentMeta,
             requestedCwd,
@@ -2613,6 +2673,7 @@ export class FabricDaemonServer {
             effectiveTask,
             requestedRunner,
             externalPolicy,
+            externalSkills,
           );
         }
         const cpDefaults = this.#resolveCodingPipelineDefaultsForCwd(requestedCwd);
@@ -2767,6 +2828,8 @@ export class FabricDaemonServer {
             ...(result.value !== undefined ? { structured: result.value } : {}),
             ...(result.error !== undefined ? { error: result.error } : {}),
             ...(result.usage !== undefined ? { usage: result.usage } : {}),
+            ...(result.pipeline !== undefined ? { pipeline: result.pipeline } : {}),
+            ...(result.worktreeResult !== undefined ? { worktreeResult: result.worktreeResult } : {}),
           };
         }
         const res = await this.waitForSettlement(id, timeoutMs);
@@ -3917,6 +3980,7 @@ export class FabricDaemonServer {
     this.#lastSettlement.delete(summary.id);
     this.#uiStateByConversation.delete(summary.id);
     this.#childActorHopByConv.delete(summary.id);
+    await this.#cleanupExternalAgentsForParent(summary.id);
     for (const [key, approval] of [...this.#pendingApprovals]) {
       if (approval.conversationId === summary.id) this.#pendingApprovals.delete(key);
     }
