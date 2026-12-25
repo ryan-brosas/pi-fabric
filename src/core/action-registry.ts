@@ -343,7 +343,6 @@ const cachedActionSearchFeatures = (
   const providerBody = providerDescription.normalize("NFKC").toLowerCase();
   const namespace = (action.namespace ?? "").normalize("NFKC").toLowerCase();
   const schema = JSON.stringify(action.inputSchema ?? {}).normalize("NFKC").toLowerCase();
-  // Listings rewrap descriptors. Schemas can survive a listing, but are mutable and may be shared.
   const key = action.inputSchema && typeof action.inputSchema === "object" ? action.inputSchema : action;
   const cached = actionSearchFeatureCache.get(key);
   if (cached && cached.ref === ref && cached.name === name && cached.description === description &&

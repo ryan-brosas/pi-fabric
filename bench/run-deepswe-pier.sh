@@ -41,7 +41,6 @@ if [[ ! -f "$PIER_ROOT/pyproject.toml" ]]; then
   exit 2
 fi
 
-# OAuth material is never staged in a checkout or a benchmark result directory.
 RUNTIME=$(mktemp -d "${TMPDIR:-/tmp}/pi-pier.XXXXXXXX")
 trap 'rm -rf "$RUNTIME"' EXIT
 AGENT_DIR="$RUNTIME/agent"

@@ -313,8 +313,8 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
                 )
                 cached = int(usage.get("cacheRead") or 0)
                 output = int(usage.get("output") or 0)
-                if pending is not None:
-                    if "input" in usage:
+                if pending is not None and message.get("stopReason") not in ("error", "aborted"):
+                    if "input" in usage and fresh + cached > 0:
                         pending["next_input_tokens"] = fresh + cached
                     pending = None
                 input_tokens += fresh + cached

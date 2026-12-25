@@ -326,7 +326,6 @@ export async function processMemoryRecall(
     const fts = await ftsModule.acquirePooledMemoryFtsIndex(options.indexDir);
     if (fts) {
       rerankRecallEntries(result, (entries) => {
-        // Scope the fixed FTS window to exact lexical matches, including structural and lineage filters.
         const hits = fts.search(query, 500, queryMode === "phrase" ? "all" : queryMatch, {
           corpus: index.shards,
           entries: entries.map(({ item }) => [item.entry.sessionFile, item.entry.index]),

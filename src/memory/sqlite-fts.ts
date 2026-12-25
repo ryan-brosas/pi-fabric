@@ -164,7 +164,6 @@ class SqliteMemoryFtsIndex implements MemoryFtsIndex {
         const existing = this.#selectSessionHash.get(shard.sessionFile) as
           | { source_hash?: unknown }
           | undefined;
-        // The same file can be normalized for a different live leaf, privacy policy or entry range.
         const indexedSource = JSON.stringify([
           shard.sourceHash, shard.lineageFingerprint, shard.policy,
           shard.entries[0]?.index, shard.entries.at(-1)?.index, shard.entries.length,

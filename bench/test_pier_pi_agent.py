@@ -82,6 +82,23 @@ class PiSessionMetricsTest(unittest.TestCase):
                 {"tokens_before": 300500, "next_input_tokens": None},
             ])
 
+    def test_compaction_uses_the_successful_retry_not_failed_usage(self):
+        event = {"type": "compaction", "tokensBefore": 140505}
+        error = {"message": {"role": "assistant", "stopReason": "error", "usage": {"input": 0}}}
+        retry = {"message": {"role": "assistant", "stopReason": "stop",
+                             "usage": {"input": 500, "cacheRead": 1400, "cacheWrite": 100}}}
+        aborted = {"message": {"role": "assistant", "stopReason": "aborted", "usage": {"input": 10}}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [event, error, retry, event, aborted]
+            (root / "retry.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            metrics = collect_pi_session_metrics(root)
+        self.assertEqual(metrics["compaction_events"], [
+            {"tokens_before": 140505, "next_input_tokens": 2000},
+            {"tokens_before": 140505, "next_input_tokens": None},
+        ])
+        self.assertEqual(metrics["input_tokens"], 2010)
+
     def test_reads_distinguish_exact_repeats_partial_overlap_and_edits(self):
         def call(name, **args):
             return {"type": "toolCall", "name": name, "arguments": args}

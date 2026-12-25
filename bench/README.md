@@ -100,9 +100,10 @@ with `contextWindow` of at least 316,384 in the isolated `models.json`. The
 stock launcher does not select such a model. Unknown windows fail closed.
 
 Inspect `compactions` and `compaction_events` in the comparison JSON. Each event
-holds `tokens_before` and `next_input_tokens`. A null next input means there was
-no measured follow-up request. Do not count that as context saved. Older jobs
-can have counts without event details. See the [paired canary](reports/deepswe-1214.md)
+holds `tokens_before` and `next_input_tokens`. The latter measures the first
+successful response after compaction, skipping failed or aborted attempts.
+A null value means no input was measured. Do not count it as context saved.
+Older jobs can have counts without event details. See the [paired canary](reports/deepswe-1214.md)
 for the unmodified baseline and the task most likely to exercise this setting.
 
 Notes:
