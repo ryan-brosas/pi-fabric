@@ -86,6 +86,7 @@ import {
   FABRIC_PROVIDER_REGISTER_EVENT,
   FABRIC_PROVIDER_WITHDRAW_EVENT,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
+  readFabricQuestionRendererRegistrationV1,
   FABRIC_CHILD_QUESTION_ROUTE_EVENT,
   FABRIC_CHILD_QUESTION_STATUS_KEY,
   readFabricChildQuestionRouteRequestV1,
@@ -100,7 +101,7 @@ import {
   type FabricProviderRegistration,
   type FabricToolPlacementMode,
 } from "./protocol.js";
-import { registerQuestionRendererFromEvent } from "./core/action-policy-hooks.js";
+import { registerQuestionRendererRegistration } from "./core/action-policy-hooks.js";
 import type { AgentToolResultMessage } from "./agents/types.js";
 import type { FabricUiController as FabricUiControllerType } from "./ui/controller.js";
 import type { FabricConversationTranscriptRendererOptions } from "./ui/conversation-render.js";
@@ -492,7 +493,8 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // consulted only when ui.questionRenderers is true.
   const unsubscribeQuestionRendererRegistration = pi.events.on(
     FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
-    (value: unknown) => registerQuestionRendererFromEvent(state.questionRenderers, value),
+    (value: unknown) =>
+      registerQuestionRendererRegistration(state.questionRenderers, readFabricQuestionRendererRegistrationV1(value)),
   );
 
   // Child-side structured routing for asks backed by an outside store (for

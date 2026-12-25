@@ -1,15 +1,20 @@
-import { readFabricQuestionRendererRegistrationV1, type FabricQuestionRendererV1 } from "../protocol.js";
-
 // Policy hooks and renderers use the same safe alphabet as a decision source.
 export const ACTION_POLICY_HOOK_NAME_PATTERN = /^[A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}$/;
+
+export interface FabricQuestionRendererRegistrationLike<TRenderer> {
+  name: string;
+  render: TRenderer;
+  externalSystems?: readonly string[];
+  respond?: (result: { ok: true; unregister: () => void } | { ok: false; error: string }) => void;
+}
 
 /**
  * Question renderers registered over pi.events
  * (`pi-fabric:question-renderer:register:v1`). Registration is always
  * accepted; Fabric consults renderers only when `ui.questionRenderers` is true.
  */
-export class FabricQuestionRenderers {
-  readonly #renderers = new Map<string, { render: FabricQuestionRendererV1; externalSystems?: readonly string[] }>();
+export class FabricQuestionRendererRegistry<TRenderer> {
+  readonly #renderers = new Map<string, { render: TRenderer; externalSystems?: readonly string[] }>();
 
   get size(): number {
     return this.#renderers.size;
@@ -22,7 +27,7 @@ export class FabricQuestionRenderers {
    */
   register(
     name: string,
-    render: FabricQuestionRendererV1,
+    render: TRenderer,
     options?: { externalSystems?: readonly string[] },
   ): () => void {
     if (!ACTION_POLICY_HOOK_NAME_PATTERN.test(name)) {
@@ -44,7 +49,7 @@ export class FabricQuestionRenderers {
   }
 
   /** A snapshot in registration order. */
-  list(): Array<{ name: string; render: FabricQuestionRendererV1; externalSystems?: readonly string[] }> {
+  list(): Array<{ name: string; render: TRenderer; externalSystems?: readonly string[] }> {
     return [...this.#renderers].map(([name, { render, externalSystems }]) => ({
       name,
       render,
@@ -53,18 +58,20 @@ export class FabricQuestionRenderers {
   }
 
   /** This registry when `ui.questionRenderers` is true and a renderer is registered; otherwise undefined. */
-  active(enabled: boolean | undefined): FabricQuestionRenderers | undefined {
+  active(enabled: boolean | undefined): this | undefined {
     return enabled === true && this.size > 0 ? this : undefined;
   }
 }
 
 /**
- * Handle one `pi-fabric:question-renderer:register:v1` event: register the
- * renderer and answer through the payload's `respond`. Throws on a malformed
- * payload, like other Fabric registration events.
+ * Apply one validated `pi-fabric:question-renderer:register:v1` payload:
+ * register the renderer and answer through the payload's `respond`. Throws on
+ * an absent/malformed payload, like other Fabric registration events.
  */
-export function registerQuestionRendererFromEvent(renderers: FabricQuestionRenderers, value: unknown): void {
-  const registration = readFabricQuestionRendererRegistrationV1(value);
+export function registerQuestionRendererRegistration<TRenderer>(
+  renderers: FabricQuestionRendererRegistry<TRenderer>,
+  registration: FabricQuestionRendererRegistrationLike<TRenderer> | undefined,
+): void {
   if (!registration) throw new Error("Invalid Pi Fabric question renderer registration");
   let unregister: () => void;
   try {

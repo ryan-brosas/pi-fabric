@@ -202,7 +202,13 @@ describe("daemon external child questions", () => {
 
   it("keeps renderer implementation out of the public protocol", async () => {
     const protocol = await import("../src/protocol.js");
-    for (const key of ["FabricQuestionRenderers", "registerQuestionRendererFromEvent", "ACTION_POLICY_HOOK_NAME_PATTERN"]) {
+    for (const key of [
+      "FabricQuestionRenderers",
+      "FabricQuestionRendererRegistry",
+      "registerQuestionRendererFromEvent",
+      "registerQuestionRendererRegistration",
+      "ACTION_POLICY_HOOK_NAME_PATTERN",
+    ]) {
       expect(protocol).not.toHaveProperty(key);
     }
   });

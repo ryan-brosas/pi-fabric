@@ -615,6 +615,27 @@ function resolveDaemonWorkerPaths(fromUrl: string): { workerPath?: string; fabri
   return {};
 }
 
+const nonEmptyString = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim() ? value : undefined;
+
+const finiteNumber = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) ? value : undefined;
+
+const optionalBool = (value: unknown): boolean | undefined =>
+  typeof value === "boolean" ? value : undefined;
+
+function extractExternalWritePolicy(
+  policy: DaemonConversationMeta["writePolicy"] | undefined,
+): Pick<AgentRunRequest, "readOnly" | "writableRoots" | "deniedReadRoots" | "shell"> {
+  if (!policy) return {};
+  return {
+    readOnly: policy.readOnly,
+    ...(policy.readOnly ? {} : { writableRoots: [...policy.writableRoots] }),
+    ...(policy.deniedReadRoots?.length ? { deniedReadRoots: [...policy.deniedReadRoots] } : {}),
+    shell: policy.shell,
+  };
+}
+
 function buildExternalAgentRequest(
   parentMeta: DaemonConversationMeta,
   targetCwd: string,
@@ -623,63 +644,47 @@ function buildExternalAgentRequest(
   requestedRunner?: string,
   writePolicy?: DaemonConversationMeta["writePolicy"],
 ): AgentRunRequest {
-  const tools = Array.isArray(request.tools)
-    ? request.tools.filter((t): t is string => typeof t === "string")
-    : undefined;
-  const thinking =
-    typeof request.thinking === "string" && VALID_EXTERNAL_THINKING.has(request.thinking as FabricThinking)
-      ? (request.thinking as FabricThinking)
-      : undefined;
-  const schema =
-    request.schema !== undefined && typeof request.schema === "object" && request.schema !== null && !Array.isArray(request.schema)
-      ? (request.schema as Record<string, unknown>)
-      : undefined;
-  const effectivePolicy = writePolicy ?? parentMeta.writePolicy;
-  const sanitizedVerify = sanitizeVerifyInput(request.verify);
-  const sanitizedAutoMerge = sanitizeAutoMergeInput(request.autoMerge);
-  return {
+  const result: AgentRunRequest = {
     task,
     cwd: targetCwd,
-    ...(typeof request.name === "string" && request.name.trim() ? { name: request.name } : {}),
-    ...(requestedRunner ? { runner: requestedRunner as FabricAgentRunner } : {}),
-    ...(typeof request.model === "string" && request.model.trim() ? { model: request.model } : {}),
-    ...(thinking ? { thinking } : {}),
-    ...(tools ? { tools } : {}),
-    ...(typeof request.systemPrompt === "string" ? { systemPrompt: request.systemPrompt } : {}),
-    ...(typeof request.appendSystemPrompt === "string" ? { appendSystemPrompt: request.appendSystemPrompt } : {}),
-    ...(typeof request.maxTurns === "number" && Number.isFinite(request.maxTurns) ? { maxTurns: request.maxTurns } : {}),
-    ...(typeof request.timeoutMs === "number" && Number.isFinite(request.timeoutMs) ? { timeoutMs: request.timeoutMs } : {}),
-    ...(typeof request.recursive === "boolean" ? { recursive: request.recursive } : {}),
-    ...(typeof request.extensions === "boolean" ? { extensions: request.extensions } : {}),
-    ...(request.holdQuestions === true ? { holdQuestions: true as const } : {}),
-    ...(typeof request.worktree === "boolean" ? { worktree: request.worktree } : {}),
-    ...(typeof request.branch === "string" && request.branch.trim() ? { branch: request.branch } : {}),
-    ...(typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()
-      ? { worktreeSetup: request.worktreeSetup }
-      : {}),
-    ...(sanitizedVerify !== undefined ? { verify: sanitizedVerify } : {}),
-    ...(typeof request.autoCommit === "boolean" ? { autoCommit: request.autoCommit } : {}),
-    ...(sanitizedAutoMerge !== undefined ? { autoMerge: sanitizedAutoMerge } : {}),
-    ...(typeof request.commitMessage === "string" && request.commitMessage.trim()
-      ? { commitMessage: request.commitMessage }
-      : {}),
-    ...(schema ? { schema } : {}),
-    ...(typeof request.persona === "string" && request.persona.trim() ? { persona: request.persona } : {}),
-    ...(typeof request.persistSession === "boolean" ? { persistSession: request.persistSession } : {}),
-    ...(typeof request.runnerSessionId === "string" && request.runnerSessionId.trim()
-      ? { runnerSessionId: request.runnerSessionId }
-      : {}),
-    ...(effectivePolicy
-      ? {
-          readOnly: effectivePolicy.readOnly,
-          ...(effectivePolicy.readOnly ? {} : { writableRoots: [...effectivePolicy.writableRoots] }),
-          ...(effectivePolicy.deniedReadRoots?.length
-            ? { deniedReadRoots: [...effectivePolicy.deniedReadRoots] }
-            : {}),
-          shell: effectivePolicy.shell,
-        }
-      : {}),
+    ...extractExternalWritePolicy(writePolicy ?? parentMeta.writePolicy),
   };
+  if (requestedRunner) result.runner = requestedRunner as FabricAgentRunner;
+  const stringFields = ["name", "model", "worktreeSetup", "commitMessage", "persona", "runnerSessionId"] as const;
+  for (const key of stringFields) {
+    const val = nonEmptyString(request[key]);
+    if (val !== undefined) result[key] = val;
+  }
+  if (typeof request.systemPrompt === "string") result.systemPrompt = request.systemPrompt;
+  const timeoutMs = finiteNumber(request.timeoutMs);
+  if (timeoutMs !== undefined) result.timeoutMs = timeoutMs;
+  const boolFields = ["recursive", "extensions", "worktree", "autoCommit", "persistSession"] as const;
+  for (const key of boolFields) {
+    const val = optionalBool(request[key]);
+    if (val !== undefined) result[key] = val;
+  }
+  if (request.holdQuestions === true) result.holdQuestions = true;
+  if (Array.isArray(request.tools)) {
+    result.tools = request.tools.filter((t): t is string => typeof t === "string");
+  }
+  if (typeof request.thinking === "string" && VALID_EXTERNAL_THINKING.has(request.thinking as FabricThinking)) {
+    result.thinking = request.thinking as FabricThinking;
+  }
+  if (typeof request.schema === "object" && request.schema !== null && !Array.isArray(request.schema)) {
+    result.schema = request.schema as Record<string, unknown>;
+  }
+  const sanitizedVerify = sanitizeVerifyInput(request.verify);
+  if (sanitizedVerify !== undefined) result.verify = sanitizedVerify;
+  const sanitizedAutoMerge = sanitizeAutoMergeInput(request.autoMerge);
+  if (sanitizedAutoMerge !== undefined) result.autoMerge = sanitizedAutoMerge;
+  // Preserve non-typed passthrough fields if explicitly provided by callers.
+  const passthrough = result as unknown as Record<string, unknown>;
+  const branch = nonEmptyString(request.branch);
+  if (branch !== undefined) passthrough.branch = branch;
+  if (typeof request.appendSystemPrompt === "string") passthrough.appendSystemPrompt = request.appendSystemPrompt;
+  const maxTurns = finiteNumber(request.maxTurns);
+  if (maxTurns !== undefined) passthrough.maxTurns = maxTurns;
+  return result;
 }
 
 function externalStatusToDaemonStatus(status: AgentRunResult["status"]): DaemonConversationSummary["status"] {
@@ -2450,6 +2455,22 @@ export class FabricDaemonServer {
     }
   }
 
+  async #maybeBuildContextPackTask(parentId: string, seed: unknown, task: string): Promise<string> {
+    if (seed !== "context-pack") return task;
+    try {
+      const { shard: parentShard } = await this.#shardForConversation(parentId);
+      const entriesRes = await parentShard.entries({
+        conversationId: parentId,
+        limit: 40,
+        order: "descending",
+      });
+      return contextPackFromDaemonEntries([...entriesRes.items].reverse(), task);
+    } catch {
+      // Best-effort context pack: fall back to the original task.
+      return task;
+    }
+  }
+
   #headlessDecisionStore(parentMeta: DaemonConversationMeta): DecisionStore {
     const root = path.join(parentMeta.projectRoot ?? parentMeta.cwd, ".pi", "fabric", "mesh");
     let store = this.#headlessDecisionStores.get(root);
@@ -2578,20 +2599,7 @@ export class FabricDaemonServer {
         if (effectiveReadOnly && typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()) {
           throw new Error("Read-only agents cannot run worktreeSetup");
         }
-        let effectiveTask = task;
-        if (request.seed === "context-pack") {
-          try {
-            const { shard: parentShard } = await this.#shardForConversation(parentMeta.externalId);
-            const entriesRes = await parentShard.entries({
-              conversationId: parentMeta.externalId,
-              limit: 40,
-              order: "descending",
-            });
-            effectiveTask = contextPackFromDaemonEntries([...entriesRes.items].reverse(), task);
-          } catch {
-            // Best-effort context pack: fall back to the original task.
-          }
-        }
+        const effectiveTask = await this.#maybeBuildContextPackTask(parentMeta.externalId, request.seed, task);
         const routeThroughAgentManager =
           (requestedRunner !== undefined && requestedRunner !== "pi-durable") ||
           (hasLaunchWrapper && !this.#options.models);

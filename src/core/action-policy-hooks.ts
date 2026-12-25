@@ -1,8 +1,8 @@
 import type { ResolvedFabricAction } from "./action-registry.js";
 import { ACTION_POLICY_HOOK_NAME_PATTERN } from "./question-renderers.js";
 
-// Keep both extension registries in one shared startup chunk.
-export { FabricQuestionRenderers, registerQuestionRendererFromEvent } from "./question-renderers.js";
+// Keep both extension registries in one shared startup chunk without cycling through protocol.ts.
+export { FabricQuestionRendererRegistry, registerQuestionRendererRegistration } from "./question-renderers.js";
 
 // Extension policy hooks at the fabric_exec approve stage (issue #312).
 //

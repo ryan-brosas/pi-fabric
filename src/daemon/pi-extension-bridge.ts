@@ -64,11 +64,13 @@ import {
   FABRIC_DECISIONS_CAPABILITY_EVENT,
   FABRIC_DECISIONS_CHANGED_EVENT,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
+  readFabricQuestionRendererRegistrationV1,
   type FabricDecisionAnswerRequestV1,
   type FabricDecisionRequestV1,
   type FabricDecisionsCapabilityRequestV1,
+  type FabricQuestionRendererV1,
 } from "../protocol.js";
-import { FabricQuestionRenderers, registerQuestionRendererFromEvent } from "../core/action-policy-hooks.js";
+import { FabricQuestionRendererRegistry, registerQuestionRendererRegistration } from "../core/action-policy-hooks.js";
 import {
   discoverAndClassifyPiExtensions,
   type ClassifiedPiExtension,
@@ -455,7 +457,7 @@ interface ConversationBridgeState {
   decisionFeed?: DecisionChangeFeed;
   decisionFeedStop?: () => void;
   /** Renderers this conversation's extensions registered over `pi-fabric:question-renderer:register:v1`. */
-  questionRenderers: FabricQuestionRenderers;
+  questionRenderers: FabricQuestionRendererRegistry<FabricQuestionRendererV1>;
   sessionStartEmitted: boolean;
 }
 
@@ -1574,7 +1576,7 @@ export async function createPiExtensionBridge(
       void answerFabricDecisionAnswerRequest(req as FabricDecisionAnswerRequestV1, resolveStore);
     });
     state.eventBus.on(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, (value) => {
-      registerQuestionRendererFromEvent(state.questionRenderers, value);
+      registerQuestionRendererRegistration(state.questionRenderers, readFabricQuestionRendererRegistrationV1(value));
     });
   };
 
@@ -1686,7 +1688,7 @@ export async function createPiExtensionBridge(
         idleWaiters: new Set(),
         lastAccessedAt: Date.now(),
         abortController: new AbortController(),
-        questionRenderers: new FabricQuestionRenderers(),
+        questionRenderers: new FabricQuestionRendererRegistry<FabricQuestionRendererV1>(),
         sessionStartEmitted: false,
       };
 

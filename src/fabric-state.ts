@@ -20,7 +20,7 @@ import {
   type FabricSchemaMode,
 } from "./config.js";
 import { FabricSessionApprovals } from "./core/session-approvals.js";
-import { FabricActionPolicyHooks, FabricQuestionRenderers } from "./core/action-policy-hooks.js";
+import { FabricActionPolicyHooks, FabricQuestionRendererRegistry } from "./core/action-policy-hooks.js";
 import { readChildToolAllowlist } from "./core/child-tool-allowlist.js";
 import { NO_FOREGROUND, resolveForegroundTools, type FabricForegroundResolution } from "./core/foreground-tools.js";
 import { PrewalkController } from "./prewalk/controller.js";
@@ -47,9 +47,11 @@ import type {
   FabricActionDescriptor,
   FabricComponentDefinition,
   FabricProvider,
+  FabricQuestionRendererV1,
 } from "./protocol.js";
 
-export { FabricQuestionRenderers };
+/** Typed registry for host-local question renderers (`ui.questionRenderers`). */
+export class FabricQuestionRenderers extends FabricQuestionRendererRegistry<FabricQuestionRendererV1> {}
 import type { FabricRuntimeState } from "./fabric-runtime-state.js";
 import type { DecisionStore } from "./decisions/store.js";
 import type { FabricRuntimePaths } from "./runtime-paths.js";

@@ -301,15 +301,13 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
     }
   });
 
-  process.on("disconnect", () => {
+  const shutdown = (): void => {
     for (const controller of childQuestions.values()) controller.abort();
     void shard.close().finally(() => process.exit(0));
-  });
+  };
+  process.on("disconnect", shutdown);
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.once(sig, () => {
-      for (const controller of childQuestions.values()) controller.abort();
-      void shard.close().finally(() => process.exit(0));
-    });
+    process.once(sig, shutdown);
   }
 
   send({ type: "ready", shardId: config.shardId, pid: process.pid });
