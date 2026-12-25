@@ -136,6 +136,33 @@ export const parseWorkerOptions = (
   const worktree = optional(args, "worktree");
   const writePolicy = optional(args, "write-policy");
   const scope = optional(args, "scope");
+  const budgetLedgerSource = optional(args, "budget-ledger");
+  let budgetLedger: AgentWorkerOptions["budgetLedger"];
+  if (budgetLedgerSource === "none") {
+    budgetLedger = null;
+  } else if (budgetLedgerSource !== undefined) {
+    let parsedBudget: unknown;
+    try {
+      parsedBudget = JSON.parse(budgetLedgerSource);
+    } catch {
+      parsedBudget = undefined;
+    }
+    const rec = parsedBudget && typeof parsedBudget === "object" && !Array.isArray(parsedBudget)
+      ? (parsedBudget as Record<string, unknown>)
+      : undefined;
+    if (
+      !rec ||
+      typeof rec.budget !== "number" ||
+      !Number.isFinite(rec.budget) ||
+      rec.budget <= 0 ||
+      typeof rec.file !== "string" ||
+      !rec.file.trim() ||
+      typeof rec.id !== "string"
+    ) {
+      throw new Error("Invalid worker budget-ledger");
+    }
+    budgetLedger = { budget: rec.budget, file: rec.file, id: rec.id };
+  }
   const lineage = optional(args, "lineage");
   const traceContextSource = optional(args, "trace-context");
   let traceContext: AgentWorkerOptions["traceContext"];
@@ -256,6 +283,7 @@ export const parseWorkerOptions = (
     ...(worktree ? { worktree } : {}),
     ...(writePolicy ? { writePolicy } : {}),
     ...(scope ? { scope } : {}),
+    ...(budgetLedger !== undefined ? { budgetLedger } : {}),
     ...(lineage ? { lineage } : {}),
     ...(traceContext ? { traceContext } : {}),
     ...(maxTokens ? { maxTokens: Number(maxTokens) } : {}),

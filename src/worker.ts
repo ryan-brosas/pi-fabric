@@ -533,6 +533,20 @@ const main = async (): Promise<void> => {
       // Exactly the manager's derived scope; undefined drops an inherited value.
       PI_FABRIC_SCOPE: options.scope,
       PI_FABRIC_SCOPE_FILE: undefined,
+      // Explicit per-launch budget ledger; null clears any ambient PI_FABRIC_BUDGET* values.
+      ...(options.budgetLedger !== undefined
+        ? options.budgetLedger === null
+          ? {
+              PI_FABRIC_BUDGET: undefined,
+              PI_FABRIC_BUDGET_FILE: undefined,
+              PI_FABRIC_BUDGET_ID: undefined,
+            }
+          : {
+              PI_FABRIC_BUDGET: String(options.budgetLedger.budget),
+              PI_FABRIC_BUDGET_FILE: options.budgetLedger.file,
+              PI_FABRIC_BUDGET_ID: options.budgetLedger.id,
+            }
+        : {}),
       // Read by the provider bridge; undefined drops an inherited value.
       PI_FABRIC_EXTENSION_MODEL: providerBridge ? options.model : undefined,
     },

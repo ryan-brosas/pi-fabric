@@ -637,7 +637,12 @@ describe("Shared sharded pi-durable daemon", () => {
         "  if (cmd.type === 'prompt') {",
         "    send({ type: 'response', command: 'prompt', success: true });",
         "    send({ type: 'agent_start' });",
-        "    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'scoped-ext-ok' }] } });",
+        "    const payload = JSON.stringify({",
+        "      ok: 'scoped-ext-ok',",
+        "      budget: process.env.PI_FABRIC_BUDGET ?? null,",
+        "      budgetFile: process.env.PI_FABRIC_BUDGET_FILE ?? null,",
+        "    });",
+        "    send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: payload }] } });",
         "    setTimeout(() => send({ type: 'agent_settled' }), 10);",
         "  }",
         "});",
@@ -788,6 +793,7 @@ describe("Shared sharded pi-durable daemon", () => {
       recursive: true,
     });
     const prevBudgetEnv = process.env.PI_FABRIC_BUDGET_FILE;
+    // Launch BOTH Parent A and Sibling B while both are alive (concurrent private budget ledgers).
     await client!.submit({ conversationId: parent.id, content: "run-scoped-external" });
     const settled = await client!.wait(parent.id, 25_000);
     expect(settled.status).toBe("done");
@@ -799,7 +805,11 @@ describe("Shared sharded pi-durable daemon", () => {
       listedCount: number;
     };
     expect(parsed.status).toBe("completed");
-    expect(parsed.text).toContain("scoped-ext-ok");
+    const childAEnv = JSON.parse(parsed.text) as { ok: string; budget: string | null; budgetFile: string | null };
+    expect(childAEnv.ok).toBe("scoped-ext-ok");
+    expect(childAEnv.budget).toBe("5");
+    expect(typeof childAEnv.budgetFile).toBe("string");
+    expect(fs.existsSync(childAEnv.budgetFile!)).toBe(true);
     expect(parsed.widenError).toContain("not covered by the parent scope");
     expect(parsed.invalidResourceError).toContain("Invalid scope resource");
     expect(parsed.listedCount).toBe(1);
@@ -819,25 +829,48 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(seen.systemPrompt).toContain("base-prompt");
     expect(seen.systemPrompt).toContain("extra-guidance");
 
-    // Deleting parent A must clean up parent A's external agents/manager without breaking sibling B.
-    const deleted = await client!.deleteConversation(parent.id);
-    expect(deleted.deleted).toBe(true);
-    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
-
+    // Launch Sibling B BEFORE deleting Parent A so both managers own concurrent live ledgers.
     await client!.submit({ conversationId: sibling.id, content: "sibling-unscoped" });
-    const sibSettled = await client!.wait(sibling.id, 25_000);
-    expect(sibSettled.status).toBe("done");
-    const sibParsed = JSON.parse((sibSettled.text ?? "").replace(/^done:/, "")) as {
+    const sibSettled1 = await client!.wait(sibling.id, 25_000);
+    expect(sibSettled1.status).toBe("done");
+    const sibParsed1 = JSON.parse((sibSettled1.text ?? "").replace(/^done:/, "")) as {
       status: string;
       text: string;
       narrowErr: string | null;
     };
-    expect(sibParsed.status).toBe("completed");
-    expect(sibParsed.text).toContain("scoped-ext-ok");
-    expect(sibParsed.narrowErr).toContain("scope narrowing requires a scoped parent session");
+    expect(sibParsed1.status).toBe("completed");
+    expect(sibParsed1.narrowErr).toContain("scope narrowing requires a scoped parent session");
+    const childBEnv1 = JSON.parse(sibParsed1.text) as { ok: string; budget: string | null; budgetFile: string | null };
+    expect(childBEnv1.ok).toBe("scoped-ext-ok");
+    expect(childBEnv1.budget).toBe("5");
+    expect(typeof childBEnv1.budgetFile).toBe("string");
+    expect(childBEnv1.budgetFile).not.toBe(childAEnv.budgetFile);
+    expect(fs.existsSync(childAEnv.budgetFile!)).toBe(true);
+    expect(fs.existsSync(childBEnv1.budgetFile!)).toBe(true);
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
+
+    // Deleting Parent A removes A's private ledger while leaving Sibling B's live ledger intact.
+    const deleted = await client!.deleteConversation(parent.id);
+    expect(deleted.deleted).toBe(true);
+    expect(fs.existsSync(childAEnv.budgetFile!)).toBe(false);
+    expect(fs.existsSync(childBEnv1.budgetFile!)).toBe(true);
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
+
+    // Sibling B continues launching against its own surviving ledger after Parent A's deletion.
+    await client!.submit({ conversationId: sibling.id, content: "sibling-unscoped" });
+    const sibSettled2 = await client!.wait(sibling.id, 25_000);
+    expect(sibSettled2.status).toBe("done");
+    const sibParsed2 = JSON.parse((sibSettled2.text ?? "").replace(/^done:/, "")) as {
+      status: string;
+      text: string;
+    };
+    expect(sibParsed2.status).toBe("completed");
+    const childBEnv2 = JSON.parse(sibParsed2.text) as { budgetFile: string | null };
+    expect(childBEnv2.budgetFile).toBe(childBEnv1.budgetFile);
 
     const deletedSib = await client!.deleteConversation(sibling.id);
     expect(deletedSib.deleted).toBe(true);
+    expect(fs.existsSync(childBEnv1.budgetFile!)).toBe(false);
     const postStatus = await server.status();
     expect(postStatus.activeConversations).toBe(0);
     expect(postStatus.totalConversations).toBe(0);

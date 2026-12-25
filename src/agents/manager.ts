@@ -803,6 +803,7 @@ export class AgentManager {
   readonly #budget: BudgetLedgerState | undefined;
   readonly #budgetOwned: boolean;
   readonly #budgetSeededProcessEnv: boolean;
+  readonly #budgetIsolated: boolean;
   readonly #uiListeners = new Set<() => void>();
   readonly #activeWaiters = new Map<string, number>();
   readonly #runWaiters = new Map<string, Set<(result: AgentRunResult) => void>>();
@@ -935,6 +936,7 @@ export class AgentManager {
         : undefined);
     this.#budgetOwned =
       !inheritedBudget && this.#currentDepth === 0 && config.budgetUsd > 0;
+    this.#budgetIsolated = isolateBudget;
     this.#budgetSeededProcessEnv = this.#budgetOwned && !isolateBudget;
     const adapters: AgentTransportAdapter[] = [
       new ProcessTransport(),
@@ -1761,6 +1763,11 @@ export class AgentManager {
         ...(worktree ? ["--worktree", worktree] : []),
         ...(writePolicy ? ["--write-policy", JSON.stringify(writePolicy)] : []),
         ...(scope ? ["--scope", JSON.stringify(scope)] : []),
+        ...(this.#budget
+          ? ["--budget-ledger", JSON.stringify(this.#budget)]
+          : this.#budgetIsolated
+            ? ["--budget-ledger", "none"]
+            : []),
         "--lineage",
         JSON.stringify(lineage),
         ...(traceContext ? ["--trace-context", JSON.stringify(traceContext)] : []),

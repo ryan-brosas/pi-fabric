@@ -397,6 +397,8 @@ export interface AgentWorkerOptions {
   traceContext?: FabricTraceContextV1;
   /** Serialized PI_FABRIC_SCOPE; absent clears any inherited scope variables. */
   scope?: string;
+  /** Explicit recursion budget ledger forwarded to child env (null clears ambient PI_FABRIC_BUDGET*). */
+  budgetLedger?: { budget: number; file: string; id: string } | null;
 }
 
 /**
