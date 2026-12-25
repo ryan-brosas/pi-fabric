@@ -55,6 +55,12 @@ def _cell(path: Path) -> dict[str, Any]:
         "visible_result_chars": metadata.get("model_visible_result_chars"),
         "max_result_chars": metadata.get("max_result_chars"),
         "results_over_50kb": metadata.get("results_over_50kb"),
+        "repeated_reads": metadata.get("repeated_reads"),
+        "overlapping_reads": metadata.get("overlapping_reads"),
+        "pi_version": metadata.get("pi_version"),
+        "fabric_sha256": metadata.get("fabric_sha256"),
+        "nested_calls_by_ref": metadata.get("nested_calls_by_ref"),
+        "exception": (data.get("exception_info") or {}).get("exception_type"),
         "fabric_enabled": metadata.get("fabric_enabled"),
     }
 
@@ -87,7 +93,11 @@ def summarize(cells: list[dict[str, Any]]) -> dict[str, Any]:
         "trials": len(cells),
         "tasks": len({cell["task"] for cell in cells}),
         "solves": sum(cell.get("reward") == 1 for cell in cells),
-        "mean_partial": mean(_values(cells, "partial")),
+        "mean_partial": mean(_values(cells, "partial")) if _values(cells, "partial") else None,
+        "missing_rewards": sum(cell.get("reward") is None for cell in cells),
+        "exceptions": sum(bool(cell.get("exception")) for cell in cells),
+        "reads": reads,
+        "whole_reads": whole,
         "whole_read_rate": whole / reads if reads else None,
         "fabric_failures": sum(_values(cells, "fabric_failures")),
         "results_over_50kb": sum(_values(cells, "results_over_50kb")),
@@ -109,6 +119,9 @@ def summarize(cells: list[dict[str, Any]]) -> dict[str, Any]:
     ):
         values = _values(cells, key)
         summary[f"median_{key}"] = median(values) if values else None
+    for key in ("repeated_reads", "overlapping_reads"):
+        values = _values(cells, key)
+        summary[key] = sum(values) if len(values) == len(cells) else None
     return summary
 
 
@@ -184,6 +197,9 @@ def print_report(labels: tuple[str, str], summaries: tuple[dict[str, Any], dict[
         ("Median outer calls", lambda s: _fmt(s["median_outer_calls"], 1)),
         ("Median peak context", lambda s: _fmt(s["median_peak_context_tokens"], 0)),
         ("Whole-read rate", lambda s: _fmt(100 * s["whole_read_rate"], 1) + "%" if s["whole_read_rate"] is not None else "n/a"),
+        ("Repeated requests", lambda s: _fmt(s["repeated_reads"], 0)),
+        ("Other overlapping requests", lambda s: _fmt(s["overlapping_reads"], 0)),
+        ("Missing rewards", lambda s: _fmt(s["missing_rewards"], 0)),
         ("Fabric failures", lambda s: _fmt(s["fabric_failures"], 0)),
         ("Results over 50KB", lambda s: _fmt(s["results_over_50kb"], 0)),
     ]

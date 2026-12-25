@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,8 @@ from pier.models.agent.context import AgentContext
 from pier.models.agent.install import AgentInstallSpec, InstallStep
 from pier.models.agent.network import NetworkAllowlist
 
+from read_ranges import ReadRanges
+
 
 class PiCodingAgent(BaseInstalledAgent):
     """Pier adapter for paired Pi core and local pi-fabric DeepSWE trials."""
@@ -20,18 +24,19 @@ class PiCodingAgent(BaseInstalledAgent):
     def __init__(
         self,
         *args: Any,
-        pi_agent_dir: str,
+        pi_agent_dir: str | None = None,
         fabric_package_path: str | None = None,
         thinking_level: str = "low",
-        pi_version: str = "0.83.0",
+        pi_version: str = "1.11.0",
         **kwargs: Any,
     ) -> None:
-        self._pi_agent_dir = Path(pi_agent_dir).resolve()
+        self._pi_agent_dir = Path(pi_agent_dir or os.environ["PIER_PI_AGENT_DIR"]).resolve()
         self._fabric_package_path = (
             Path(fabric_package_path).resolve() if fabric_package_path else None
         )
         self._thinking_level = thinking_level
         self._pi_version = pi_version
+        self._fabric_sha256 = None
         self._session_logs_dir: Path | None = None
         if not (self._pi_agent_dir / "auth.json").is_file():
             raise ValueError(f"Pi auth.json not found under {self._pi_agent_dir}")
@@ -39,6 +44,9 @@ class PiCodingAgent(BaseInstalledAgent):
             raise ValueError(
                 f"pi-fabric package not found: {self._fabric_package_path}"
             )
+        if self._fabric_package_path:
+            with self._fabric_package_path.open("rb") as package:
+                self._fabric_sha256 = hashlib.file_digest(package, "sha256").hexdigest()
         super().__init__(*args, version=pi_version, **kwargs)
 
     @staticmethod
@@ -113,7 +121,15 @@ class PiCodingAgent(BaseInstalledAgent):
             )
             await self.exec_as_root(
                 environment,
-                command="npm install -g --ignore-scripts /tmp/pi-fabric.tgz",
+                command=(
+                    "set -eu; "
+                    f'test "$(pi --version)" = {shlex.quote(self._pi_version)}; '
+                    "node -e 'if (+process.versions.node.split(\".\")[0] < 24) process.exit(1)'; "
+                    f"echo '{self._fabric_sha256}  /tmp/pi-fabric.tgz' | sha256sum -c -; "
+                    "npm install -g --ignore-scripts /tmp/pi-fabric.tgz; "
+                    'tar -xOf /tmp/pi-fabric.tgz package/dist/index.js | '
+                    'cmp - "$(npm root -g)/pi-fabric/dist/index.js"'
+                ),
             )
 
     @with_prompt_template
@@ -135,7 +151,7 @@ class PiCodingAgent(BaseInstalledAgent):
             extension_flags = "--no-skills --no-extensions"
         command = " ".join(
             [
-                "mkdir -p /tmp/pi-session /logs/agent;",
+                "set -eo pipefail; mkdir -p /tmp/pi-session /logs/agent;",
                 "PI_CODING_AGENT_DIR=/tmp/pi-agent",
                 "pi --print",
                 f"--thinking {shlex.quote(self._thinking_level)}",
@@ -189,6 +205,10 @@ class PiCodingAgent(BaseInstalledAgent):
             "whole_file_reads": metrics["whole_file_reads"],
             "bounded_reads": metrics["bounded_reads"],
             "results_over_50kb": metrics["results_over_50kb"],
+            "repeated_reads": metrics["repeated_reads"],
+            "overlapping_reads": metrics["overlapping_reads"],
+            "pi_version": self._pi_version,
+            "fabric_sha256": self._fabric_sha256,
             "fabric_enabled": self._fabric_package_path is not None,
         }
 
@@ -214,6 +234,7 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
     bounded_reads = 0
     results_over_50kb = 0
     nested_calls_by_ref: dict[str, int] = {}
+    ranges = ReadRanges()
 
     for session_path in sorted(session_dir.rglob("*.jsonl")):
         for raw_line in session_path.read_text(errors="replace").splitlines():
@@ -250,8 +271,9 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
                     outer_tool_calls += 1
                     name = str(item.get("name") or "unknown")
                     outer_calls_by_name[name] = outer_calls_by_name.get(name, 0) + 1
+                    args = item.get("arguments") or {}
+                    ranges.observe(name, args)
                     if name == "read":
-                        args = item.get("arguments") or {}
                         if "offset" in args or "limit" in args:
                             bounded_reads += 1
                         else:
@@ -282,6 +304,7 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
                     ref = str(operation.get("ref") or "unknown")
                     nested_calls_by_ref[ref] = nested_calls_by_ref.get(ref, 0) + 1
                     args = operation.get("args") or {}
+                    ranges.observe(ref, args)
                     if ref == "pi.edit" and isinstance(args.get("path"), str):
                         path = args["path"]
                         edit_paths[path] = edit_paths.get(path, 0) + 1
@@ -314,5 +337,7 @@ def collect_pi_session_metrics(session_dir: Path) -> dict[str, Any]:
         "summarization_count": summarization_count,
         "whole_file_reads": whole_file_reads,
         "bounded_reads": bounded_reads,
+        "repeated_reads": ranges.repeated,
+        "overlapping_reads": ranges.overlapping,
         "results_over_50kb": results_over_50kb,
     }

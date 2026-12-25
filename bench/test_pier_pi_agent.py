@@ -7,6 +7,31 @@ from pier_pi_agent import collect_pi_session_metrics
 
 
 class PiSessionMetricsTest(unittest.TestCase):
+    def test_reads_distinguish_exact_repeats_partial_overlap_and_edits(self):
+        def call(name, **args):
+            return {"type": "toolCall", "name": name, "arguments": args}
+
+        messages = [
+            {"role": "assistant", "content": [call("read", path="a", limit=10)]},
+            {"role": "toolResult", "toolName": "fabric_exec", "details": {"trace": {
+                "operations": [
+                    {"ref": "pi.read", "args": {"path": "a", "offset": 1, "limit": 10}},
+                    {"ref": "pi.read", "args": {"path": "a", "offset": 11, "limit": 10}},
+                    {"ref": "pi.read", "args": {"path": "a", "offset": 8, "limit": 8}},
+                    {"ref": "pi.edit", "args": {"path": "a"}},
+                    {"ref": "pi.read", "args": {"path": "a", "limit": 10}},
+                ]}}},
+            {"role": "assistant", "content": [call("read", path="b"), call("read", path="b"),
+                call("read", path="b", offset=4), call("read"), call("read")]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "session.jsonl").write_text("\n".join(json.dumps({"message": m}) for m in messages))
+            metrics = collect_pi_session_metrics(root)
+        self.assertEqual(metrics["repeated_reads"], 2)
+        self.assertEqual(metrics["overlapping_reads"], 2)
+        self.assertEqual(metrics["bounded_reads"] + metrics["whole_file_reads"], 10)
+
     def test_collects_pareto_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             session = Path(directory) / "session.jsonl"
