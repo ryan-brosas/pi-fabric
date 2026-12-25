@@ -596,5 +596,122 @@ describe("Antigravity ACP integration", () => {
         }),
       ]);
     });
+
+    it("preserves ordinary project /brain/ directories while filtering Antigravity-owned brain and .system_generated artifacts", () => {
+      const entries: SessionEntry[] = [
+        // Must be preserved: normal project directory named "brain"
+        {
+          type: "custom",
+          id: "b1",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:00.000Z",
+          customType: "agy-native-event",
+          data: {
+            callId: "cb1",
+            name: "view_file",
+            status: "completed",
+            path: "/repo/src/brain/model.ts",
+          },
+        },
+        {
+          type: "custom",
+          id: "b2",
+          parentId: "b1",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          customType: "agy-native-event",
+          data: {
+            callId: "cb2",
+            name: "edit_file",
+            status: "completed",
+            path: "/repo/packages/brain/index.ts",
+          },
+        },
+        // Must be excluded: Antigravity-owned brain trees (unix + windows) and .system_generated
+        {
+          type: "custom",
+          id: "b3",
+          parentId: "b2",
+          timestamp: "2026-01-01T00:00:02.000Z",
+          customType: "agy-native-event",
+          data: {
+            callId: "cb3",
+            name: "view_file",
+            status: "completed",
+            path: "/home/user/.gemini/antigravity/brain/conv-1/task.md",
+          },
+        },
+        {
+          type: "custom",
+          id: "b4",
+          parentId: "b3",
+          timestamp: "2026-01-01T00:00:03.000Z",
+          customType: "agy-native-event",
+          data: {
+            callId: "cb4",
+            name: "write_to_file",
+            status: "completed",
+            path: "C:\\Users\\u\\.gemini\\antigravity-cli\\brain\\conv-1\\plan.md",
+          },
+        },
+        {
+          type: "custom",
+          id: "b5",
+          parentId: "b4",
+          timestamp: "2026-01-01T00:00:04.000Z",
+          customType: "agy-native-event",
+          data: {
+            callId: "cb5",
+            name: "view_file",
+            status: "completed",
+            path: "/tmp/staged/antigravity-acp/brain/conv-2/notes.md",
+          },
+        },
+        {
+          type: "custom",
+          id: "b6",
+          parentId: "b5",
+          timestamp: "2026-01-01T00:00:05.000Z",
+          customType: "agy-native-event",
+          data: {
+            callId: "cb6",
+            name: "view_file",
+            status: "completed",
+            path: "/home/user/.gemini/antigravity-acp/.system_generated/steps/4/content.md",
+          },
+        },
+      ];
+
+      const events = normalizeEntries(entries);
+      expect(events).toEqual([
+        expect.objectContaining({
+          kind: "toolCall",
+          entryId: "b1",
+          toolCallId: "cb1",
+          name: "read",
+          args: { path: "/repo/src/brain/model.ts" },
+        }),
+        expect.objectContaining({
+          kind: "toolResult",
+          entryId: "b1",
+          toolCallId: "cb1",
+          toolName: "read",
+          isError: false,
+        }),
+        expect.objectContaining({
+          kind: "toolCall",
+          entryId: "b2",
+          toolCallId: "cb2",
+          name: "edit",
+          args: { path: "/repo/packages/brain/index.ts" },
+        }),
+        expect.objectContaining({
+          kind: "toolResult",
+          entryId: "b2",
+          toolCallId: "cb2",
+          toolName: "edit",
+          isError: false,
+        }),
+      ]);
+    });
   });
 });

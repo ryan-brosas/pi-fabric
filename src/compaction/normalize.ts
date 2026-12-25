@@ -261,9 +261,12 @@ const ACP_READ_TOOLS = new Set([
   "read",
 ]);
 
+const AGY_BRAIN_DIR_PATTERN = /(?:^|\/)(?:\.gemini\/)?antigravity(?:-(?:cli|acp|ide))?\/brain\//i;
+const AGY_SYSTEM_GENERATED_PATTERN = /(?:^|\/)\.system_generated\//i;
+
 const isInternalAgyArtifactPath = (filePath: string): boolean => {
   const normalized = filePath.replaceAll("\\", "/");
-  return normalized.includes("/brain/") || normalized.includes("/.system_generated/");
+  return AGY_BRAIN_DIR_PATTERN.test(normalized) || AGY_SYSTEM_GENERATED_PATTERN.test(normalized);
 };
 
 const MAX_READ_SYMBOL_SCAN_BYTES = 16 * 1024;
