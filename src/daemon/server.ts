@@ -576,6 +576,7 @@ interface ExternalAgentEntry {
   rootId: string;
   summary: DaemonConversationSummary;
   settled: boolean;
+  lastResult?: AgentRunResult;
 }
 
 const VALID_EXTERNAL_THINKING = new Set<FabricThinking>([
@@ -1382,6 +1383,7 @@ export class FabricDaemonServer {
   readonly #externalManagers = new Map<string, AgentManager>();
   readonly #headlessDecisionStores = new Map<string, DecisionStore>();
   readonly #externalAgents = new Map<string, ExternalAgentEntry>();
+  readonly #deletedExternalResults = new Map<string, Awaited<ReturnType<DaemonShardCoordinatorBridge["waitAgent"]>>>();
   readonly #factoryWatchers = new Map<string, FactoryEventWatcher>();
   #unsubscribeFactoryEvents: (() => void) | undefined;
   readonly #decisionSweeper: DaemonDecisionSweeper;
@@ -2375,6 +2377,7 @@ export class FabricDaemonServer {
 
   #markExternalAgentSettled(entry: ExternalAgentEntry, result?: AgentRunResult): void {
     if (result) {
+      entry.lastResult = result;
       entry.summary = {
         ...entry.summary,
         status: externalStatusToDaemonStatus(result.status),
@@ -2409,6 +2412,7 @@ export class FabricDaemonServer {
       ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
       mainAgentId: parentMeta.rootId ?? parentMeta.externalId,
       retention: fabricConfig.retention,
+      isolateBudgetLedger: true,
       onChildQuestion: (request) => this.#routeExternalChildQuestion(parentMeta, fabricConfig, request),
     });
     this.#externalManagers.set(key, manager);
@@ -2500,7 +2504,20 @@ export class FabricDaemonServer {
     return store;
   }
 
-  async #cleanupExternalAgentsForParent(parentId: string): Promise<void> {
+  #recordDeletedExternalResult(
+    id: string,
+    result: Awaited<ReturnType<DaemonShardCoordinatorBridge["waitAgent"]>>,
+  ): void {
+    this.#deletedExternalResults.delete(id);
+    this.#deletedExternalResults.set(id, result);
+    while (this.#deletedExternalResults.size > 256) {
+      const oldest = this.#deletedExternalResults.keys().next().value;
+      if (oldest === undefined) break;
+      this.#deletedExternalResults.delete(oldest);
+    }
+  }
+
+  async #cleanupExternalAgentsForParent(parentId: string, hadQuestionAborts: boolean): Promise<void> {
     const ownedEntries: Array<[string, ExternalAgentEntry]> = [];
     for (const [id, entry] of this.#externalAgents) {
       if (entry.parentId === parentId || id === parentId) {
@@ -2518,14 +2535,40 @@ export class FabricDaemonServer {
     }
     await Promise.allSettled(
       ownedEntries.map(async ([id, entry]) => {
+        let terminal: AgentRunResult | undefined = entry.lastResult;
         if (!entry.settled) {
-          try {
-            const stopped = await entry.manager.stop(id);
-            this.#markExternalAgentSettled(entry, stopped);
-          } catch {
-            this.#markExternalAgentSettled(entry);
+          if (hadQuestionAborts) {
+            try {
+              const waited = await entry.manager.wait(id, { timeoutMs: 2_000 });
+              if (!("timedOut" in waited && waited.timedOut)) {
+                terminal = waited as AgentRunResult;
+              }
+            } catch {
+              // Fall through to explicit stop below.
+            }
           }
+          if (!terminal) {
+            try {
+              terminal = await entry.manager.stop(id);
+            } catch {
+              // Fall through with summary snapshot.
+            }
+          }
+          this.#markExternalAgentSettled(entry, terminal);
         }
+        this.#recordDeletedExternalResult(id, {
+          status: terminal?.status ?? (entry.summary.status === "idle" ? "completed" : entry.summary.status),
+          text: terminal?.text ?? "",
+          ...(terminal?.value !== undefined ? { structured: terminal.value } : {}),
+          ...(terminal?.error !== undefined
+            ? { error: terminal.error }
+            : entry.summary.lastError !== undefined
+              ? { error: entry.summary.lastError }
+              : {}),
+          usage: terminal?.usage ?? entry.summary.usage,
+          ...(terminal?.pipeline !== undefined ? { pipeline: terminal.pipeline } : {}),
+          ...(terminal?.worktreeResult !== undefined ? { worktreeResult: terminal.worktreeResult } : {}),
+        });
       }),
     );
     await Promise.allSettled(ownedManagers.map((manager) => manager.close()));
@@ -2831,6 +2874,10 @@ export class FabricDaemonServer {
             ...(result.pipeline !== undefined ? { pipeline: result.pipeline } : {}),
             ...(result.worktreeResult !== undefined ? { worktreeResult: result.worktreeResult } : {}),
           };
+        }
+        const deletedExternal = this.#deletedExternalResults.get(id);
+        if (deletedExternal) {
+          return deletedExternal;
         }
         const res = await this.waitForSettlement(id, timeoutMs);
         return {
@@ -3955,6 +4002,7 @@ export class FabricDaemonServer {
     this.#pipelineAborts.get(summary.id)?.abort();
     this.#pipelineActive.delete(summary.id);
     this.#pipelineAborts.delete(summary.id);
+    const hadQuestionAborts = (this.#questionAborts.get(summary.id)?.size ?? 0) > 0;
     for (const controller of this.#questionAborts.get(summary.id) ?? []) controller.abort();
     const cancelPrompts = () => {
       for (const [promptId, entry] of [...this.#pendingUiPrompts]) {
@@ -3980,7 +4028,7 @@ export class FabricDaemonServer {
     this.#lastSettlement.delete(summary.id);
     this.#uiStateByConversation.delete(summary.id);
     this.#childActorHopByConv.delete(summary.id);
-    await this.#cleanupExternalAgentsForParent(summary.id);
+    await this.#cleanupExternalAgentsForParent(summary.id, hadQuestionAborts);
     for (const [key, approval] of [...this.#pendingApprovals]) {
       if (approval.conversationId === summary.id) this.#pendingApprovals.delete(key);
     }
@@ -6252,6 +6300,7 @@ export class FabricDaemonServer {
       this.#externalManagers.clear();
       this.#headlessDecisionStores.clear();
       this.#externalAgents.clear();
+      this.#deletedExternalResults.clear();
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));
       this.#shards.clear();
       this.#factoryStore.close();

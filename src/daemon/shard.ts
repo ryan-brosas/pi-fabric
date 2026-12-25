@@ -845,7 +845,7 @@ export class DaemonShard {
       },
     };
 
-    const SPAWN_REFUSAL_RE = /^(Nested agent depth limit exceeded|Nested agent concurrency limit reached|Root conversation budget exhausted|agents\.spawn requires|Scope grant |Invalid forwarded Fabric scope|A forwarded Fabric scope|scope must be|Narrowing requires a scoped session|A read-only agent cannot|Read-only agents cannot|maxTurns must be|The skills option is supported|Unknown skill)/;
+    const SPAWN_REFUSAL_RE = /^(?:Nested agent depth limit exceeded|Nested agent concurrency limit reached|Root conversation budget exhausted|agents\.spawn requires|A read-only agent cannot|Read-only agents cannot|maxTurns must be|The skills option is supported|Unknown skill|(?:Invalid |A |Each |Unknown )?(?:forwarded )?(?:Fabric )?[Ss]cope\b)/;
     const spawnAgentViaBridge = async (meta: DaemonConversationMeta, args: Record<string, unknown>) => {
       try {
         return await options.bridge.spawnAgent(meta, args);

@@ -677,6 +677,7 @@ describe("Shared sharded pi-durable daemon", () => {
       JSON.stringify({
         agents: {
           notifyOnComplete: false,
+          budgetUsd: 5,
           maxTurnsPerChild: 10,
           launchWrapper: [process.execPath, fakeWrapper],
         },
@@ -697,6 +698,20 @@ describe("Shared sharded pi-durable daemon", () => {
       if (last?.role === "toolResult") {
         return fauxAssistantMessage(`done:${lastMessageText(ctx.messages)}`);
       }
+      const promptText = lastMessageText(ctx.messages);
+      if (promptText.includes("sibling-unscoped")) {
+        const code = [
+          "let narrowErr = null;",
+          "try {",
+          "  await agents.run({ name: 'bad-narrow', runner: 'pi', scope: { grants: [{ resource: 'mesh:proj/**', actions: ['read'] }] }, task: 'NO_QUESTION' });",
+          "} catch (err) {",
+          "  narrowErr = err instanceof Error ? err.message : String(err);",
+          "}",
+          "const r = await agents.run({ name: 'sibling-ext', runner: 'pi', task: 'NO_QUESTION' });",
+          "return { status: r.status, text: r.text, narrowErr };",
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
       const code = [
         "let widenError = null;",
         "try {",
@@ -709,6 +724,17 @@ describe("Shared sharded pi-durable daemon", () => {
         "} catch (err) {",
         "  widenError = err instanceof Error ? err.message : String(err);",
         "}",
+        "let invalidResourceError = null;",
+        "try {",
+        "  await agents.run({",
+        "    name: 'invalid-res-ext',",
+        "    runner: 'pi',",
+        "    scope: { grants: [{ resource: 'not-a-valid-resource', actions: ['read'] }] },",
+        "    task: 'NO_QUESTION',",
+        "  });",
+        "} catch (err) {",
+        "  invalidResourceError = err instanceof Error ? err.message : String(err);",
+        "}",
         "const r = await agents.run({",
         "  name: 'narrow-ext',",
         "  runner: 'pi',",
@@ -720,7 +746,7 @@ describe("Shared sharded pi-durable daemon", () => {
         "  task: 'NO_QUESTION',",
         "});",
         "const listed = await agents.list();",
-        "return { status: r.status, text: r.text, widenError, listedCount: listed.length };",
+        "return { status: r.status, text: r.text, widenError, invalidResourceError, listedCount: listed.length };",
       ].join("\n");
       return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
     });
@@ -755,6 +781,13 @@ describe("Shared sharded pi-durable daemon", () => {
       recursive: true,
       scope: parentScope,
     });
+    const sibling = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    const prevBudgetEnv = process.env.PI_FABRIC_BUDGET_FILE;
     await client!.submit({ conversationId: parent.id, content: "run-scoped-external" });
     const settled = await client!.wait(parent.id, 25_000);
     expect(settled.status).toBe("done");
@@ -762,12 +795,16 @@ describe("Shared sharded pi-durable daemon", () => {
       status: string;
       text: string;
       widenError: string | null;
+      invalidResourceError: string | null;
       listedCount: number;
     };
     expect(parsed.status).toBe("completed");
     expect(parsed.text).toContain("scoped-ext-ok");
     expect(parsed.widenError).toContain("not covered by the parent scope");
+    expect(parsed.invalidResourceError).toContain("Invalid scope resource");
     expect(parsed.listedCount).toBe(1);
+    // Daemon external managers must isolate their budget ledgers and never pollute process.env.
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
     expect(fs.existsSync(marker)).toBe(true);
     const seen = JSON.parse(fs.readFileSync(marker, "utf8")) as {
       scope: { principal?: { id?: string }; grants?: Array<{ resource: string; actions: string[] }> } | null;
@@ -782,9 +819,25 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(seen.systemPrompt).toContain("base-prompt");
     expect(seen.systemPrompt).toContain("extra-guidance");
 
-    // Deleting the parent must clean up owned external agents and managers (status drops back to 0 active/tracked).
+    // Deleting parent A must clean up parent A's external agents/manager without breaking sibling B.
     const deleted = await client!.deleteConversation(parent.id);
     expect(deleted.deleted).toBe(true);
+    expect(process.env.PI_FABRIC_BUDGET_FILE).toBe(prevBudgetEnv);
+
+    await client!.submit({ conversationId: sibling.id, content: "sibling-unscoped" });
+    const sibSettled = await client!.wait(sibling.id, 25_000);
+    expect(sibSettled.status).toBe("done");
+    const sibParsed = JSON.parse((sibSettled.text ?? "").replace(/^done:/, "")) as {
+      status: string;
+      text: string;
+      narrowErr: string | null;
+    };
+    expect(sibParsed.status).toBe("completed");
+    expect(sibParsed.text).toContain("scoped-ext-ok");
+    expect(sibParsed.narrowErr).toContain("scope narrowing requires a scoped parent session");
+
+    const deletedSib = await client!.deleteConversation(sibling.id);
+    expect(deletedSib.deleted).toBe(true);
     const postStatus = await server.status();
     expect(postStatus.activeConversations).toBe(0);
     expect(postStatus.totalConversations).toBe(0);
