@@ -8,6 +8,7 @@ import { setImmediate as yieldToHost } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { encodeCwdDir } from "../src/memory/discovery.js";
+import { closePooledMemoryFtsIndexes } from "../src/memory/sqlite-fts.js";
 import { createMemorySourceRegistry } from "../src/memory/portable.js";
 import { MemoryProvider, type MemoryProviderContext } from "../src/providers/memory-provider.js";
 import type { FabricInvocationContext } from "../src/protocol.js";
@@ -58,8 +59,76 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await Promise.all(providers.splice(0).map(provider => provider.close()));
+  closePooledMemoryFtsIndexes();
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+for (const mode of ["inline", "worker"]) {
+  describe.skipIf(mode === "worker" && !hasDistWorker)(`${mode} FTS ranking`, () => {
+    const open = (fts: boolean) => {
+      const config = { ...context.config, fts };
+      return mode === "worker" ? makeProvider({ config }) : new MemoryProvider({ ...context, config });
+    };
+
+    it("delivers the fused entry and expands that identity", async () => {
+      const file = seed("rank", ["nectar " + "other ".repeat(32), "nectar", "nectar other", "nectar other other"]);
+      const args = { scope: `session:${file}`, query: "nectar", queryMode: "phrase", pageSize: 2 };
+      const lexical = await open(false).invoke("recall", args, invocation()) as Page;
+      expect(lexical.hits[0]?.entryId).toBe("rank-0");
+      const provider = open(true);
+      const page = await provider.invoke("recall", args, invocation()) as Page;
+      expect(page.hits.map(hit => hit.entryId)).toEqual(["rank-1", "rank-0"]);
+      expect(page.hits[0]).toMatchObject({ score: expect.closeTo(1 / 62 + 1 / 61, 7) });
+      const expanded = await provider.invoke("expand", page.hits[0]!.follow.args, invocation());
+      expect(expanded).toMatchObject({ entries: [{ entryId: "rank-1", text: "nectar" }] });
+    });
+
+    it("rebuilds a continuation after another session changes the sidecar statistics", async () => {
+      const file = seed("scope", ["nectar nectar " + "filler ".repeat(8), "nectar", "nectar filler"]);
+      const other = seed("other", ["filler ".repeat(1000)]);
+      const provider = open(true);
+      const query = { scope: `session:${file}`, query: "nectar", queryMode: "phrase", pageSize: 1 };
+      const first = await provider.invoke("recall", query, invocation()) as Page;
+      expect(first.hits[0]?.entryId).toBe("scope-1");
+      const next = first.next!.args;
+      const cached = await provider.invoke("recall", next, invocation()) as Page;
+      const unrelated = await provider.invoke("recall", {
+        scope: `session:${other}`, query: "filler", queryMode: "phrase",
+      }, invocation()) as Page;
+      expect(unrelated.hits[0]?.entryId).toBe("other-0");
+      const rebuilt = await open(true).invoke("recall", next, invocation()) as Page;
+      expect(rebuilt.hits.map(hit => hit.entryId)).toEqual(cached.hits.map(hit => hit.entryId));
+      expect(rebuilt.hits[0]?.entryId).not.toBe(first.hits[0]?.entryId);
+    });
+
+    it("keeps the same order across page sizes, continuation hits and reconstruction", async () => {
+      const file = seed("pages", Array.from({ length: 100 }, (_, i) =>
+        i === 0 ? "nectar other" : i <= 50 ? "nectar" : "nectar other other"));
+      const args = { scope: `session:${file}`, query: "nectar", queryMode: "phrase" };
+      let expected: string[] | undefined;
+      for (const pageSize of [1, 10, 50]) {
+        const provider = open(true);
+        const ids: string[] = [];
+        let page = await provider.invoke("recall", { ...args, pageSize }, invocation()) as Page;
+        while (true) {
+          ids.push(...page.hits.map(hit => hit.entryId));
+          expect(ids.length).toBeLessThanOrEqual(100);
+          if (!page.next) break;
+          const next = page.next.args;
+          page = await provider.invoke("recall", next, invocation()) as Page;
+          if (ids.length === 30 || (pageSize === 50 && ids.length === 50)) {
+            const rebuilt = await open(true).invoke("recall", next, invocation()) as Page;
+            expect(rebuilt.hits.map(hit => hit.entryId)).toEqual(page.hits.map(hit => hit.entryId));
+          }
+        }
+        expect(new Set(ids)).toEqual(new Set(Array.from({ length: 100 }, (_, i) => `pages-${i}`)));
+        expect(ids).toHaveLength(100);
+        expected ??= ids;
+        expect(ids).toEqual(expected);
+      }
+    }, 30_000);
+  });
+}
 
 describe.skipIf(!hasDistWorker)("compiled file memory worker", () => {
   it("keeps the host event loop available during thirteen cold-session recalls", async () => {

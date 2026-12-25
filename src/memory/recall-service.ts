@@ -1,6 +1,7 @@
 import type { FabricInvocationContext } from "../protocol.js";
 import {
   presentRecall,
+  rerankRecallEntries,
   RECALL_DEFAULT_PAGE_SIZE,
   RECALL_DEFAULT_SNIPPET_CHARS,
   RECALL_MAX_PAGE_SIZE,
@@ -312,7 +313,7 @@ export async function processMemoryRecall(
       timeoutMs: context.config.regexTimeoutMs ?? DEFAULT_REGEX_TIMEOUT_MS,
     },
   };
-  let result = await searchMemoryIndex(index.shards, index.digests, searchQuery);
+  const result = await searchMemoryIndex(index.shards, index.digests, searchQuery);
   if (
     context.config.fts === true &&
     !sourceId &&
@@ -324,80 +325,23 @@ export async function processMemoryRecall(
     const ftsModule = await import("./sqlite-fts.js");
     const fts = await ftsModule.acquirePooledMemoryFtsIndex(options.indexDir);
     if (fts) {
-      fts.syncShards(index.shards);
-      const ftsHits = fts.search(
-        query,
-        Math.max(50, (offset ?? 0) + pageSize * 3),
-        queryMode === "phrase" ? "all" : queryMatch,
-        {
-          ...(role !== undefined ? { role } : {}),
-          ...(tool !== undefined ? { tool } : {}),
-          ...(ref !== undefined ? { ref } : {}),
-          sessionFiles: index.shards.map((shard) => shard.sessionFile),
-        },
-      );
-      if (ftsHits.length > 0) {
-        const segmentKey = (seg: (typeof result.segments)[number]): string =>
-          `${seg.sessionFile}\0${seg.entryRange.first}..${seg.entryRange.last}`;
-        const byFile = new Map<string, Array<(typeof result.segments)[number]>>();
-        for (const segment of result.segments) {
-          const list = byFile.get(segment.sessionFile) ?? [];
-          list.push(segment);
-          byFile.set(segment.sessionFile, list);
-        }
-        const bm25List = result.segments.map((segment) => ({
-          key: segmentKey(segment),
-          item: segment,
+      rerankRecallEntries(result, (entries) => {
+        // Scope the fixed FTS window to exact lexical matches, including structural and lineage filters.
+        const hits = fts.search(query, 500, queryMode === "phrase" ? "all" : queryMatch, {
+          corpus: index.shards,
+          entries: entries.map(({ item }) => [item.entry.sessionFile, item.entry.index]),
+        });
+        if (!hits.length) return entries;
+        const key = (file: string, index: number) => `${file}\0${index}`;
+        const lexical = entries.map(candidate => ({
+          key: key(candidate.item.entry.sessionFile, candidate.item.entry.index), item: candidate,
         }));
-        const ftsList: Array<{ key: string; item: (typeof result.segments)[number] }> = [];
-        for (const hit of ftsHits) {
-          const candidates = byFile.get(hit.sessionFile);
-          if (!candidates) continue;
-          const matched = candidates.find(
-            (segment) =>
-              hit.entryIndex >= segment.entryRange.first &&
-              hit.entryIndex <= segment.entryRange.last,
-          );
-          if (matched) ftsList.push({ key: segmentKey(matched), item: matched });
-        }
-        if (ftsList.length > 0) {
-          const fused = ftsModule.fuseRrfRankings([bm25List, ftsList]);
-          const fusedScore = new Map(fused.map((entry) => [entry.key, entry.score]));
-          const maxFusedScore = fused[0]?.score || 1;
-          const reScoredSegments = fused.map((entry) => ({
-            ...entry.item,
-            score: Number((entry.item.score + (entry.score / maxFusedScore) * 10).toFixed(6)),
-          }));
-          const reScoredByKey = new Map(
-            reScoredSegments.map((segment) => [segmentKey(segment), segment]),
-          );
-          const fusedItems = [
-            ...reScoredSegments.map((segment) => ({ kind: "entry" as const, segment })),
-            ...result.digestHits.map((digest) => ({ kind: "digest" as const, digest })),
-          ].sort((left, right) => {
-            const leftFused = left.kind === "entry"
-              ? fusedScore.get(segmentKey(left.segment)) ?? 0
-              : 0;
-            const rightFused = right.kind === "entry"
-              ? fusedScore.get(segmentKey(right.segment)) ?? 0
-              : 0;
-            if (left.kind === "entry" && right.kind === "entry" && rightFused !== leftFused) {
-              return rightFused - leftFused;
-            }
-            const leftScore = left.kind === "entry" ? left.segment.score : left.digest.score;
-            const rightScore = right.kind === "entry" ? right.segment.score : right.digest.score;
-            return rightScore - leftScore;
-          });
-          result = {
-            ...result,
-            segments: fusedItems
-              .filter((item): item is { kind: "entry"; segment: (typeof result.segments)[number] } =>
-                item.kind === "entry")
-              .map((item) => reScoredByKey.get(segmentKey(item.segment)) ?? item.segment),
-            items: fusedItems,
-          };
-        }
-      }
+        const byKey = new Map(lexical.map(entry => [entry.key, entry]));
+        const ranked = hits.flatMap(hit => byKey.get(key(hit.sessionFile, hit.entryIndex)) ?? []);
+        return ftsModule.fuseRrfRankings([lexical, ranked]).map(({ item, score }) => ({
+          ...item, item: { ...item.item, score },
+        }));
+      });
     }
   }
   const coverage = {
