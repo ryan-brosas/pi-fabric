@@ -650,6 +650,8 @@ function buildExternalAgentRequest(
     ...(typeof request.maxTurns === "number" && Number.isFinite(request.maxTurns) ? { maxTurns: request.maxTurns } : {}),
     ...(typeof request.timeoutMs === "number" && Number.isFinite(request.timeoutMs) ? { timeoutMs: request.timeoutMs } : {}),
     ...(typeof request.recursive === "boolean" ? { recursive: request.recursive } : {}),
+    ...(typeof request.extensions === "boolean" ? { extensions: request.extensions } : {}),
+    ...(request.holdQuestions === true ? { holdQuestions: true as const } : {}),
     ...(typeof request.worktree === "boolean" ? { worktree: request.worktree } : {}),
     ...(typeof request.branch === "string" && request.branch.trim() ? { branch: request.branch } : {}),
     ...(typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()
@@ -2576,6 +2578,20 @@ export class FabricDaemonServer {
         if (effectiveReadOnly && typeof request.worktreeSetup === "string" && request.worktreeSetup.trim()) {
           throw new Error("Read-only agents cannot run worktreeSetup");
         }
+        let effectiveTask = task;
+        if (request.seed === "context-pack") {
+          try {
+            const { shard: parentShard } = await this.#shardForConversation(parentMeta.externalId);
+            const entriesRes = await parentShard.entries({
+              conversationId: parentMeta.externalId,
+              limit: 40,
+              order: "descending",
+            });
+            effectiveTask = contextPackFromDaemonEntries([...entriesRes.items].reverse(), task);
+          } catch {
+            // Best-effort context pack: fall back to the original task.
+          }
+        }
         const routeThroughAgentManager =
           (requestedRunner !== undefined && requestedRunner !== "pi-durable") ||
           (hasLaunchWrapper && !this.#options.models);
@@ -2586,7 +2602,7 @@ export class FabricDaemonServer {
             requestedCwd,
             fabricConfig,
             request,
-            task,
+            effectiveTask,
             requestedRunner,
             externalPolicy,
           );
@@ -2628,21 +2644,6 @@ export class FabricDaemonServer {
               await this.#worktrees.cleanup(childId, true).catch(() => undefined);
               throw error;
             }
-          }
-        }
-
-        let effectiveTask = task;
-        if (request.seed === "context-pack") {
-          try {
-            const { shard: parentShard } = await this.#shardForConversation(parentMeta.externalId);
-            const entriesRes = await parentShard.entries({
-              conversationId: parentMeta.externalId,
-              limit: 40,
-              order: "descending",
-            });
-            effectiveTask = contextPackFromDaemonEntries([...entriesRes.items].reverse(), task);
-          } catch {
-            // Best-effort context pack: fall back to the original task.
           }
         }
 
@@ -3884,6 +3885,12 @@ export class FabricDaemonServer {
     this.#pipelineActive.delete(summary.id);
     this.#pipelineAborts.delete(summary.id);
     for (const controller of this.#questionAborts.get(summary.id) ?? []) controller.abort();
+    const cancelPrompts = () => {
+      for (const [promptId, entry] of [...this.#pendingUiPrompts]) {
+        if (entry.conversationId === summary.id) this.#cancelUiPrompt(promptId);
+      }
+    };
+    cancelPrompts();
     this.#wakeAllTurnWaiters(summary.id, {
       conversationId: summary.id,
       submissionId: 0,
@@ -3892,19 +3899,18 @@ export class FabricDaemonServer {
       error: "Conversation deleted",
     });
     const shard = await this.#ensureShard(summary.shardId);
-    const res = await shard.deleteConversation(summary.id);
+    let res: { deleted: boolean };
+    try {
+      res = await shard.deleteConversation(summary.id);
+    } finally {
+      cancelPrompts();
+    }
     this.#indexDb.remove(summary.id);
     this.#lastSettlement.delete(summary.id);
     this.#uiStateByConversation.delete(summary.id);
     this.#childActorHopByConv.delete(summary.id);
     for (const [key, approval] of [...this.#pendingApprovals]) {
       if (approval.conversationId === summary.id) this.#pendingApprovals.delete(key);
-    }
-    for (const [requestId, entry] of [...this.#pendingUiPrompts]) {
-      if (entry.conversationId !== summary.id) continue;
-      if (entry.timer) clearTimeout(entry.timer);
-      this.#pendingUiPrompts.delete(requestId);
-      entry.resolve({ cancelled: true });
     }
     const waiters = this.#waiters.get(summary.id);
     if (waiters) {

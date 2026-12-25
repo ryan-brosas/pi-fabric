@@ -1217,6 +1217,8 @@ export async function createPiExtensionBridge(
   // 4. Per-conversation scoped extension state (LRU-bounded, isolated closures, durable appendEntry).
   const convStates = new Map<ConversationId, ConversationBridgeState>();
   const pendingStates = new Map<ConversationId, Promise<ConversationBridgeState>>();
+  let closed = false;
+  const closeController = new AbortController();
 
   const emitUiPromptEventToState = async (
     state: ConversationBridgeState,
@@ -1615,6 +1617,7 @@ export async function createPiExtensionBridge(
     const state = convStates.get(conversationId);
     if (!state) return;
     convStates.delete(conversationId);
+    state.abortController.abort();
     state.decisionFeedStop?.();
     const ctx = makeExtensionContext(state, undefined);
     for (const inst of state.instances) {
@@ -1626,7 +1629,6 @@ export async function createPiExtensionBridge(
         }
       }
     }
-    state.abortController.abort();
     state.eventBus.clear();
     state.questionRenderers.clear();
   };
@@ -2996,13 +2998,22 @@ export async function createPiExtensionBridge(
       await persistDirtyEntries(state, undefined, context);
     },
     routeChildQuestion: async (conversationId, meta, request, routeOptions, context) => {
+      if (closed || request.signal.aborted) return { cancelled: true };
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      if (closed || request.signal.aborted || state.abortController.signal.aborted) {
+        return { cancelled: true };
+      }
       const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
       const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
       // Pi's editor API has no dialog signal. Retire its prompt even when a timeout
       // or an external decision finishes the question before the editor returns.
       const lifetime = new AbortController();
-      const signal = AbortSignal.any([request.signal, state.abortController.signal, lifetime.signal]);
+      const signal = AbortSignal.any([
+        request.signal,
+        state.abortController.signal,
+        closeController.signal,
+        lifetime.signal,
+      ]);
       try {
         return await routeChildQuestion({ ...request, signal }, {
           context: makeExtensionContext(state, meta, signal),
@@ -3015,8 +3026,13 @@ export async function createPiExtensionBridge(
     },
     evictConversation,
     close: async () => {
-      for (const id of [...convStates.keys()]) {
-        await evictConversation(id);
+      closed = true;
+      closeController.abort();
+      while (convStates.size > 0 || pendingStates.size > 0) {
+        const ids = new Set<ConversationId>([...convStates.keys(), ...pendingStates.keys()]);
+        for (const id of ids) {
+          await evictConversation(id);
+        }
       }
       for (const bus of probeBuses) bus.clear();
     },

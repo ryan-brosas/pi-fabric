@@ -17,6 +17,7 @@ import {
   FabricDaemonServer,
   shouldUseSharedDaemon,
 } from "../src/daemon.js";
+import { createPiExtensionBridge } from "../src/daemon/pi-extension-bridge.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { MeshStore } from "../src/mesh/store.js";
 import {
@@ -1610,5 +1611,119 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
       expect(initCount).toBe(1);
       expect(shutdownCount).toBe(1);
     });
+  });
+
+  it("aborts in-flight routeChildQuestion before session_shutdown on evictConversation and cancels pending state creation on close", async () => {
+    const workDir = makeTempDir("pf-bridge-evict-");
+    let questionPromise: Promise<unknown> | undefined;
+    let promptSeen!: () => void;
+    const onPrompt = new Promise<void>((resolve) => { promptSeen = resolve; });
+    let promptAborted = false;
+    const models = createModels();
+
+    const bridge = await createPiExtensionBridge({
+      agentDir: path.join(workDir, "agent"),
+      defaultCwd: workDir,
+      models,
+      builtInTools: new Map(),
+      discoverFromSettings: false,
+      hasInteractiveUi: () => true,
+      piExtensionFactories: [{
+        name: "shutdown-waiter",
+        factory: (pi: any) => {
+          pi.on("session_shutdown", async () => {
+            // Would deadlock if evictConversation ran session_shutdown before aborting active questions.
+            await questionPromise;
+          });
+        },
+      }],
+      onUiPrompt: (_convId, prompt) => {
+        promptSeen();
+        return new Promise((resolve) => {
+          const finish = () => {
+            promptAborted = true;
+            resolve({ cancelled: true });
+          };
+          if (prompt.signal?.aborted) finish();
+          else prompt.signal?.addEventListener("abort", finish, { once: true });
+        });
+      },
+    });
+    cleanups.push(() => bridge.close());
+
+    const convId = "conv-evict" as any;
+    const meta: any = {
+      externalId: "conv-evict",
+      cwd: workDir,
+      projectRoot: workDir,
+      kind: "session",
+      createdAt: Date.now(),
+    };
+    const fakeCtx = {} as any;
+    questionPromise = bridge.routeChildQuestion(
+      convId,
+      meta,
+      {
+        runId: "child-evict",
+        name: "worker",
+        question: { method: "select", title: "Pick", options: ["A", "B"] },
+        signal: new AbortController().signal,
+        onDecision: () => {},
+      },
+      { questionRenderers: false },
+      fakeCtx,
+    );
+
+    await onPrompt;
+    await bridge.evictConversation(convId);
+    expect(await questionPromise).toEqual({ cancelled: true });
+    expect(promptAborted).toBe(true);
+
+    // Prove close() drains pending state creation and cancels a racing routeChildQuestion before any UI prompt fires.
+    let releaseSnapshot!: () => void;
+    let snapshotStarted!: () => void;
+    const onSnapshotStart = new Promise<void>((resolve) => { snapshotStarted = resolve; });
+    const snapshotGate = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+    let promptsAfterClose = 0;
+
+    const bridge2 = await createPiExtensionBridge({
+      agentDir: path.join(workDir, "agent"),
+      defaultCwd: workDir,
+      models,
+      builtInTools: new Map(),
+      discoverFromSettings: false,
+      hasInteractiveUi: () => true,
+      piExtensionFactories: [{ name: "noop", factory: () => {} }],
+      snapshotEntriesDoc: async () => {
+        snapshotStarted();
+        await snapshotGate;
+        return undefined;
+      },
+      onUiPrompt: () => {
+        promptsAfterClose += 1;
+        return Promise.resolve({ cancelled: true });
+      },
+    });
+
+    const racingQuestion = bridge2.routeChildQuestion(
+      "conv-race" as any,
+      { ...meta, externalId: "conv-race" },
+      {
+        runId: "child-race",
+        name: "worker",
+        question: { method: "select", title: "Pick", options: ["A", "B"] },
+        signal: new AbortController().signal,
+        onDecision: () => {},
+      },
+      { questionRenderers: false },
+      fakeCtx,
+    );
+
+    await onSnapshotStart;
+    const closePromise = bridge2.close();
+    releaseSnapshot();
+    const [raceResult] = await Promise.all([racingQuestion, closePromise]);
+    expect(raceResult).toEqual({ cancelled: true });
+    expect(promptsAfterClose).toBe(0);
   });
 });
