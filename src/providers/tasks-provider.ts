@@ -1,11 +1,10 @@
 import type { FabricActionDescriptor, FabricInvocationContext, FabricProvider, FabricProviderListRequest } from "../protocol.js";
 import { SHELL_READ_MAX_BYTES, type FabricShellJobStore } from "../core/shell-jobs.js";
+import { MAX_OBSERVATION_MS } from "../core/shell-limits.js";
 import { validationMessage } from "../core/action-arguments.js";
 import { observationAction, observeExisting, type ObservationSource } from "../core/observation-actions.js";
 
 const idSchema = { type: "object", properties: { id: { type: "string", minLength: 1 } }, required: ["id"], additionalProperties: false };
-/** Longest single wait or watch. Agents often ask for more; cap and say so instead of failing the program. */
-const MAX_OBSERVATION_MS = 300000;
 const waitSchema = { ...idSchema, properties: { ...idSchema.properties,
   timeoutMs: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Observation ceiling in milliseconds, not a delay or process deadline. Values above 300000 wait 300000 and return timeoutCappedTo; call again to keep waiting. Timeout never cancels the task." },
 } };

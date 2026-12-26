@@ -63,6 +63,53 @@ return {"taskId": task_id, "tasks": items, "stopped": stopped}`;
 });
 
 describe("tasks.wait through the sandbox", () => {
+  it.each([
+    { provider: "antigravity", limit: "default", delivered: true },
+    { provider: "other", limit: "default", delivered: false },
+    { provider: "antigravity", limit: "short", delivered: false },
+    { provider: "antigravity", limit: "hard", delivered: false },
+    { provider: "antigravity", limit: "maximum", delivered: false },
+    { provider: "antigravity", limit: "configured", delivered: false },
+  ])("bridge wait: $provider with $limit deadline", async ({ provider, limit, delivered }) => {
+    const jobs = new FabricShellJobStore();
+    const registry = new ActionRegistry();
+    registry.register(new TasksProvider(jobs));
+    const config = normalizeFabricConfig({ approvals: { read: "allow" }, executor: {
+      timeoutMs: 1000, maxTimeoutMs: limit === "maximum" ? 1000 : 900000,
+      hostCallTimeouts: limit === "configured" ? { "tasks.wait": 1000 } : {},
+    } });
+    const service = new FabricExecutionService(registry, config);
+    const context = { cwd: process.cwd(), model: { provider }, sessionManager: { getSessionId: () => "guest-test" } } as unknown as ExtensionContext;
+    const job = jobs.begin("bash", "work");
+    job.spill();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waitFor = jobs.waitFor.bind(jobs);
+    const wait = vi.spyOn(jobs, "waitFor").mockImplementationOnce((id, options) => {
+      const pending = waitFor(id, options);
+      job.recordMonitorEvent({ lines: ["progress"], omitted: 0 }, true);
+      timer = setTimeout(() => void job.finish(7), 1500);
+      return pending;
+    });
+    try {
+      const waitMs = limit === "short" ? 50 : 3000;
+      const code = `const receipt = await tools.call({ref: "tasks.wait", args: {id: ${JSON.stringify(job.id)}, timeoutMs: ${waitMs}}});
+        ${limit === "short" ? "await new Promise(resolve => setTimeout(resolve, 1300));" : ""}
+        return receipt;`;
+      const result = await service.execute({ code, context, signal: undefined, parentToolCallId: "bridge-wait", onPartial() {},
+        ...(limit === "hard" ? { hardTimeoutMs: 1000 } : {}),
+      });
+      expect(wait).toHaveBeenCalledTimes(1);
+      if (delivered) {
+        expect(result.success, result.error).toBe(true);
+        expect(result.value).toMatchObject({ timedOut: false, task: { status: "failed", exitCode: 7 }, output: expect.stringContaining("progress") });
+      } else {
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/timed out/);
+        expect(job.abort.signal.aborted).toBe(false);
+      }
+    } finally { clearTimeout(timer); await registry.close(); await jobs.close(); }
+  }, 15000);
+
   it("accepts a timeout above the 300000 cap and reports the cap instead of failing the program", async () => {
     const jobs = new FabricShellJobStore(); const registry = new ActionRegistry();
     registry.register(new PiToolsProvider(process.cwd(), undefined, undefined, { shellJobs: jobs, powerShellToolDefinitionFactory: undefined }));

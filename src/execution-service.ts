@@ -24,6 +24,7 @@ import {
   type FabricAssessmentTraceV1,
 } from "./audit/assessment.js";
 import type { CapturedToolCatalog } from "./capture/catalog.js";
+import { bridgeWaitFloorMs } from "./core/shell-limits.js";
 import { isPiShellRef, PI_CORE_TOOL_NAME_SET } from "./core/pi-tools.js";
 import { piBashExitMetadata } from "./core/pi-bash-error.js";
 import { normalizePiArguments } from "./core/pi-arguments.js";
@@ -1128,8 +1129,15 @@ export class FabricExecutionService {
         }
       }
       // Exact-ref configured floors raise the enclosing deadline for known
-      // long-running host calls without any tool-side timeout argument.
-      const refFloor = this.config.executor.hostCallTimeouts[targetRef];
+      // long-running host calls without any tool-side timeout argument. The
+      // Antigravity bridge can park a tool call beyond Fabric's ordinary
+      // deadline, so a long observation raises the deadline to cover the
+      // request plus receipt return; a short poll does not renew the budget.
+      const refFloor =
+        this.config.executor.hostCallTimeouts[targetRef] ??
+        (targetRef === "tasks.wait" && options.context.model?.provider === "antigravity"
+          ? bridgeWaitFloorMs(targetArgs.timeoutMs, effectiveTimeoutMs)
+          : undefined);
       if (refFloor !== undefined) {
         return Math.max(
           this.config.executor.timeoutMs,
