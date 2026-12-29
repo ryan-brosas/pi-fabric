@@ -1,0 +1,510 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { DaemonIndexDb } from "../src/daemon/index-db.js";
+import { MeshStore } from "../src/mesh/store.js";
+import { storageTransition } from "../src/verified/generated/storage.js";
+
+const REVISION_MAX = Number.MAX_SAFE_INTEGER;
+const PLANS = ["Conflict", "Exhausted", "Unchanged", "PutNext", "DeleteNext"] as const;
+const BLOOD_DIR = path.resolve(import.meta.dirname, "..", "blood");
+
+let storeBin = "";
+let buildDir = "";
+const cleanupDirs: string[] = [];
+
+function resolveBloodBinary(): string {
+  const candidates = [
+    process.env.BLOOD_BIN,
+    path.join(os.homedir(), ".blood", "bin", "blood"),
+    "blood",
+  ].filter((value): value is string => Boolean(value && value.length > 0));
+  for (const candidate of candidates) {
+    if (candidate === "blood") return candidate;
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return "blood";
+}
+
+function tempDir(prefix = "pf-blood-store-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  cleanupDirs.push(dir);
+  return dir;
+}
+
+function runStore(args: string[], input?: string): string {
+  return execFileSync(storeBin, args, {
+    encoding: "utf8",
+    ...(input !== undefined ? { input } : {}),
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+beforeAll(() => {
+  expect(process.platform).not.toBe("win32");
+  if (process.env.BLOOD_STORE_TEST_BIN) {
+    storeBin = process.env.BLOOD_STORE_TEST_BIN;
+  } else {
+    buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-blood-store-bin-"));
+    storeBin = path.join(buildDir, "fabric_store");
+    const bloodBin = resolveBloodBinary();
+    execFileSync(bloodBin, ["build", "fabric_store", "--release", "--opt", "1", "-o", storeBin], {
+      cwd: BLOOD_DIR,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  }
+  fs.accessSync(storeBin, fs.constants.X_OK);
+}, 60_000);
+
+afterEach(() => {
+  for (const dir of cleanupDirs.splice(0).reverse()) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+afterAll(() => {
+  if (buildDir) {
+    fs.rmSync(buildDir, { recursive: true, force: true });
+  }
+});
+
+describe("blood/fabric_store live differential and bidirectional store interop", () => {
+  it("matches compiled gdp-wired storageTransition bit-for-bit across 1,012 boundary and seeded cases", () => {
+    interface CaseInput {
+      key: number;
+      any: number;
+      expected: number;
+      put: number;
+      value: number;
+      identity: number;
+      present: number;
+      version: number;
+      highWater: number;
+    }
+
+    const cases: CaseInput[] = [];
+    const revs = [0, 1, 2, REVISION_MAX - 1, REVISION_MAX];
+    const validPairs: Array<[number, number]> = [];
+    for (const version of revs) {
+      for (const highWater of revs) {
+        if (version <= highWater) validPairs.push([version, highWater]);
+      }
+    }
+
+    let caseId = 1;
+    // 512 systematic boundary cases across flags, revision boundaries, and expected match/mismatch.
+    for (const any of [0, 1]) {
+      for (const put of [0, 1]) {
+        for (const present of [0, 1]) {
+          for (const [version, highWater] of validPairs) {
+            const expectedChoices = [
+              version,
+              version > 0 ? version - 1 : 1,
+              highWater,
+              REVISION_MAX,
+              0,
+            ];
+            for (const expected of expectedChoices) {
+              if (cases.length >= 512) break;
+              cases.push({
+                key: caseId,
+                any,
+                expected,
+                put,
+                value: 1000 + caseId,
+                identity: 2000 + caseId,
+                present,
+                version,
+                highWater,
+              });
+              caseId += 1;
+            }
+            if (cases.length >= 512) break;
+          }
+          if (cases.length >= 512) break;
+        }
+        if (cases.length >= 512) break;
+      }
+      if (cases.length >= 512) break;
+    }
+    expect(cases.length).toBe(512);
+
+    // 500 deterministic seeded PRNG cases covering full safe-integer range.
+    let rng = 0x9e3779b97f4a7c15n;
+    const nextBig = (): bigint => {
+      rng ^= rng << 13n;
+      rng &= (1n << 64n) - 1n;
+      rng ^= rng >> 7n;
+      rng ^= rng << 17n;
+      rng &= (1n << 64n) - 1n;
+      return rng;
+    };
+    const nextSafe = (): number => Number(nextBig() & BigInt(REVISION_MAX));
+
+    for (let i = 0; i < 500; i += 1) {
+      const a = nextSafe();
+      const b = nextSafe();
+      const version = Math.min(a, b);
+      const highWater = Math.max(a, b);
+      const any = Number(nextBig() & 1n);
+      const put = Number(nextBig() & 1n);
+      const present = Number(nextBig() & 1n);
+      const expectedMode = Number(nextBig() % 4n);
+      const expected =
+        expectedMode === 0
+          ? version
+          : expectedMode === 1
+            ? highWater
+            : expectedMode === 2
+              ? 0
+              : nextSafe();
+      cases.push({
+        key: 1 + (nextSafe() % 100_000),
+        any,
+        expected,
+        put,
+        value: 1 + (nextSafe() % 100_000),
+        identity: 1 + (nextSafe() % 100_000),
+        present,
+        version,
+        highWater,
+      });
+    }
+    expect(cases.length).toBe(1012);
+
+    const stdin =
+      cases
+        .map((c) =>
+          [
+            c.key,
+            c.any,
+            c.expected,
+            c.put,
+            c.value,
+            c.identity,
+            c.present,
+            c.version,
+            c.highWater,
+          ].join("\t"),
+        )
+        .join("\n") + "\n";
+
+    const stdout = runStore(["transition"], stdin).trimEnd();
+    const lines = stdout.length === 0 ? [] : stdout.split("\n");
+    expect(lines.length).toBe(cases.length);
+
+    let discrepancies = 0;
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i]!;
+      const expectedOut = storageTransition.step({}, storageTransition.init({}), c).scalars;
+      const expectedLine = [
+        PLANS[expectedOut["out.plan"]!],
+        expectedOut["out.key"],
+        expectedOut["out.value"],
+        expectedOut["out.identity"],
+        expectedOut["out.version"],
+        expectedOut["out.highWater"],
+      ].join("\t");
+      if (lines[i] !== expectedLine) {
+        discrepancies += 1;
+        expect(lines[i], `mismatch on case ${i}: ${JSON.stringify(c)}`).toBe(expectedLine);
+      }
+    }
+    expect(discrepancies).toBe(0);
+  });
+
+  it("interoperates bidirectionally on disk with TypeScript MeshStore across put, CAS, conflict, delete, and monotonic highWater", async () => {
+    const root = tempDir("pf-blood-mesh-");
+    const statePath = path.join(root, "state.json");
+
+    const put1 = JSON.parse(
+      runStore(["mesh", statePath, "put", "alpha", "any", '{"x":1}', "blood-actor", "1700000000000"]),
+    );
+    expect(put1).toEqual({ ok: true, plan: "PutNext", version: 1, highWater: 1 });
+
+    const tsStore = new MeshStore(root, 65_536, 100);
+    const tsRead1 = tsStore.get("alpha");
+    expect(tsRead1).toEqual({
+      key: "alpha",
+      value: { x: 1 },
+      version: 1,
+      updatedAt: 1700000000000,
+      updatedBy: { id: "blood-actor", name: "blood-actor", kind: "agent" },
+    });
+
+    const tsPut2 = await tsStore.put({
+      key: "alpha",
+      value: { x: 2 },
+      ifVersion: 1,
+      identity: { id: "ts-actor", name: "ts-actor", kind: "agent" },
+    });
+    expect(tsPut2.version).toBe(2);
+
+    const bloodRead2 = JSON.parse(runStore(["mesh", statePath, "get", "alpha"]));
+    expect(bloodRead2.key).toBe("alpha");
+    expect(bloodRead2.value).toEqual({ x: 2 });
+    expect(bloodRead2.version).toBe(2);
+    expect(bloodRead2.updatedBy).toEqual({ id: "ts-actor", name: "ts-actor", kind: "agent" });
+
+    const stalePut = JSON.parse(
+      runStore(["mesh", statePath, "put", "alpha", "1", '{"x":99}', "blood-actor", "1700000002000"]),
+    );
+    expect(stalePut).toEqual({ ok: false, plan: "Conflict", version: 0, highWater: 0 });
+
+    const put3 = JSON.parse(
+      runStore(["mesh", statePath, "put", "alpha", "2", '{"x":3}', "blood-actor", "1700000003000"]),
+    );
+    expect(put3).toEqual({ ok: true, plan: "PutNext", version: 3, highWater: 3 });
+
+    const del4 = JSON.parse(runStore(["mesh", statePath, "delete", "alpha", "3"]));
+    expect(del4).toEqual({ ok: true, plan: "DeleteNext", version: 4, highWater: 4 });
+
+    expect(tsStore.get("alpha")).toBeUndefined();
+
+    const tsPut5 = await tsStore.put({
+      key: "alpha",
+      value: { x: 5 },
+      identity: { id: "ts-actor", name: "ts-actor", kind: "agent" },
+    });
+    expect(tsPut5.version).toBe(5);
+  });
+
+  it("enforces DecisionCas raise, single-winner answer, conflict rejection, and lazy expiry", () => {
+    const dir = tempDir("pf-blood-decisions-");
+    const statePath = path.join(dir, "state.json");
+
+    const raise1 = JSON.parse(
+      runStore(["mesh", statePath, "decision-raise", "d1", "Ship?", "lead", "1000", "5000"]),
+    );
+    expect(raise1).toEqual({ ok: true, plan: "PutNext", version: 1, highWater: 1 });
+
+    const ans1 = JSON.parse(
+      runStore(["mesh", statePath, "decision-answer", "d1", "reviewer", "yes", "2000"]),
+    );
+    expect(ans1).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
+
+    const ans2 = JSON.parse(
+      runStore(["mesh", statePath, "decision-answer", "d1", "other", "no", "2500"]),
+    );
+    expect(ans2.ok).toBe(false);
+    expect(ans2.plan).toBe("Conflict");
+
+    const dec1 = JSON.parse(runStore(["mesh", statePath, "decision-get", "d1", "2500"]));
+    expect(dec1.status).toBe("answered");
+    expect(dec1.answeredBy).toBe("reviewer");
+    expect(dec1.answerText).toBe("yes");
+
+    const raise2 = JSON.parse(
+      runStore(["mesh", statePath, "decision-raise", "d2", "Timeout?", "lead", "1000", "3000"]),
+    );
+    expect(raise2.ok).toBe(true);
+
+    const dec2AtExpiry = JSON.parse(runStore(["mesh", statePath, "decision-get", "d2", "3000"]));
+    expect(dec2AtExpiry.status).toBe("expired");
+
+    const lateAns = JSON.parse(
+      runStore(["mesh", statePath, "decision-answer", "d2", "reviewer", "late", "3001"]),
+    );
+    expect(lateAns.ok).toBe(false);
+    expect(lateAns.plan).toBe("Expired");
+  });
+
+  it("interoperates bidirectionally with TypeScript DaemonIndexDb over WAL and migrates legacy schemas", async () => {
+    const dir = tempDir("pf-blood-index-db-");
+    const dbPath = path.join(dir, "index.db");
+    const worktree = {
+      gitRoot: "/tmp/proj",
+      path: "/tmp/proj/.wt",
+      cwd: "/tmp/proj/.wt",
+      branch: "feat",
+    };
+    const worktreeJson = JSON.stringify(worktree);
+
+    // 4A: Blood -> Node DaemonIndexDb + PRAGMA integrity_check
+    expect(runStore(["index-db", dbPath, "init"]).trim()).toBe("ok");
+    expect(
+      runStore([
+        "index-db",
+        dbPath,
+        "upsert",
+        "c-blood",
+        "2",
+        "dur-1",
+        "agent",
+        "worker-a",
+        "/tmp/proj",
+        "running",
+        "3",
+        "7",
+        "1000",
+        "2000",
+        worktreeJson,
+      ]).trim(),
+    ).toBe("ok");
+    expect(runStore(["index-db", dbPath, "checkpoint"]).trim()).toBe("ok");
+
+    const rawCheck = new DatabaseSync(dbPath);
+    try {
+      const checkRows = rawCheck.prepare("PRAGMA integrity_check").all() as Array<{
+        integrity_check: string;
+      }>;
+      expect(checkRows).toEqual([{ integrity_check: "ok" }]);
+    } finally {
+      rawCheck.close();
+    }
+
+    const tsDb = await DaemonIndexDb.open(dbPath);
+    try {
+      const bloodSummary = tsDb.get("c-blood");
+      expect(bloodSummary).toMatchObject({
+        id: "c-blood",
+        shardId: 2,
+        durableId: "dur-1",
+        kind: "agent",
+        name: "worker-a",
+        cwd: "/tmp/proj",
+        status: "running",
+        turns: 3,
+        toolCalls: 7,
+        createdAt: 1000,
+        updatedAt: 2000,
+        worktree,
+      });
+
+      // 4B: TS live uncheckpointed WAL write -> Blood get & list (ordered by updated_at DESC)
+      const nodeWorktree = {
+        gitRoot: "/tmp/proj",
+        path: "/tmp/proj/.wt-node",
+        cwd: "/tmp/proj/.wt-node",
+        branch: "feat-node",
+      };
+      tsDb.upsert({
+        id: "c-node",
+        shardId: 4,
+        durableId: "dur-2",
+        kind: "agent",
+        name: "worker-b",
+        cwd: "/tmp/proj",
+        status: "completed",
+        fullCodeMode: true,
+        turns: 5,
+        toolCalls: 11,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        worktree: nodeWorktree,
+        createdAt: 3000,
+        updatedAt: 5000,
+      });
+
+      // Keep tsDb open without manual checkpoint so Blood reads directly from live WAL.
+      const nodeRowLine = runStore(["index-db", dbPath, "get", "c-node"]).trimEnd();
+      const nodeCols = nodeRowLine.split("\t");
+      expect(nodeCols[0]).toBe("c-node");
+      expect(nodeCols[1]).toBe("4");
+      expect(nodeCols[2]).toBe("dur-2");
+      expect(nodeCols[3]).toBe("agent");
+      expect(nodeCols[4]).toBe("worker-b");
+      expect(nodeCols[5]).toBe("/tmp/proj");
+      expect(nodeCols[6]).toBe("completed");
+      expect(nodeCols[7]).toBe("5");
+      expect(nodeCols[8]).toBe("11");
+      expect(nodeCols[9]).toBe("3000");
+      expect(nodeCols[10]).toBe("5000");
+      expect(JSON.parse(nodeCols[11]!)).toEqual(nodeWorktree);
+
+      const listLines = runStore(["index-db", dbPath, "list", "5"]).trimEnd().split("\n");
+      expect(listLines.map((line) => line.split("\t")[0])).toEqual(["c-node", "c-blood"]);
+    } finally {
+      tsDb.close();
+    }
+
+    // 4C: Legacy 20-column schema (missing worktree_json) -> Blood live PRAGMA table_info migration -> TS read/write -> Blood read
+    const legacyPath = path.join(dir, "legacy.db");
+    const legacyRaw = new DatabaseSync(legacyPath);
+    try {
+      legacyRaw.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE conversations (
+          id TEXT PRIMARY KEY,
+          shard_id INTEGER NOT NULL,
+          durable_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          name TEXT NOT NULL,
+          cwd TEXT NOT NULL,
+          project_root TEXT,
+          mesh_root TEXT,
+          parent_id TEXT,
+          root_id TEXT,
+          status TEXT NOT NULL,
+          model TEXT,
+          thinking TEXT,
+          full_code_mode INTEGER NOT NULL DEFAULT 1,
+          turns INTEGER NOT NULL DEFAULT 0,
+          tool_calls INTEGER NOT NULL DEFAULT 0,
+          usage_json TEXT NOT NULL DEFAULT '{}',
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      legacyRaw
+        .prepare(
+          `INSERT INTO conversations (
+            id, shard_id, durable_id, kind, name, cwd, status, full_code_mode, turns, tool_calls, usage_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("c-legacy", 1, "dur-old", "session", "old-sess", "/tmp/old", "completed", 1, 2, 4, "{}", 100, 200);
+    } finally {
+      legacyRaw.close();
+    }
+
+    expect(runStore(["index-db", legacyPath, "init"]).trim()).toBe("ok");
+
+    const migratedDb = await DaemonIndexDb.open(legacyPath);
+    const afterWorktree = {
+      gitRoot: "/tmp/old",
+      path: "/tmp/old/.wt-after",
+      cwd: "/tmp/old/.wt-after",
+      branch: "migrated",
+    };
+    try {
+      expect(migratedDb.get("c-legacy")).toMatchObject({
+        id: "c-legacy",
+        shardId: 1,
+        durableId: "dur-old",
+        name: "old-sess",
+        status: "completed",
+      });
+      migratedDb.upsert({
+        id: "c-after",
+        shardId: 3,
+        durableId: "dur-after",
+        kind: "agent",
+        name: "after-mig",
+        cwd: "/tmp/old",
+        status: "idle",
+        fullCodeMode: true,
+        turns: 1,
+        toolCalls: 2,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        worktree: afterWorktree,
+        createdAt: 400,
+        updatedAt: 500,
+      });
+    } finally {
+      migratedDb.close();
+    }
+
+    const afterCols = runStore(["index-db", legacyPath, "get", "c-after"]).trimEnd().split("\t");
+    expect(afterCols[0]).toBe("c-after");
+    expect(JSON.parse(afterCols[11]!)).toEqual(afterWorktree);
+  });
+});
