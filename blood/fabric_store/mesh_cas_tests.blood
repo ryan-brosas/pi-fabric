@@ -1376,10 +1376,71 @@ test "decision raises answers cancellation and lazy expiry honor configured byte
         assert !cancelled.ok && cancelled.plan == "StateTooLarge"
         assert std.sys.Fs.read_text("/state.json")? == before
         assert get_decision_with_max_state_bytes("/state.json", "dec_ceiling01", 2u64, ceiling)?.is_some()
-        assert get_decision_json_with_max_state_bytes("/state.json", "dec_ceiling01", 10u64, ceiling)?.is_some()
+        let expiry_failed = try {
+            let _ = get_decision_json_with_max_state_bytes("/state.json", "dec_ceiling01", 10u64, ceiling)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        assert expiry_failed
         assert std.sys.Fs.read_text("/state.json")? == before
         assert !std.sys.Fs.exists("/.lock")?
         assert answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_ceiling01", answered_by: "a", text: .Some("yes"), now_ms: 2u64, option_id: .None, max_state_bytes: ceiling + 1024u64 })?.ok
+    }
+}
+
+test "overdue decision expiry persistence failure never returns stale open state or a false Expired plan" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_ceiling01", title: "Keep?", holder: "a", now_ms: 1u64, deadline_ms: 2u64 })?.ok
+        let before = std.sys.Fs.read_text("/state.json")?
+        let ceiling = std.sys.Fs.stat("/state.json")?.len
+        let failed = try {
+            let _ = get_decision_with_max_state_bytes("/state.json", "dec_ceiling01", 3u64, ceiling)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        assert failed
+        assert std.sys.Fs.read_text("/state.json")? == before
+        let answered = answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_ceiling01", answered_by: "a", text: .Some("yes"), now_ms: 3u64, option_id: .None, max_state_bytes: ceiling })?
+        assert !answered.ok && answered.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        let cancelled = cancel_decision_with_max_state_bytes("/state.json", "dec_ceiling01", 3u64, ceiling)?
+        assert !cancelled.ok && cancelled.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        assert !std.sys.Fs.exists("/.lock")?
+        let .Some(expired) = get_decision_with_max_state_bytes("/state.json", "dec_ceiling01", 3u64, ceiling + 1024u64)? else { assert false; return }
+        assert json_str(expired, "status", "") == "expired"
+    }
+}
+
+test "mesh key validation rejects unsafe keys before parsing locking or disk access" {
+    let invalid: Vec<str> = ["", "constructor", "prototype", "__proto__", "a/constructor/b", "a:prototype", "foo:__proto__/bar", "bad key", "-leading", ".dot", repeated_text("a", 257u64), "/lead", "é", "a/constructor:b"]
+    for seeded in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+            if seeded { assert put("/state.json", "alpha", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok }
+            let before = if seeded { std.sys.Fs.read_text("/state.json")? } else { "" }
+            for key in invalid {
+                // Malformed JSON and an impossibly small limit must not mask InvalidKey.
+                assert put("/state.json", key, true, 0u64, "not json", "a", "A", 1u64, 2u64)?.plan == "InvalidKey"
+                assert put_with_max_state_bytes("/state.json", key, true, 0u64, "not json", "a", "A", 1u64, 2u64, 1u64)?.plan == "InvalidKey"
+                assert delete("/state.json", key, true, 0u64, 2u64)?.plan == "InvalidKey"
+                assert delete_with_max_state_bytes("/state.json", key, true, 0u64, 2u64, 1u64)?.plan == "InvalidKey"
+                let failed = try { let _ = get("/state.json", key)?; false } catch { std.Malformed { .. } => true, _ => ?, }
+                let limited_failed = try { let _ = get_with_max_state_bytes("/state.json", key, 1u64)?; false } catch { std.Malformed { .. } => true, _ => ?, }
+                assert failed && limited_failed
+                if seeded { assert std.sys.Fs.read_text("/state.json")? == before } else { assert !std.sys.Fs.exists("/state.json")? }
+                assert !std.sys.Fs.exists("/.lock")?
+            }
+        }
+    }
+}
+
+test "mesh key validation accepts ASCII boundary keys and safe lookalike segments" {
+    let valid: Vec<str> = ["a", repeated_text("a", 256u64), "a/constructor2", "my_prototype", "decisions/dec_12345678", "x:my_prototype", "Z09._:/-", "a//::/"]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        for key in valid {
+            assert put("/state.json", key, true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+            assert get("/state.json", key)?.is_some()
+            assert delete("/state.json", key, true, 0u64, 2u64)?.ok
+            assert get("/state.json", key)?.is_none()
+        }
     }
 }
 

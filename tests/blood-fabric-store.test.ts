@@ -401,6 +401,64 @@ describe.skipIf(!requireBlood && !explicitBin && !canRun)("blood/fabric_store li
     expect(JSON.parse(runStore(command(4096, ["decision-cancel", "dec_ceiling02", "2"]))).ok).toBe(true);
   });
 
+  it("propagates overdue decision expiry persistence failures without returning or writing stale state", async () => {
+    const root = tempDir("pf-blood-expiry-ceiling-");
+    const statePath = path.join(root, "state.json");
+    const id = "dec_ceiling01";
+    expect(JSON.parse(runStore(["mesh", statePath, "decision-raise", id, "Keep?", "a", "1", "2"])).ok).toBe(true);
+    const before = fs.readFileSync(statePath);
+    const ceiling = fs.statSync(statePath).size;
+    const command = (limit: number, args: string[]): string[] => ["mesh", statePath, "--max-state-bytes", String(limit), ...args];
+    const failed = spawnSync(storeBin, command(ceiling, ["decision-get", id, "3"]), { encoding: "utf8", timeout: 20_000 });
+    expect(failed.status).toBe(1);
+    expect(failed.stdout).not.toContain('"status":"open"');
+    expect(failed.stdout.trim()).toBe("");
+    expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    for (const args of [["decision-answer", id, "a", "yes", "3"], ["decision-cancel", id, "3"]]) {
+      expect(JSON.parse(runStore(command(ceiling, args)))).toEqual({ ok: false, plan: "StateTooLarge", version: 0, highWater: 0 });
+      expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    }
+    expect(JSON.parse(runStore(command(ceiling + 1024, ["decision-get", id, "3"]))).status).toBe("expired");
+    const readable = new DecisionStore(new MeshStore(root, 65_536, 100), { id: "a", name: "A", kind: "agent" }, () => 3);
+    expect((await readable.get(id))?.status).toBe("expired");
+    expect(fs.existsSync(path.join(root, ".lock"))).toBe(false);
+  });
+
+  it("matches TS mesh key validation without creating or changing snapshots and round-trips valid boundary keys", async () => {
+    const invalidKeys = ["", "constructor", "prototype", "a/constructor/b", "foo:prototype", "__proto__", "foo:__proto__/bar", "bad key", "a".repeat(257), "/lead", "-leading", ".dot", "é"];
+    const identity = { id: "ts", name: "TS", kind: "agent" as const };
+    for (const seeded of [false, true]) {
+      const root = tempDir("pf-blood-key-validation-");
+      const statePath = path.join(root, "state.json");
+      if (seeded) expect(JSON.parse(runStore(["mesh", statePath, "put", "alpha", "any", "1", "a", "1"])).ok).toBe(true);
+      const before = seeded ? fs.readFileSync(statePath) : undefined;
+      const mesh = new MeshStore(root, 65_536, 100);
+      for (const key of invalidKeys) {
+        for (const args of [["put", key, "any", "not json", "a", "1"], ["delete", key, "any"]]) {
+          expect(JSON.parse(runStore(["mesh", statePath, ...args]))).toEqual({ ok: false, plan: "InvalidKey", version: 0, highWater: 0 });
+        }
+        expect(spawnSync(storeBin, ["mesh", statePath, "get", key], { encoding: "utf8", timeout: 20_000 }).status).toBe(1);
+        expect(() => mesh.get(key)).toThrow("Invalid Fabric mesh key");
+        await expect(mesh.put({ key, value: 1, identity })).rejects.toThrow("Invalid Fabric mesh key");
+        await expect(mesh.delete({ key })).rejects.toThrow("Invalid Fabric mesh key");
+        if (before) expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+        else expect(fs.existsSync(statePath)).toBe(false);
+        expect(fs.existsSync(path.join(root, ".lock"))).toBe(false);
+      }
+    }
+    const root = tempDir("pf-blood-valid-keys-");
+    const statePath = path.join(root, "state.json");
+    const mesh = new MeshStore(root, 65_536, 100);
+    for (const key of ["a", "a".repeat(256), "a/constructor2", "x:my_prototype", "decisions/dec_12345678"]) {
+      expect(JSON.parse(runStore(["mesh", statePath, "put", key, "any", '{"from":"blood"}', "a", "1"])).ok).toBe(true);
+      expect(mesh.get(key)?.value).toEqual({ from: "blood" });
+      await mesh.put({ key, value: { from: "ts" }, identity });
+      expect(JSON.parse(runStore(["mesh", statePath, "get", key])).value).toEqual({ from: "ts" });
+      expect(JSON.parse(runStore(["mesh", statePath, "delete", key, "any"])).ok).toBe(true);
+      expect(mesh.get(key)).toBeUndefined();
+    }
+  });
+
   it("blocks Blood writes while TypeScript holds <mesh-root>/.lock and commits cleanly after release", async () => {
     const root = tempDir("pf-blood-lock-");
     const lockPath = path.join(root, ".lock");

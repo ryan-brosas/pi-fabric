@@ -56,6 +56,24 @@ priv fn rejected(plan: str) -> CasOutcome {
     CasOutcome { ok: false, plan: plan.clone(), version: 0u64, high_water: 0u64 }
 }
 
+// Match MeshStore's ASCII key pattern and unsafe path-segment check.
+priv fn valid_mesh_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256u64 { return false }
+    let segment_start = 0u64
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        let alnum = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if !alnum && (i == 0u64 || !(b == 46u8 || b == 95u8 || b == 58u8 || b == 47u8 || b == 45u8)) { return false }
+        if b == 47u8 || b == 58u8 {
+            let segment = key[segment_start..i]
+            if segment == "__proto__" || segment == "prototype" || segment == "constructor" { return false }
+            segment_start = i + 1u64
+        }
+    }
+    let segment = key[segment_start..key.len()]
+    segment != "__proto__" && segment != "prototype" && segment != "constructor"
+}
+
 priv fn json_string(s: str) -> str {
     std.json.Value.encode(std.json.Value.Str { value: s.clone() })
 }
@@ -850,6 +868,7 @@ pub fn put(state_path: str, key: str, any: bool, expected: u64, value_json: str,
 
 pub fn put_with_max_state_bytes(state_path: str, key: str, any: bool, expected: u64, value_json: str, actor_id: str, actor_name: str, now_ms: u64, max_tombstones: u64, max_state_bytes: u64)
     -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !valid_mesh_key(key) { return rejected("InvalidKey") }
     let parsed = std.json.Value.parse(value_json)?
     let canonical = std.json.Value.encode(parsed)
     with_short_lock(state_path) { => put_locked_with_limit(state_path, key, any, expected, canonical, actor_id, actor_name, now_ms, max_tombstones, max_state_bytes)? }?
@@ -901,6 +920,7 @@ pub fn delete(state_path: str, key: str, any: bool, expected: u64, max_tombstone
 
 pub fn delete_with_max_state_bytes(state_path: str, key: str, any: bool, expected: u64, max_tombstones: u64, max_state_bytes: u64)
     -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if !valid_mesh_key(key) { return rejected("InvalidKey") }
     with_short_lock(state_path) { => delete_locked_with_limit(state_path, key, any, expected, max_tombstones, max_state_bytes)? }?
 }
 
@@ -909,6 +929,7 @@ pub fn get(state_path: str, key: str) -> Option<MeshEntry> needs { std.sys.Fs } 
 }
 
 pub fn get_with_max_state_bytes(state_path: str, key: str, max_state_bytes: u64) -> Option<MeshEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !valid_mesh_key(key) { fail std.Malformed { at: 0u64 } }
     let state = load_state_with_limit(state_path, max_state_bytes)?
     state.entries.lookup(key)
 }
@@ -1103,14 +1124,14 @@ priv fn persist_decision(state_path: str, id: str, record: DecisionRecord, actor
 
 // Return the post-deadline revision so answering an escalated record CASes that revision.
 priv fn expire_decision(state_path: str, id: str, initial_record: DecisionRecord, now_ms: u64, max_state_bytes: u64)
-    -> (DecisionRecord, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> (DecisionRecord, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let record = initial_record.clone()
     let (root, changed) = apply_decision_deadline(record.decision, now_ms)
-    if !changed { return (record, true) }
+    if !changed { return (record, "") }
     record.decision = root
     let outcome = persist_decision(state_path, id, record, "decision", now_ms, max_state_bytes)?
     if outcome.ok { record.version = outcome.version }
-    (record, outcome.ok)
+    (record, if outcome.ok { "" } else { outcome.plan })
 }
 
 pub fn get_decision(state_path: str, id: str, now_ms: u64)
@@ -1123,11 +1144,11 @@ pub fn get_decision_with_max_state_bytes(state_path: str, id: str, now_ms: u64, 
     if !valid_decision_id(id) { fail std.Malformed { at: 0u64 } }
     for _attempt in 0..8u64 {
         let .Some(record) = load_decision_record(state_path, id, max_state_bytes)? else { return .None }
-        let (current, ok) = expire_decision(state_path, id, record, now_ms, max_state_bytes)?
-        if ok { return .Some(current.decision) }
+        let (current, fail_plan) = expire_decision(state_path, id, record, now_ms, max_state_bytes)?
+        if fail_plan.is_empty() { return .Some(current.decision) }
+        if fail_plan != "Conflict" { fail std.Malformed { at: 0u64 } }
     }
-    let .Some(current) = load_decision_record(state_path, id, max_state_bytes)? else { return .None }
-    .Some(current.decision)
+    fail std.Malformed { at: 0u64 }
 }
 
 pub fn get_decision_json(state_path: str, id: str, now_ms: u64)
@@ -1161,10 +1182,10 @@ pub fn answer_decision(req: AnswerDecisionInput)
     if !valid_decision_id(req.id) { return rejected("InvalidId") }
     if req.text is .Some(t) { if utf16_len(t) > MAX_DECISION_TEXT_CHARS { return rejected("InvalidAnswer") } }
     let .Some(record) = load_decision_record(req.state_path, req.id, req.max_state_bytes)? else { return rejected("NotFound") }
-    let (current, ok) = expire_decision(req.state_path, req.id, record, req.now_ms, req.max_state_bytes)?
+    let (current, fail_plan) = expire_decision(req.state_path, req.id, record, req.now_ms, req.max_state_bytes)?
+    if !fail_plan.is_empty() { return rejected(fail_plan) }
     let status = json_str(current.decision, "status", "")
     if status != "open" { return rejected(if status == "expired" { "Expired" } else { "Conflict" }) }
-    if !ok { return rejected("Conflict") }
     if !validate_decision_option(current.decision, req.option_id) { return rejected("InvalidAnswer") }
     if current.decision.get_view("options").is_none() && req.text.is_none() { return rejected("InvalidAnswer") }
     let answer = decision_answer(req.answered_by, "blood-store", req.now_ms)
@@ -1186,10 +1207,10 @@ pub fn cancel_decision_with_max_state_bytes(state_path: str, id: str, now_ms: u6
     -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !valid_decision_id(id) { return rejected("InvalidId") }
     let .Some(record) = load_decision_record(state_path, id, max_state_bytes)? else { return rejected("NotFound") }
-    let (current, ok) = expire_decision(state_path, id, record, now_ms, max_state_bytes)?
+    let (current, fail_plan) = expire_decision(state_path, id, record, now_ms, max_state_bytes)?
+    if !fail_plan.is_empty() { return rejected(fail_plan) }
     let status = json_str(current.decision, "status", "")
     if status != "open" { return rejected(if status == "expired" { "Expired" } else { "Conflict" }) }
-    if !ok { return rejected("Conflict") }
     current.decision = json_object_set(current.decision, "status", json_text("cancelled"))
     current.decision = json_object_set(current.decision, "answer", decision_answer("decision", "blood-store", now_ms))
     persist_decision(state_path, id, current, "decision", now_ms, max_state_bytes)?
