@@ -181,6 +181,29 @@ class Worker {
 const output = (reply: Reply): string => Buffer.concat(reply.chunks).toString("utf8");
 
 describe("Blood PFX2 native worker", () => {
+  it("drains descendants holding capture open after the leader exits", async () => {
+    const r = await new Worker().exec({ id: 201, cwd: tempDir(), argv: ["/bin/sh", "-c", "(sleep 0.15; printf late) &"] });
+    expect([r.code, r.outcome, output(r)]).toEqual([0, 0, "late"]);
+  });
+
+  it("times out descendants holding capture open after the leader exits", async () => {
+    const start = Date.now();
+    const r = await new Worker().exec({ id: 202, cwd: tempDir(), argv: ["/bin/sh", "-c", "(sleep 5; printf never) &"], timeout: 150 });
+    expect(r.outcome).toBe(1);
+    expect(output(r)).toBe("");
+    expect(Date.now() - start).toBeLessThan(3000);
+  });
+
+  it("reaps completed runners while stdin remains idle", async () => {
+    const w = new Worker();
+    const r = await w.exec({ id: 203, cwd: tempDir(), argv: ["/bin/true"] });
+    expect(r.outcome).toBe(0);
+    await delay(100);
+    const ps = spawnSync("ps", ["-o", "stat=", "--ppid", String(w.child.pid)], { encoding: "utf8" });
+    expect(ps.error).toBeUndefined();
+    expect(ps.stdout.trim().split(/\s+/).filter(Boolean).some((stat) => stat.startsWith("Z"))).toBe(false);
+  });
+
   it("dispatches by argv[0] symlink and returns the banner on clean EOF", () => {
     const link = path.join(tempDir(), "pi-fabric-exec-test");
     fs.symlinkSync(bin, link);

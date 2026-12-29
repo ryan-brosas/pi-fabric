@@ -23,6 +23,7 @@ pub const H_ERROR: u8 = 137
 pub const H_REDIRECT: u8 = 138
 pub const H_REEXEC: u8 = 139
 
+@derive(Copy)
 pub struct Header {
     pub tag: u8
     pub len: u32

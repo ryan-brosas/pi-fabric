@@ -185,6 +185,7 @@ class Core {
   }
   tokenizeBatchAscii(docs: readonly string[]): string[][] | undefined {
     if (docs.length === 0) return [];
+    for (const doc of docs) { if (doc.includes("\x01")) return undefined; }
     const bytes = this.encoder.encode(docs.join("\x01"));
     return this.scratch([bytes.length, bytes.length], ([src, dst]) => {
       new Uint8Array(this.e.memory.buffer).set(bytes, src!);

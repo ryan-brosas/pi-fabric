@@ -377,7 +377,9 @@ priv fn execute_pipeline(req: ExecRequest, pipeline: native_proxy.shell_subset.P
     let buffer = Vec.filled<u8>(STREAM_CHUNK, 0)
     while running > 0 || !eof {
         if stopped(mut job) { kill_all(pids) }
+        // Keep leaders unreaped until capture EOF so their group IDs remain reserved.
         for i in 0..pids.len() {
+            if !eof { continue }
             let pid = pids[i]
             if pid <= 0 { continue }
             let status = native_proxy.Posix.wait_child(pid)
@@ -448,6 +450,12 @@ pub fn run() -> u8 needs { native_proxy.Posix, std.sys.Env } {
     let result: u8 = 0
     let tag = Vec.filled<u8>(1, 0)
     loop {
+        let ready = native_proxy.Posix.worker_wait_readable()
+        if ready < 0 { result = 1; break }
+        let waiting: Vec<Active> = []
+        for job in active { if native_proxy.Posix.worker_reap(job.pid, 0) == 0 { waiting.push(job) } }
+        active = move waiting
+        if ready == 0 { continue }
         let n = native_proxy.Posix.read_full(0, mut tag.items.slice_mut(0, 1))
         if n == 0 { break }
         if n != 1 { result = 1; break }

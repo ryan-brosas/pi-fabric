@@ -46,6 +46,7 @@ extern service Posix {
     fn editor(argv: [u8], cwd: [u8], content: [u8]) -> i32 = "pf_posix_editor"
     fn file_size(fd: i32) -> i64 = "pf_posix_file_size"
     fn worker_init() -> i32 = "pf_posix_worker_init"
+    fn worker_wait_readable() -> i32 = "pf_posix_worker_wait_readable"
     fn frame(data: [u8]) -> i32 = "pf_posix_frame"
     fn worker_fork() -> i32 = "pf_posix_worker_fork"
     fn child_exit(code: i32) = "pf_posix_child_exit"

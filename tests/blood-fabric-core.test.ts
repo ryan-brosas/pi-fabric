@@ -76,6 +76,16 @@ const sample = (alphabet: string, length: number): string => Array.from({ length
 describe.each(variants)("Blood WASM optimization %s", (opt) => {
   async function core() { resetBloodCoreWasmForTest(); return loadBloodCoreWasm(binaries.get(opt)!); }
 
+  it("rejects SOH batch delimiters and preserves empty documents", async () => {
+    const wasm = await core();
+    expect(wasm.tokenizeBatchAscii(["a\x01b"])).toBeUndefined();
+    expect(wasm.tokenizeLexical("a\x01b")).toEqual(tokenizeLexical("a\x01b"));
+    expect(wasm.tokenizeLexical("a\x01b")).toEqual(["a", "b"]);
+    for (const docs of [[""], ["", ""], ["   ", "foo"]]) {
+      expect(wasm.tokenizeBatchAscii(docs)).toEqual(docs.map(tokenizeLexical));
+    }
+  });
+
   it("matches the verified policies and PFX2 limit boundaries", async () => {
     const wasm = await core();
     expect(wasm.abiVersion()).toBe(1);

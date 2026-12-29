@@ -353,7 +353,32 @@ static void register_job_pid(pid_t pid) {
 static void unregister_job_pid(pid_t pid) {
     for (size_t i = 0; i < 16; i++) if (job_pids[i] == (sig_atomic_t)pid) job_pids[i] = 0;
 }
+static int worker_sigchld_pipe[2] = {-1, -1};
+static volatile sig_atomic_t worker_sigchld_write = -1;
+static void on_worker_child(int sig) {
+    (void)sig;
+    int saved = errno;
+    const uint8_t byte = 1;
+    if (worker_sigchld_write >= 0) (void)write((int)worker_sigchld_write, &byte, 1);
+    errno = saved;
+}
 int pf_posix_worker_init(void) {
+    if (pipe(worker_sigchld_pipe) < 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        int flags = fcntl(worker_sigchld_pipe[i], F_GETFL);
+        int fdflags = fcntl(worker_sigchld_pipe[i], F_GETFD);
+        if (flags < 0 || fdflags < 0 || fcntl(worker_sigchld_pipe[i], F_SETFL, flags | O_NONBLOCK) < 0 ||
+            fcntl(worker_sigchld_pipe[i], F_SETFD, fdflags | FD_CLOEXEC) < 0) {
+            close(worker_sigchld_pipe[0]); close(worker_sigchld_pipe[1]); return -1;
+        }
+    }
+    worker_sigchld_write = worker_sigchld_pipe[1];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_worker_child;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NOCLDSTOP;
+    if (sigaction(SIGCHLD, &sa, NULL) < 0) return -1;
     char name[] = "/tmp/pi-fabric-pfx-XXXXXX";
     frame_lock = mkstemp(name);
     if (frame_lock < 0) return -1;
@@ -362,6 +387,19 @@ int pf_posix_worker_init(void) {
     (void)chdir("/");
     signal(SIGPIPE, SIG_IGN);
     return 0;
+}
+int pf_posix_worker_wait_readable(void) {
+    struct pollfd fds[2] = {{0, POLLIN, 0}, {worker_sigchld_pipe[0], POLLIN, 0}};
+    int n;
+    do { n = poll(fds, 2, -1); } while (n < 0 && errno == EINTR);
+    if (n < 0) return -1;
+    if (fds[1].revents & POLLIN) {
+        uint8_t buf[128];
+        while (read(worker_sigchld_pipe[0], buf, sizeof(buf)) > 0) {}
+        return 0;
+    }
+    if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    return (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) ? 1 : -1;
 }
 int pf_posix_frame(const uint8_t *data, size_t len) {
     struct flock l;
@@ -385,6 +423,10 @@ int pf_posix_worker_fork(void) {
     job_cancelled = 0;
     pid_t pid = fork();
     if (pid == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        worker_sigchld_write = -1;
+        close(worker_sigchld_pipe[0]); close(worker_sigchld_pipe[1]);
+        worker_sigchld_pipe[0] = worker_sigchld_pipe[1] = -1;
         int wake[2];
         if (pipe(wake) == 0) {
             int ok = 1;
@@ -436,14 +478,12 @@ void pf_posix_kill_tree(int pid) {
     (void)kill(-(pid_t)pid, SIGKILL);
     (void)kill((pid_t)pid, SIGKILL);
 }
-/* A zombie keeps its pid reserved while the group is killed, preventing pid
- * reuse from targeting an unrelated process. -1 means still running. */
+/* -1 means still running. */
 int pf_posix_wait_child(int pid) {
     siginfo_t info;
     memset(&info, 0, sizeof(info));
     if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0) return errno == EINTR ? -1 : -2;
     if (!info.si_pid) return -1;
-    pf_posix_kill_tree(pid);
     unregister_job_pid((pid_t)pid);
     int status;
     pid_t n;
