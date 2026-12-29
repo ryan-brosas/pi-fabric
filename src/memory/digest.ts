@@ -1,6 +1,6 @@
 import { coverageComplete } from "../verified/policy.js";
 import type { NormalizationCoverage, NormalizedEntry } from "./normalize.js";
-import { compareLexical, tokenizeLexical } from "./tokenize.js";
+import { compareLexical, tokenizeLexicalBatch } from "./tokenize.js";
 
 const DEFAULT_FILES_TOUCHED_LIMIT = 50;
 
@@ -69,7 +69,12 @@ export const foldSessionDigest = (input: DigestInput): SessionDigest => {
   let vocabularyLimitReached = false;
   let estimatedVocabularyBytes = 2;
 
-  for (const entry of input.entries) {
+  let batch: string[][] = [];
+  for (let entryIndex = 0; entryIndex < input.entries.length; entryIndex++) {
+    const entry = input.entries[entryIndex]!;
+    if (!vocabularyLimitReached && entryIndex % 128 === 0) {
+      batch = tokenizeLexicalBatch(input.entries.slice(entryIndex, entryIndex + 128).map((item) => item.text));
+    }
     if (entry.timestamp !== null) {
       firstTs = firstTs === null ? entry.timestamp : Math.min(firstTs, entry.timestamp);
       lastTs = lastTs === null ? entry.timestamp : Math.max(lastTs, entry.timestamp);
@@ -88,7 +93,7 @@ export const foldSessionDigest = (input: DigestInput): SessionDigest => {
     }
 
     if (!vocabularyLimitReached) {
-      for (const term of tokenizeLexical(entry.text)) {
+      for (const term of batch[entryIndex % 128]!) {
         if (vocabulary.has(term)) continue;
         const termBytes = Buffer.byteLength(JSON.stringify(term), "utf8")
           + (vocabulary.size === 0 ? 0 : 1);

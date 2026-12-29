@@ -66,16 +66,19 @@ const hostTargetId = (): string | undefined => {
 };
 
 let cachedBinEnv: string | undefined;
+let cachedBinBackend: string | undefined;
 let cachedBinPath: string | null | undefined;
 
 /** Locate the prebuilt Rust `pi-fabric-native` binary for this host (macOS, Linux, Windows). */
 export function resolveNativeExecBinary(): string | undefined {
   const envOverride = process.env.PI_FABRIC_EXEC_BIN ?? process.env.PI_FABRIC_NATIVE_BIN;
   if (envOverride === "0" || envOverride === "false") return undefined;
-  if (cachedBinPath !== undefined && cachedBinEnv === envOverride) {
+  const backend = process.env.PI_FABRIC_NATIVE_BACKEND;
+  if (cachedBinPath !== undefined && cachedBinEnv === envOverride && cachedBinBackend === backend) {
     return cachedBinPath ?? undefined;
   }
   cachedBinEnv = envOverride;
+  cachedBinBackend = backend;
 
   const candidates: string[] = [];
   if (envOverride) {
@@ -87,14 +90,19 @@ export function resolveNativeExecBinary(): string | undefined {
       return undefined;
     }
     const ext = process.platform === "win32" ? ".exe" : "";
-    const fileName = `pi-fabric-native-${target}${ext}`;
+    const fileNames = [
+      ...(backend === "blood" ? [`pi-fabric-native-blood-${target}${ext}`] : []),
+      `pi-fabric-native-${target}${ext}`,
+    ];
     const here = path.dirname(fileURLToPath(import.meta.url));
     // Bundled layout (`dist/core/...` or `dist/...`) and source layout (`src/core/...`).
-    candidates.push(
-      path.resolve(here, "..", "bin", fileName),
-      path.resolve(here, "bin", fileName),
-      path.resolve(here, "..", "..", "dist", "bin", fileName),
-    );
+    for (const fileName of fileNames) {
+      candidates.push(
+        path.resolve(here, "..", "bin", fileName),
+        path.resolve(here, "bin", fileName),
+        path.resolve(here, "..", "..", "dist", "bin", fileName),
+      );
+    }
   }
 
   const accessMode = process.platform === "win32" ? constants.F_OK : constants.X_OK;
