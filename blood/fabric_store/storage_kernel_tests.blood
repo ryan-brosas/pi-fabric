@@ -1,0 +1,141 @@
+namespace fabric_store
+
+priv fn laws(i: Input, o: Output) -> bool {
+    let cas = i.any || i.expected == i.version
+    let base = if i.present { i.version } else { i.high_water }
+    let room = base < REVISION_MAX && i.high_water < REVISION_MAX
+    let delete_room = i.version < REVISION_MAX && i.high_water < REVISION_MAX
+    if o.plan == Plan.Unchanged && !(cas && !i.put && !i.present) { return false }
+    if o.plan == Plan.PutNext && !(cas && i.put && room && o.key == i.key && o.value == i.value && o.identity == i.identity && o.version == base + 1u64 && o.high_water == i.high_water + 1u64) { return false }
+    if o.plan == Plan.DeleteNext && !(cas && !i.put && i.present && delete_room && o.key == i.key && o.version == i.version + 1u64 && o.high_water == i.high_water + 1u64) { return false }
+    if cas && i.put && room && !(o.plan == Plan.PutNext && o.key == i.key && o.value == i.value && o.identity == i.identity && o.version == base + 1u64 && o.high_water == i.high_water + 1u64) { return false }
+    if cas && !i.put && i.present && delete_room && !(o.plan == Plan.DeleteNext && o.key == i.key && o.version == i.version + 1u64 && o.high_water == i.high_water + 1u64) { return false }
+    if cas && !i.put && !i.present && !(o.plan == Plan.Unchanged) { return false }
+    if !i.any && i.expected != i.version && !(o.plan == Plan.Conflict) { return false }
+    if cas && i.put && !room && !(o.plan == Plan.Exhausted) { return false }
+    if cas && !i.put && i.present && !delete_room && !(o.plan == Plan.Exhausted) { return false }
+    true
+}
+
+test "storage laws sampled at boundaries" {
+    verify.property(seed: 494, trials: 5000) { mut t =>
+        let vals: Vec<u64> = [0u64, 1u64, REVISION_MAX - 1u64, REVISION_MAX]
+        let v = vals[t.pick(4u64)]
+        let i = Input { key: t.pick(4u64), any: t.pick(2u64) == 1u64, expected: vals[t.pick(4u64)], put: t.pick(2u64) == 1u64, value: t.pick(4u64), identity: t.pick(4u64), present: t.pick(2u64) == 1u64, version: v, high_water: vals[t.pick(4u64)] }
+        laws(i, storage_transition(i))
+    }
+}
+
+priv fn mutant(i: Input, bug: u64) -> Output {
+    let matches = if bug == 1u64 { true } else { i.any || i.expected == i.version }
+    let base = if i.present { i.version } else if bug == 2u64 { 0u64 } else { i.high_water }
+    let before = if i.put { base } else { i.version }
+    let unchanged = !i.put && !i.present
+    let room = if bug == 4u64 { before <= REVISION_MAX } else { before < REVISION_MAX && i.high_water < REVISION_MAX }
+    let plan = if !matches { Plan.Conflict } else if unchanged { Plan.Unchanged } else if !room { Plan.Exhausted } else if i.put { Plan.PutNext } else { Plan.DeleteNext }
+    let moved = matches && !unchanged && room
+    Output { plan: plan, key: if moved { i.key } else { 0u64 },
+        value: if moved && i.put { if bug == 5u64 { i.identity } else { i.value } } else { 0u64 },
+        identity: if moved && i.put { i.identity } else { 0u64 },
+        version: if moved { before + 1u64 } else { 0u64 },
+        high_water: if moved { if bug == 3u64 && !i.put { i.high_water } else { i.high_water + 1u64 } } else { 0u64 } }
+}
+
+test "mutation: stale writes pass" {
+    let i = Input { key: 3u64, any: false, expected: 0u64, put: true, value: 5u64, identity: 7u64, present: true, version: 1u64, high_water: 1u64 }
+    let proof = verify.check(name: "stale writes pass", seed: 1, trials: 1) { mut _t => laws(i, mutant(i, 1u64)) }
+    verify.breaks("stale writes pass", proof, .{}).assert_caught()
+}
+
+test "mutation: absent puts restart at zero" {
+    let i = Input { key: 3u64, any: true, expected: 0u64, put: true, value: 5u64, identity: 7u64, present: false, version: 0u64, high_water: 1u64 }
+    let proof = verify.check(name: "absent puts restart at zero", seed: 1, trials: 1) { mut _t => laws(i, mutant(i, 2u64)) }
+    verify.breaks("absent puts restart at zero", proof, .{}).assert_caught()
+}
+
+test "mutation: deletes skip the clock" {
+    let i = Input { key: 3u64, any: true, expected: 0u64, put: false, value: 5u64, identity: 7u64, present: true, version: 1u64, high_water: 1u64 }
+    let proof = verify.check(name: "deletes skip the clock", seed: 1, trials: 1) { mut _t => laws(i, mutant(i, 3u64)) }
+    verify.breaks("deletes skip the clock", proof, .{}).assert_caught()
+}
+
+test "mutation: overflow wraps" {
+    let i = Input { key: 3u64, any: true, expected: 0u64, put: true, value: 5u64, identity: 7u64, present: true, version: REVISION_MAX, high_water: REVISION_MAX }
+    let proof = verify.check(name: "overflow wraps", seed: 1, trials: 1) { mut _t => laws(i, mutant(i, 4u64)) }
+    verify.breaks("overflow wraps", proof, .{}).assert_caught()
+}
+
+test "mutation: value is not forwarded" {
+    let i = Input { key: 3u64, any: true, expected: 0u64, put: true, value: 5u64, identity: 7u64, present: true, version: 1u64, high_water: 1u64 }
+    let proof = verify.check(name: "value is not forwarded", seed: 1, trials: 1) { mut _t => laws(i, mutant(i, 5u64)) }
+    verify.breaks("value is not forwarded", proof, .{}).assert_caught()
+}
+
+
+@derive(Eq, Hash, Copy)
+priv enum BoundaryAction { Next }
+@derive(Copy)
+priv struct BoundaryModel {}
+
+priv fn boundary_input(n: u64) -> Input {
+    let vals: Vec<u64> = [0u64, 1u64, REVISION_MAX - 1u64, REVISION_MAX]
+    Input { key: 7u64, any: n % 2u64 == 1u64, put: (n / 2u64) % 2u64 == 1u64,
+        present: (n / 4u64) % 2u64 == 1u64, expected: vals[(n / 8u64) % 4u64],
+        version: vals[(n / 32u64) % 4u64], high_water: vals[(n / 128u64) % 4u64], value: 9u64, identity: 11u64 }
+}
+impl verify.Model<u64, BoundaryAction> for BoundaryModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(_m: Self, s: u64, mut out: Vec<BoundaryAction>) { if s < 511u64 { out.push(BoundaryAction.Next) } }
+    fn step(_m: Self, s: u64, _a: BoundaryAction) -> Option<u64> { if s < 511u64 { .Some(s + 1u64) } else { .None } }
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        let i = boundary_input(s)
+        if !laws(i, storage_transition(i)) { broken.push(verify.FailureId.invariant("storage", verify.FailureKind.Custom("law"))) }
+    }
+}
+impl verify.Named<BoundaryAction> for BoundaryModel {
+    fn action_name(_m: Self, _a: BoundaryAction) -> str { "next" }
+}
+test "explore all 512 boundary combinations" {
+    verify.spec<BoundaryModel, u64, BoundaryAction>(BoundaryModel {}).try_explore(.{ name: "storage-boundaries" }).verdict.assert_proved()
+}
+
+@derive(Eq, Hash, Copy)
+priv struct CasState { present: bool, version: u64, high_water: u64, value: u64 }
+@derive(Copy)
+priv struct CasCall { get: bool, any: bool, expected: u64, put: bool, value: u64, plan: Plan, observed: u64 }
+@derive(Copy)
+priv struct CasModel {}
+impl verify.Model<CasState, CasCall> for CasModel {
+    fn init(_m: Self, mut out: Vec<CasState>) { out.push(CasState { present: false, version: 0u64, high_water: 0u64, value: 0u64 }) }
+    fn actions(_m: Self, _s: CasState, mut _out: Vec<CasCall>) {}
+    fn step(_m: Self, s: CasState, a: CasCall) -> Option<CasState> {
+        if a.get { return if s.present && s.value == a.observed { .Some(s) } else { .None } }
+        let o = storage_transition(Input { key: 1u64, any: a.any, expected: a.expected, put: a.put, value: a.value, identity: 1u64, present: s.present, version: s.version, high_water: s.high_water })
+        if o.plan != a.plan { return .None }
+        if o.plan == Plan.PutNext { return .Some(CasState { present: true, version: o.version, high_water: o.high_water, value: o.value }) }
+        if o.plan == Plan.DeleteNext { return .Some(CasState { present: false, version: o.version, high_water: o.high_water, value: 0u64 }) }
+        .Some(s)
+    }
+    fn check(_m: Self, _s: CasState, mut _broken: Vec<verify.FailureId>) {}
+}
+impl verify.Named<CasCall> for CasModel { fn action_name(_m: Self, _a: CasCall) -> str { "cas" } }
+priv fn call_put(expected: u64, value: u64, plan: Plan) -> CasCall {
+    CasCall { get: false, any: false, expected, put: true, value, plan, observed: 0u64 }
+}
+priv fn call_get(value: u64) -> CasCall {
+    CasCall { get: true, any: false, expected: 0u64, put: false, value: 0u64, plan: Plan.Unchanged, observed: value }
+}
+test "concurrent CAS histories are linearizable and impossible observations rejected" {
+    let calls: Vec<verify.Call<CasCall>> = [
+        verify.Call.completed(1u16, 1u64, 4u64, 1u64, call_put(0u64, 10u64, Plan.PutNext)),
+        verify.Call.completed(2u16, 2u64, 5u64, 1u64, call_put(0u64, 20u64, Plan.Conflict)),
+        verify.Call.completed(1u16, 6u64, 7u64, 1u64, call_get(10u64)),
+        verify.Call.completed(2u16, 8u64, 9u64, 1u64, call_put(1u64, 30u64, Plan.PutNext)),
+    ]
+    verify.spec<CasModel, CasState, CasCall>(CasModel {}).try_linearizable(calls, .{}).assert_proved()
+    let bad: Vec<verify.Call<CasCall>> = [
+        verify.Call.completed(1u16, 1u64, 2u64, 1u64, call_put(0u64, 10u64, Plan.PutNext)),
+        verify.Call.completed(2u16, 3u64, 4u64, 1u64, call_get(20u64)),
+    ]
+    verify.spec<CasModel, CasState, CasCall>(CasModel {}).try_linearizable(bad, .{}).assert_violated()
+}
