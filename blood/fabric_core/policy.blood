@@ -1,0 +1,61 @@
+namespace fabric_core
+
+const SAFE_MAX: u64 = 9007199254740991
+
+pub fn exec_limits_ok(payload: u64, argv: u64, set_count: u64, unset_count: u64) -> bool {
+    payload >= 16 && payload <= 65536 && argv >= 1 && argv <= 256 && set_count <= 64 && unset_count <= 64
+}
+
+pub fn output_ceiling(present: u8, valid: u8, requested: u64, fallback: u64) -> u64 {
+    if present > 1 || valid > 1 || requested > SAFE_MAX || fallback > SAFE_MAX { return 0 }
+    if present == 0 { return fallback }
+    if valid == 1 && requested > 0 { return requested }
+    0
+}
+
+pub fn human_wait_allowed(available: u8, hard_deadline: u8) -> bool {
+    available == 1 && hard_deadline == 0
+}
+
+pub fn use_normalized(canonical: u8, proven: u8, changed: u8, valid_after: u8) -> bool {
+    canonical == 0 && proven == 1 && changed == 1 && valid_after == 1
+}
+
+// Same precedence as the verified actor-name machine: active wins over stopped.
+pub fn actor_name_decision(active: u8, stopped: u8) -> u8 {
+    if active == 1 { return 1 }
+    if stopped == 1 { return 2 }
+    0
+}
+
+test "PFX2 boundaries" {
+    assert exec_limits_ok(16, 1, 0, 0)
+    assert exec_limits_ok(65536, 256, 64, 64)
+    assert !exec_limits_ok(15, 1, 0, 0)
+    assert !exec_limits_ok(65537, 1, 0, 0)
+    assert !exec_limits_ok(16, 0, 0, 0)
+    assert !exec_limits_ok(16, 257, 0, 0)
+    assert !exec_limits_ok(16, 1, 65, 0)
+    assert !exec_limits_ok(16, 1, 0, 65)
+    assert !exec_limits_ok(std.u64.MAX, 1, 0, 0)
+}
+
+test "policy truth table and refusal" {
+    assert output_ceiling(0, 0, 0, 42) == 42
+    assert output_ceiling(1, 1, 13, 42) == 13
+    assert output_ceiling(1, 0, 13, 42) == 0
+    assert output_ceiling(1, 1, 0, 42) == 0
+    assert output_ceiling(2, 1, 1, 42) == 0
+    assert output_ceiling(1, 1, std.u64.MAX, 42) == 0
+    assert human_wait_allowed(1, 0)
+    assert !human_wait_allowed(0, 0)
+    assert !human_wait_allowed(1, 1)
+    assert use_normalized(0, 1, 1, 1)
+    assert !use_normalized(1, 1, 1, 1)
+    assert !use_normalized(0, 0, 1, 1)
+    assert !use_normalized(0, 1, 0, 1)
+    assert !use_normalized(0, 1, 1, 0)
+    assert actor_name_decision(1, 1) == 1
+    assert actor_name_decision(0, 1) == 2
+    assert actor_name_decision(0, 0) == 0
+}
