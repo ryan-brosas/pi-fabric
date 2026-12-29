@@ -215,7 +215,9 @@ export function loadBloodCoreWasm(wasmPath?: string): Promise<Core> {
   if (instance) return instance;
   const loading = (async () => {
     const { readFile } = await import("node:fs/promises");
-    const path = wasmPath ?? new URL("../../dist/wasm/fabric_core.wasm", import.meta.url);
+    const { existsSync } = await import("node:fs");
+    const candidates = ["../wasm/fabric_core.wasm", "./wasm/fabric_core.wasm", "../../dist/wasm/fabric_core.wasm"].map((path) => new URL(path, import.meta.url));
+    const path = wasmPath ?? candidates.find((candidate) => existsSync(candidate)) ?? candidates[0]!;
     const binary = await readFile(path);
     const { instance: wasm } = await WebAssembly.instantiate(binary, {});
     const exports = wasm.exports as Exports;
