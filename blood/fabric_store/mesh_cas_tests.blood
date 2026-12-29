@@ -111,16 +111,16 @@ test "decision raise answer cancel and lazy expiry" {
         let path: str = "/decision-state.json"
         let t0 = now_ms()
         assert t0 == 0u64
-        let r1 = raise_decision(path, "d1", "Ship it?", "alice", t0, 0u64)?
+        let r1 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d1", title: "Ship it?", holder: "alice", now_ms: t0, expires_at_ms: 0u64 })?
         assert r1.ok
         let d1 = get_decision(path, "d1", t0)?
         let .Some(open1) = d1 else { assert false; return }
         assert open1.status == "open"
 
-        let a1 = answer_decision(path, "d1", "bob", "yes", t0)?
+        let a1 = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "bob", text: "yes", now_ms: t0 })?
         assert a1.ok
         assert a1.plan == "PutNext"
-        let again = answer_decision(path, "d1", "carol", "no", t0)?
+        let again = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "carol", text: "no", now_ms: t0 })?
         assert !again.ok
         assert again.plan == "Conflict"
         let cancelled_after_answer = cancel_decision(path, "d1", t0)?
@@ -133,7 +133,7 @@ test "decision raise answer cancel and lazy expiry" {
         assert answered.answer_text == "yes"
         assert answered.answered_at == t0
 
-        let r2 = raise_decision(path, "d2", "Expire me", "alice", t0, 500u64)?
+        let r2 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d2", title: "Expire me", holder: "alice", now_ms: t0, expires_at_ms: 500u64 })?
         assert r2.ok
         std.sys.Clock.Test.advance(std.time.millis(1000i64))
         let t1 = now_ms()
@@ -141,7 +141,7 @@ test "decision raise answer cancel and lazy expiry" {
         let d2 = get_decision(path, "d2", t1)?
         let .Some(expired) = d2 else { assert false; return }
         assert expired.status == "expired"
-        let answer_expired = answer_decision(path, "d2", "bob", "late", t1)?
+        let answer_expired = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d2", answered_by: "bob", text: "late", now_ms: t1 })?
         assert !answer_expired.ok
         assert answer_expired.plan == "Expired"
         let cancel_expired = cancel_decision(path, "d2", t1)?
@@ -150,14 +150,14 @@ test "decision raise answer cancel and lazy expiry" {
         let text = std.sys.Fs.read_text(path)?
         assert text.contains("\"status\":\"expired\"")
 
-        let r3 = raise_decision(path, "d3", "Cancel me", "alice", t1, 0u64)?
+        let r3 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d3", title: "Cancel me", holder: "alice", now_ms: t1, expires_at_ms: 0u64 })?
         assert r3.ok
         let c3 = cancel_decision(path, "d3", t1)?
         assert c3.ok
         let d3 = get_decision(path, "d3", t1)?
         let .Some(cancelled) = d3 else { assert false; return }
         assert cancelled.status == "cancelled"
-        let answer_cancelled = answer_decision(path, "d3", "bob", "late", t1)?
+        let answer_cancelled = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d3", answered_by: "bob", text: "late", now_ms: t1 })?
         assert !answer_cancelled.ok
         assert answer_cancelled.plan == "Conflict"
     }

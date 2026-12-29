@@ -436,8 +436,30 @@ priv fn decision_due(d: Decision, now_ms: u64) -> bool {
     d.status == "open" && d.expires_at > 0u64 && now_ms >= d.expires_at
 }
 
-pub fn raise_decision(state_path: str, id: str, title: str, holder: str, now_ms: u64, expires_at_ms: u64)
+pub struct RaiseDecisionInput {
+    pub state_path: str,
+    pub id: str,
+    pub title: str,
+    pub holder: str,
+    pub now_ms: u64,
+    pub expires_at_ms: u64,
+}
+pub struct AnswerDecisionInput {
+    pub state_path: str,
+    pub id: str,
+    pub answered_by: str,
+    pub text: str,
+    pub now_ms: u64,
+}
+
+pub fn raise_decision(req: RaiseDecisionInput)
     -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state_path = req.state_path
+    let id = req.id
+    let title = req.title
+    let holder = req.holder
+    let now_ms = req.now_ms
+    let expires_at_ms = req.expires_at_ms
     let decision = Decision {
         id: id.clone(),
         title: title.clone(),
@@ -470,8 +492,13 @@ pub fn get_decision(state_path: str, id: str, now_ms: u64)
     .Some(current.decision)
 }
 
-pub fn answer_decision(state_path: str, id: str, answered_by: str, text: str, now_ms: u64)
+pub fn answer_decision(req: AnswerDecisionInput)
     -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state_path = req.state_path
+    let id = req.id
+    let answered_by = req.answered_by
+    let text = req.text
+    let now_ms = req.now_ms
     let record_opt = load_decision_record(state_path, id)?
     let .Some(record) = record_opt else { return rejected("NotFound") }
     let d = record.decision

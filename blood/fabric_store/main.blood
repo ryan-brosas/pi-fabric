@@ -136,7 +136,7 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
         let holder = args[5].clone()
         let now = std.num.parse_u64(args[6])?
         let expires_at = std.num.parse_u64(args[7])?
-        let outcome = raise_decision(state_path, id, title, holder, now, expires_at)?
+        let outcome = raise_decision(RaiseDecisionInput { state_path: state_path, id: id, title: title, holder: holder, now_ms: now, expires_at_ms: expires_at })?
         emit(outcome_json(outcome))?
         return 0u8
     }
@@ -146,7 +146,7 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
         let answered_by = args[4].clone()
         let text = args[5].clone()
         let now = std.num.parse_u64(args[6])?
-        let outcome = answer_decision(state_path, id, answered_by, text, now)?
+        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: text, now_ms: now })?
         emit(outcome_json(outcome))?
         return 0u8
     }
@@ -173,12 +173,13 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails
     1u8
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, bsqlite.Error } {
     let args = std.os.args()
     if args.len() == 0u64 {
         std.sys.Stdio.eprintln("fabric_store: expected transition or mesh")
         return 1u8
     }
+    if args[0] == "index-db" { return run_index_db_cli(args)? }
     if args[0] == "transition" {
         cmd_transition()?
         return 0u8
@@ -190,7 +191,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
     1u8
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, bsqlite.Error } {
     provide { std.sys.Host } {
         run_cli()?
     }
