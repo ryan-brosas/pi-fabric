@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { formatShortLockOwner, releaseShortLock, tryAcquireShortLock } from "../src/core/atomic-write.js";
+import {
+  encodeOwnerIdentityLine,
+  formatShortLockOwner,
+  releaseShortLock,
+  tryAcquireShortLock,
+} from "../src/core/atomic-write.js";
 import { DaemonIndexDb } from "../src/daemon/index-db.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { storageTransition } from "../src/verified/generated/storage.js";
@@ -325,6 +330,61 @@ describe("blood/fabric_store live differential and bidirectional store interop",
       expect(tsStore.get("locked-key")?.value).toEqual({ v: 1 });
     } finally {
       if (!released) releaseShortLock(lockPath, token);
+    }
+  });
+
+  it("recovers stale short-locks and abandoned claims on real filesystem without manual cleanup", () => {
+    const root = tempDir("pf-blood-stale-lock-");
+    const lockPath = path.join(root, ".lock");
+    const statePath = path.join(root, "state.json");
+    const staleAt = Date.now() - 60_000;
+    const staleDate = new Date(staleAt);
+
+    // 1. Portable POSIX case: stale partial lock + stale empty claim dir (> 30s old).
+    const staleClaim = path.join(root, `.lock.reap-999999-t${staleAt}-abandoned`);
+    fs.mkdirSync(lockPath, { mode: 0o700 });
+    fs.writeFileSync(path.join(lockPath, "owner"), "partial-owner\n", "utf8");
+    fs.utimesSync(lockPath, staleDate, staleDate);
+    fs.mkdirSync(staleClaim, { mode: 0o700 });
+    fs.utimesSync(staleClaim, staleDate, staleDate);
+
+    const recovered = JSON.parse(
+      runStore(["mesh", statePath, "put", "recovered", "any", '{"ok":true}', "blood-actor", "1700000000000"]),
+    );
+    expect(recovered).toEqual({ ok: true, plan: "PutNext", version: 1, highWater: 1 });
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(staleClaim)).toBe(false);
+    const tsStore = new MeshStore(root, 65_536, 100);
+    expect(tsStore.get("recovered")?.value).toEqual({ ok: true });
+
+    // 2. Linux procfs case: same-namespace dead PID (from exited child) reaped immediately
+    // even inside the 30s stale window, alongside a stale dead-owner claim directory.
+    if (process.platform === "linux") {
+      const exited = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+      expect(exited.status).toBe(0);
+      const deadPid = exited.pid!;
+      expect(deadPid).toBeGreaterThan(0);
+      expect(fs.existsSync(`/proc/${deadPid}/stat`)).toBe(false);
+
+      const identityLine = encodeOwnerIdentityLine();
+      const freshDeadOwner = `dead-token\n${deadPid}\n${Date.now()}\n${identityLine}\n`;
+      const staleDeadOwner = `stale-claim-token\n${deadPid}\n${staleAt}\n${identityLine}\n`;
+      const deadClaim = path.join(root, `.lock.reap-${deadPid}-t${staleAt}-dead`);
+
+      fs.mkdirSync(lockPath, { mode: 0o700 });
+      fs.writeFileSync(path.join(lockPath, "owner"), freshDeadOwner, "utf8");
+      fs.mkdirSync(deadClaim, { mode: 0o700 });
+      fs.writeFileSync(path.join(deadClaim, "owner"), staleDeadOwner, "utf8");
+
+      const started = Date.now();
+      const recoveredFast = JSON.parse(
+        runStore(["mesh", statePath, "put", "recovered-fast", "any", '{"fast":true}', "blood-actor", "1700000001000"]),
+      );
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(recoveredFast).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
+      expect(fs.existsSync(lockPath)).toBe(false);
+      expect(fs.existsSync(deadClaim)).toBe(false);
+      expect(tsStore.get("recovered-fast")?.value).toEqual({ fast: true });
     }
   });
 
