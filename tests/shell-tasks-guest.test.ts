@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -551,6 +552,75 @@ return await tools.call({ref: "tasks.wait", args: {id: started.details.taskId, t
         waiter: { status: "fulfilled", value: expect.objectContaining({ timedOut: false, task: expect.objectContaining({ status: "failed", exitCode: 7 }) }) },
       });
     } finally { clearTimeout(timer); await registry.close(); await jobs.close(); rmTempSync(cwd); }
+  }, 15000);
+
+  it("disables nested deadline AsyncLocalStorage on exit and skips it outside antigravity bridge waits", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-als-prog-"));
+    const store = new ProgramStore(programsDirectory(cwd));
+    const jobs = new FabricShellJobStore();
+    const registry = new ActionRegistry();
+    registry.register(new TasksProvider(jobs));
+    let service: FabricExecutionService | undefined;
+    registry.register(new ProgramsProvider(store, () => "typescript", (id) => service?.nestedProgramRunner(id)));
+    service = new FabricExecutionService(registry, normalizeFabricConfig({
+      approvals: { read: "allow", execute: "allow" },
+      executor: { timeoutMs: 1000, maxTimeoutMs: 15000 },
+      agents: { timeoutMs: 1000 },
+    }));
+    const execution = service;
+    const runSpy = vi.spyOn(AsyncLocalStorage.prototype, "run");
+    const disableSpy = vi.spyOn(AsyncLocalStorage.prototype, "disable");
+    const contextFor = (provider: string) => ({
+      cwd,
+      model: { provider },
+      sessionManager: { getSessionId: () => "guest-test", getSessionFile: () => undefined },
+    }) as unknown as ExtensionContext;
+    try {
+      await store.save({
+        name: "ok-nested",
+        code: 'await tools.call({ ref: "tasks.list", args: {} }); return "ok";',
+      }, "typescript");
+      await store.save({
+        name: "err-nested",
+        code: 'await tools.call({ ref: "tasks.list", args: {} }); throw new Error("boom");',
+      }, "typescript");
+      const executeNested = (provider: string, ref: string, hardTimeoutMs?: number) => execution.execute({
+        code: `return await programs.run({ ref: ${JSON.stringify(ref)} });`,
+        context: contextFor(provider),
+        signal: undefined,
+        parentToolCallId: `als-${provider}-${ref}-${hardTimeoutMs ?? "none"}`,
+        ...(hardTimeoutMs !== undefined ? { hardTimeoutMs } : {}),
+        onPartial() {},
+      });
+
+      const other = await executeNested("other", "ok-nested");
+      expect(other.success, JSON.stringify(other)).toBe(true);
+      expect(runSpy).toHaveBeenCalledTimes(0);
+      expect(disableSpy).toHaveBeenCalledTimes(0);
+
+      const capped = await executeNested("antigravity", "ok-nested", 5000);
+      expect(capped.success, JSON.stringify(capped)).toBe(true);
+      expect(runSpy).toHaveBeenCalledTimes(0);
+      expect(disableSpy).toHaveBeenCalledTimes(0);
+
+      const bridged = await executeNested("antigravity", "ok-nested");
+      expect(bridged.success, JSON.stringify(bridged)).toBe(true);
+      expect(runSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(disableSpy).toHaveBeenCalledTimes(1);
+
+      runSpy.mockClear();
+      disableSpy.mockClear();
+      const failed = await executeNested("antigravity", "err-nested");
+      expect(failed.success).toBe(false);
+      expect(runSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(disableSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      runSpy.mockRestore();
+      disableSpy.mockRestore();
+      await registry.close();
+      await jobs.close();
+      rmTempSync(cwd);
+    }
   }, 15000);
 });
 

@@ -1177,6 +1177,9 @@ export class FabricExecutionService {
       raise?: ((floorMs: number) => void) | undefined;
     };
     const outerDeadlineEntry: ActiveDeadlineBudget = { budget: bridgeWaitBudget };
+    const hasAntigravityBridgeWait =
+      options.hardTimeoutMs === undefined && options.context.model?.provider === "antigravity";
+    let invocationEnded = false;
     let nestedAncestorsStorage: AsyncLocalStorage<readonly ActiveDeadlineBudget[]> | undefined;
     const createMinimumTimeoutForHostCall = (
       waitBudget: BridgeWaitBudget,
@@ -1204,7 +1207,7 @@ export class FabricExecutionService {
       nestedTimeoutMs: number,
       ancestors: readonly ActiveDeadlineBudget[],
     ) => {
-      if (options.hardTimeoutMs !== undefined) return { options: {}, entry: undefined, dispose() {} };
+      if (!hasAntigravityBridgeWait) return { options: {}, entry: undefined, dispose() {} };
       const nestedBudget = new BridgeWaitBudget(
         options.context.model?.provider,
         nestedTimeoutMs,
@@ -1456,18 +1459,23 @@ export class FabricExecutionService {
         }
         // Guest span ids restart in each program; keep them distinct per run.
         const spanPrefix = `program-${nestedRuns}:`;
-        const parentAncestors = nestedAncestorsStorage?.getStore() ?? [outerDeadlineEntry];
+        const forwardNestedBridge: FabricHostCall = (ref, args, callSignal, humanWait) =>
+          (ref === "fabric.$spanStart" || ref === "fabric.$spanEnd") && typeof args.id === "string"
+            ? bridge(ref, { ...args, id: `${spanPrefix}${args.id}` }, callSignal, humanWait)
+            : bridge(ref, args, callSignal, humanWait);
+        const parentAncestors = hasAntigravityBridgeWait
+          ? (nestedAncestorsStorage?.getStore() ?? [outerDeadlineEntry])
+          : [];
         const nestedTimeoutMs = codeUsesOrchestration(source) ? orchestrationTimeoutMs : this.config.executor.timeoutMs;
         const nestedBudget = nestedBudgetFor(nestedTimeoutMs, parentAncestors);
         const nestedAncestors = nestedBudget.entry ? [...parentAncestors, nestedBudget.entry] : parentAncestors;
-        const nestedBridge: FabricHostCall = (ref, args, callSignal, humanWait) => {
-          const storage = nestedAncestorsStorage ??= new AsyncLocalStorage<readonly ActiveDeadlineBudget[]>();
-          return storage.run(nestedAncestors, () =>
-            (ref === "fabric.$spanStart" || ref === "fabric.$spanEnd") && typeof args.id === "string"
-              ? bridge(ref, { ...args, id: `${spanPrefix}${args.id}` }, callSignal, humanWait)
-              : bridge(ref, args, callSignal, humanWait),
-          );
-        };
+        const nestedBridge: FabricHostCall = nestedBudget.entry
+          ? (ref, args, callSignal, humanWait) => {
+              if (invocationEnded) return forwardNestedBridge(ref, args, callSignal, humanWait);
+              const storage = nestedAncestorsStorage ??= new AsyncLocalStorage<readonly ActiveDeadlineBudget[]>();
+              return storage.run(nestedAncestors, () => forwardNestedBridge(ref, args, callSignal, humanWait));
+            }
+          : forwardNestedBridge;
         let result: Awaited<ReturnType<typeof runtime.execute>>;
         try {
           result = await runtime.execute(source, nestedBridge, {
@@ -2106,7 +2114,7 @@ export class FabricExecutionService {
               pausesDeadline: options.hardTimeoutMs === undefined,
             },
           } : {}),
-          ...(options.hardTimeoutMs === undefined
+          ...(hasAntigravityBridgeWait
             ? { onDeadlineRaise: (raise: (floorMs: number) => void) => { outerDeadlineEntry.raise = raise; } }
             : {}),
           // A parent worker enforces this deadline if the call outlives it.
@@ -2131,6 +2139,9 @@ export class FabricExecutionService {
       }
       throw error;
     } finally {
+      invocationEnded = true;
+      nestedAncestorsStorage?.disable();
+      outerDeadlineEntry.raise = undefined;
       journal?.close();
       if (!nativeFinished) classifierUsages.push(...nativeTransaction.finish(false));
       this.#nestedRunners.delete(options.parentToolCallId);
