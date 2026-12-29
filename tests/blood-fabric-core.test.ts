@@ -319,3 +319,49 @@ it("builds and loads lazily and reports a concise benchmark", async () => {
   const batchTs = measure(rounds, () => { for (const doc of docs) tokenizeLexical(doc); }) / rounds;
   console.log(`Blood WASM vs TS: tokenize 2,000x ${tokWasm.toFixed(2)}ms vs ${tokTs.toFixed(2)}ms; normalize 10,000x ${formWasm.toFixed(2)}ms vs ${formTs.toFixed(2)}ms; batch tokenize 2,000 docs per-call WASM ${perCallWasm.toFixed(2)}ms vs batch WASM ${batchWasm.toFixed(2)}ms vs TS ${batchTs.toFixed(2)}ms; WASM ${readFileSync(defaultWasm).length} bytes`);
 }, 30_000);
+
+
+it("preserves digest and batch lexical parity with the optional WASM tokenizer", async () => {
+  const { warmBloodLexicalTokenizer, tokenizeLexicalBatch, tokenizeLexical: js } = await import("../src/memory/tokenize.js");
+  const { foldSessionDigest } = await import("../src/memory/digest.js");
+  const prior = process.env.PI_FABRIC_BLOOD_WASM;
+  try {
+    process.env.PI_FABRIC_BLOOD_WASM = "1";
+    expect(await warmBloodLexicalTokenizer()).toBe(true);
+    for (const texts of [["Hello WORLD 42", "other words"], ["ASCII first", "Tiếng Việt", "ASCII last"], ["one\x01two", "THREE"], Array.from({ length: 300 }, (_, i) => `entry ${i} long word`), ["", "", "words", ""]]) {
+      const entries = texts.map((text, index) => ({ sessionFile: "f", sessionId: "s", index, entryId: null, parentId: null, type: "message", role: null, toolName: null, text, timestamp: null, isError: false, truncated: false }));
+      for (const maxVocabularyBytes of [20, 100000]) {
+        const input = { sessionId: "s", file: "f", cwd: "c", entries, maxVocabularyBytes };
+        process.env.PI_FABRIC_BLOOD_WASM = "1";
+        const accelerated = foldSessionDigest(input);
+        expect(tokenizeLexicalBatch(texts)).toEqual(texts.map(js));
+        process.env.PI_FABRIC_BLOOD_WASM = "0";
+        expect(foldSessionDigest(input)).toEqual(accelerated);
+        expect(await warmBloodLexicalTokenizer()).toBe(false);
+      }
+    }
+  } finally {
+    if (prior === undefined) delete process.env.PI_FABRIC_BLOOD_WASM; else process.env.PI_FABRIC_BLOOD_WASM = prior;
+  }
+});
+
+
+it("falls back and caches a failed optional WASM load", async () => {
+  const { vi } = await import("vitest");
+  const prior = process.env.PI_FABRIC_BLOOD_WASM;
+  const load = vi.fn().mockRejectedValue(new Error("missing WASM"));
+  try {
+    process.env.PI_FABRIC_BLOOD_WASM = "1";
+    vi.resetModules();
+    vi.doMock("../src/core/blood-core-wasm.js", () => ({ loadBloodCoreWasm: load }));
+    const tokenizer = await import("../src/memory/tokenize.js");
+    expect(await tokenizer.warmBloodLexicalTokenizer()).toBe(false);
+    expect(await tokenizer.warmBloodLexicalTokenizer()).toBe(false);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(tokenizer.tokenizeLexicalBatch(["Hello", "Tiếng Việt"])).toEqual([["hello"], ["tiếng", "việt"]]);
+  } finally {
+    vi.doUnmock("../src/core/blood-core-wasm.js");
+    vi.resetModules();
+    if (prior === undefined) delete process.env.PI_FABRIC_BLOOD_WASM; else process.env.PI_FABRIC_BLOOD_WASM = prior;
+  }
+});

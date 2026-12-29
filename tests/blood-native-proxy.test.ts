@@ -463,3 +463,35 @@ describe("Blood PFU2 native proxy", () => {
     });
   }, 7000);
 });
+
+
+it("prefers the opt-in Blood executable and falls back to Rust", () => {
+  const target = `${process.platform}-${process.arch}`;
+  const dir = path.resolve("dist/bin");
+  const blood = path.join(dir, `pi-fabric-native-blood-${target}`);
+  const rust = path.join(dir, `pi-fabric-native-${target}`);
+  const env = { ...process.env };
+  const existing = fs.existsSync(blood) ? fs.readFileSync(blood) : undefined;
+  const mode = fs.existsSync(blood) ? fs.statSync(blood).mode : undefined;
+  try {
+    fs.accessSync(rust, fs.constants.X_OK);
+    delete process.env.PI_FABRIC_EXEC_BIN;
+    delete process.env.PI_FABRIC_NATIVE_BIN;
+    process.env.PI_FABRIC_NATIVE_BACKEND = "rust";
+    expect(resolveNativeExecBinary()).toBe(rust);
+    fs.writeFileSync(blood, "test", { mode: 0o755 });
+    fs.chmodSync(blood, 0o755);
+    process.env.PI_FABRIC_NATIVE_BACKEND = "blood";
+    expect(resolveNativeExecBinary()).toBe(blood);
+    fs.rmSync(blood);
+    process.env.PI_FABRIC_NATIVE_BACKEND = "rust";
+    expect(resolveNativeExecBinary()).toBe(rust);
+    process.env.PI_FABRIC_NATIVE_BACKEND = "blood";
+    expect(resolveNativeExecBinary()).toBe(rust);
+  } finally {
+    if (existing) { fs.writeFileSync(blood, existing); fs.chmodSync(blood, mode!); } else fs.rmSync(blood, { force: true });
+    for (const key of ["PI_FABRIC_EXEC_BIN", "PI_FABRIC_NATIVE_BIN", "PI_FABRIC_NATIVE_BACKEND"]) {
+      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
+    }
+  }
+});
