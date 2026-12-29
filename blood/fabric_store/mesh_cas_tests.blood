@@ -427,7 +427,7 @@ test "mesh short lock owner text pathname parent creation and error cleanup" {
 
 test "mesh short lock claim barrier and displaced owner release" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        let ctx = LockCtx { lock_path: "/.lock", parent_dir: "/", token: "mine", suffix: "1-2-3", temporary_name: "owner.1.2.0.tmp" }
+        let ctx = LockCtx { lock_path: "/.lock", parent_dir: "/", token: "mine", temporary_name: "owner.1.2.0.tmp" }
         std.sys.Fs.create_dir_mode("/.lock.reap-other", 448u32)?
         std.sys.Fs.write("/.lock.reap-other/owner", std.bytes.of_str("other\n2\n0\n"))?
         assert !try_acquire_short_lock(ctx, "mine\n1\n0\n")?
@@ -509,5 +509,377 @@ test "mesh rejects malformed snapshot field types without rewriting bytes" {
         assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": null}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
         assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": []}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
         assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": 1}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+    }
+}
+
+// Wrapping Fs keeps all operations deterministic and injects after mkdir, not before it.
+priv layer OwnerWriteFault(populate_other: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if !std.sys.Fs.exists("/fault-fired")? && path.starts_with("/.lock/owner.") && path.ends_with(".tmp") {
+            std.sys.Fs.write("/fault-fired", std.bytes.of_str("yes"))?
+            if populate_other { std.sys.Fs.write("/.lock/owner", std.bytes.of_str("other\n77\n0\n"))? }
+            // A partial temporary file must be removed too.
+            std.sys.Fs.write(path, std.bytes.of_str("partial"))?
+            fail std.sys.IoError { kind: .Denied, path: "/injected-owner-write" }
+        }
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "mesh failed owner write removes partial temporary and empty lock then put retries" {
+    provide { std.sys.MemFs, OwnerWriteFault(false), std.sys.Clock.Test } {
+        let failed = try {
+            let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Denied, path } => path == "/injected-owner-write",
+            _ => ?,
+        }
+        assert failed
+        assert !std.sys.Fs.exists("/.lock")?
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        assert !std.sys.Fs.exists("/.lock")?
+        assert std.sys.Clock.now() == 0u64
+    }
+}
+
+test "mesh failed owner write never removes another populated owner directory" {
+    provide { std.sys.MemFs, OwnerWriteFault(true), std.sys.Clock.Test } {
+        let failed = try {
+            let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Denied, path } => path == "/injected-owner-write",
+            _ => ?,
+        }
+        assert failed
+        assert std.sys.Fs.exists("/.lock")?
+        assert std.sys.Fs.read_text("/.lock/owner")? == "other\n77\n0\n"
+        assert std.sys.Fs.list("/.lock")?.len() == 1u64
+    }
+}
+
+priv fn test_lock_ctx() -> LockCtx {
+    LockCtx { lock_path: "/.lock", parent_dir: "/", token: "mine", temporary_name: "owner.1.2.0.tmp" }
+}
+
+priv fn seed_lock_file(directory: str, owner: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(directory, 448u32)?
+    if owner is .Some(text) { std.sys.Fs.write(std.path.join(directory, "owner"), std.bytes.of_str(text))? }
+}
+
+priv fn test_proc_stat(ticks: u64) -> str {
+    // Fields 3..22: comm deliberately contains embedded spaces AND a ')'.
+    "77 (a tricky) name) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 $ticks"
+}
+
+priv fn seed_procfs() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self/ns")?
+    std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
+    std.sys.Fs.write("/proc/sys/kernel/hostname", std.bytes.of_str(" test-host\n"))?
+    std.sys.Fs.write("/proc/sys/kernel/random/boot_id", std.bytes.of_str("test-boot\n"))?
+    std.sys.Fs.symlink("pid:[123]", "/proc/self/ns/pid")?
+    std.sys.Fs.write("/proc/stat", std.bytes.of_str("cpu 1 2 3\nbtime 100\n"))?
+    std.sys.Fs.write("/proc/self/stat", std.bytes.of_str(test_proc_stat(100u64)))?
+}
+
+priv fn test_identity() -> LockIdentity {
+    LockIdentity { hostname: "test-host", pid_namespace: .Some("pid:[123]"), boot_id: .Some("test-boot"), started_at: 101000.0 }
+}
+
+priv fn identity_owner(pid: i64, created: i64, identity: LockIdentity) -> str {
+    let line = encode_owner_identity(identity)
+    "other\n$pid\n$created\n$line\n"
+}
+
+priv fn seed_live_pid() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/77")?
+    std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(test_proc_stat(100u64)))?
+}
+
+priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let timeout = try {
+        with_short_lock_opts(path, ShortLockOpts { timeout_ms: 20u64, stale_ms: 30_000i64 }) { =>
+            assert false
+        }?
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        _ => ?,
+    }
+    assert timeout
+}
+
+test "mesh procfs identity roundtrips TS fourth line and parses last comm parenthesis" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        assert proc_started_at("self") == .Some(101_000i64)
+        let .Some(identity) = current_owner_identity() else { assert false; return }
+        assert identity.hostname == "test-host"
+        assert identity.pid_namespace == .Some("pid:[123]")
+        assert identity.boot_id == .Some("test-boot")
+        assert identity.started_at == 101000.0
+        let encoded = encode_owner_identity(identity)
+        assert encoded == "{\"hostname\":\"test-host\",\"pidNamespace\":\"pid:[123]\",\"bootId\":\"test-boot\",\"startedAt\":101000}"
+        let .Some(decoded) = decode_owner_identity(encoded) else { assert false; return }
+        assert same_namespace(decoded, identity)
+        assert decoded.started_at == identity.started_at
+        with_short_lock("/state.json") { =>
+            let lines = std.sys.Fs.read_text("/.lock/owner")?.lines()
+            assert lines[3] == encoded
+        }?
+        std.sys.Fs.write("/proc/self/stat", std.bytes.of_str("broken"))?
+        let .Some(without_start) = current_owner_identity() else { assert false; return }
+        assert without_start.boot_id.is_none()
+        std.sys.Fs.write("/proc/sys/kernel/hostname", std.bytes.of_str("  \n"))?
+        assert current_owner_identity().is_none()
+    }
+}
+
+test "mesh stale legacy dead PID recovered by rename claim and put succeeds" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        seed_lock_file("/.lock", .Some("other\n999999\n0\n"))?
+        std.sys.Clock.Test.advance(std.time.millis(30_001i64))
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        assert !std.sys.Fs.exists("/.lock")?
+        assert std.sys.Fs.list("/")?.len() == 2u64 // proc and state; no rename claim leaked.
+    }
+}
+
+test "mesh provably dead same namespace PID reaped before stale window by put" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        let owner = identity_owner(999999i64, 0i64, test_identity())
+        seed_lock_file("/.lock", .Some(owner.clone()))?
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        assert !std.sys.Fs.exists("/.lock")?
+        assert std.sys.Clock.now() == 1_000_000u64 // immediate recovery, no contention sleep.
+    }
+}
+
+test "mesh live matching PID within hold ceiling times out without deleting owner" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        seed_live_pid()?
+        let owner = identity_owner(77i64, 0i64, test_identity())
+        seed_lock_file("/.lock", .Some(owner.clone()))?
+        std.sys.Clock.Test.advance(std.time.millis(30_001i64))
+        assert_lock_timeout("/state.json")?
+        let failed_put = try {
+            let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true,
+            _ => ?,
+        }
+        assert failed_put
+        assert std.sys.Fs.read_text("/.lock/owner")? == owner
+        assert !std.sys.Fs.exists("/state.json")?
+    }
+}
+
+test "mesh PID reuse tolerance proves dead within stale window" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        seed_live_pid()?
+        let owner = identity_owner(77i64, 0i64, test_identity())
+        std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(test_proc_stat(300u64)))?
+        assert !short_lock_reapable(.Some(owner.clone()), .Some(0i64), 1i64, 30_000i64)
+        std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(test_proc_stat(301u64)))?
+        assert short_lock_reapable(.Some(owner.clone()), .Some(0i64), 1i64, 30_000i64)
+        seed_lock_file("/.lock", .Some(owner.clone()))?
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+    }
+}
+
+test "mesh namespaces and boot identities never use foreign PID liveness" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        let other_ns = test_identity()
+        other_ns.pid_namespace = .Some("pid:[456]")
+        let ns_owner = identity_owner(999999i64, 0i64, other_ns)
+        assert !short_lock_reapable(.Some(ns_owner.clone()), .Some(0i64), 1i64, 30_000i64)
+        assert !short_lock_reapable(.Some(ns_owner.clone()), .Some(0i64), 600_000i64, 30_000i64)
+        assert short_lock_reapable(.Some(ns_owner.clone()), .Some(0i64), 600_001i64, 30_000i64)
+        other_ns.started_at = 101000.5
+        let fractional_owner = identity_owner(999999i64, 0i64, other_ns)
+        assert !short_lock_reapable(.Some(fractional_owner), .Some(0i64), 30_001i64, 30_000i64)
+        let remote = test_identity()
+        remote.hostname = "remote-host"
+        assert !short_lock_reapable(.Some(identity_owner(999999i64, 0i64, remote)), .Some(0i64), 30_001i64, 30_000i64)
+        let old_boot = test_identity()
+        old_boot.boot_id = .Some("previous-boot")
+        let boot_owner = identity_owner(999999i64, 0i64, old_boot)
+        assert !short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 1i64, 30_000i64)
+        assert short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 30_001i64, 30_000i64)
+        std.sys.Fs.remove("/proc/self/stat")?
+        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 30_001i64, 30_000i64)
+        assert short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 600_001i64, 30_000i64)
+    }
+}
+
+test "mesh partial owners future timestamps and unknown procfs wait for safe age" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert !short_lock_reapable(.None, .None, 60_000i64, 30_000i64)
+        assert !short_lock_reapable(.None, .Some(30_000i64), 60_000i64, 30_000i64)
+        assert short_lock_reapable(.Some("partial\n"), .Some(29_999i64), 60_000i64, 30_000i64)
+        assert !short_lock_reapable(.Some("other\n\n999999\n"), .Some(60_000i64), 60_000i64, 30_000i64)
+        assert short_lock_reapable(.Some("other\ninvalid\n999999\n"), .Some(0i64), 60_000i64, 30_000i64)
+        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 60_000i64, 30_000i64)
+        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 700_000i64, 800_000i64)
+        seed_procfs()?
+        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 1i64, 30_000i64)
+        assert short_lock_reapable(.Some("other\n999999\n999999\n"), .Some(0i64), 60_000i64, 30_000i64)
+        assert decode_owner_identity("{\"hostname\":\"host\",\"pidNamespace\":5,\"startedAt\":1}").is_none()
+    }
+}
+
+test "mesh abandoned old claims dead and missing owners are swept before put" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        seed_lock_file("/.lock.reap-2-t0-dead", .Some("other\n999999\n0\n"))?
+        seed_lock_file("/.lock.reap-2-t0-empty", .None)?
+        seed_lock_file("/.lock.reap-old-format", .None)?
+        std.sys.Clock.Test.advance(std.time.millis(30_001i64))
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        assert !std.sys.Fs.exists("/.lock.reap-2-t0-dead")?
+        assert !std.sys.Fs.exists("/.lock.reap-2-t0-empty")?
+        assert !std.sys.Fs.exists("/.lock.reap-old-format")?
+        assert !std.sys.Fs.exists("/.lock")?
+    }
+}
+
+test "mesh fresh claim and stale displaced live claim stay acquisition barriers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        seed_live_pid()?
+        std.sys.Clock.Test.advance(std.time.millis(30_001i64))
+        seed_lock_file("/.lock.reap-2-t30001-fresh", .None)?
+        assert_lock_timeout("/state.json")?
+        assert std.sys.Fs.exists("/.lock.reap-2-t30001-fresh")?
+        std.sys.Fs.remove("/.lock.reap-2-t30001-fresh")?
+        let owner = identity_owner(77i64, 0i64, test_identity())
+        seed_lock_file("/.lock.reap-2-t0-live", .Some(owner.clone()))?
+        assert_lock_timeout("/state.json")?
+        assert std.sys.Fs.read_text("/.lock.reap-2-t0-live/owner")? == owner
+        assert !std.sys.Fs.exists("/.lock")?
+    }
+}
+
+test "mesh rename reaper restores mismatched inode and rotated owner without deleting" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_procfs()?
+        seed_live_pid()?
+        let old_owner: str = "other\n999999\n0\n"
+        seed_lock_file("/.lock", .Some(old_owner.clone()))?
+        let expected = ReapExpected { owner: .Some(old_owner.clone()), stat: std.sys.Fs.stat("/.lock")?, now: 30_001i64, stale_ms: 30_000i64 }
+        std.sys.Fs.remove("/.lock/owner")?
+        std.sys.Fs.remove("/.lock")?
+        let live = identity_owner(77i64, 0i64, test_identity())
+        seed_lock_file("/.lock", .Some(live.clone()))?
+        assert !reap_lock_by_rename_claim(test_lock_ctx(), expected)
+        assert std.sys.Fs.read_text("/.lock/owner")? == live
+        let rotated = ReapExpected { owner: .Some(old_owner.clone()), stat: std.sys.Fs.stat("/.lock")?, now: 30_001i64, stale_ms: 30_000i64 }
+        assert !reap_lock_by_rename_claim(test_lock_ctx(), rotated)
+        assert std.sys.Fs.read_text("/.lock/owner")? == live
+        assert std.sys.Fs.list("/")?.len() == 2u64
+    }
+}
+
+priv layer AcquireStatFault: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "/.lock" && !std.sys.Fs.exists("/stat-fault-fired")? {
+            std.sys.Fs.write("/stat-fault-fired", std.bytes.of_str("yes"))?
+            fail std.sys.IoError { kind: .Denied, path: "/injected-lock-stat" }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "mesh acquisition stat failure also removes empty lock and preserves error" {
+    provide { std.sys.MemFs, AcquireStatFault, std.sys.Clock.Test } {
+        let failed = try {
+            let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Denied, path } => path == "/injected-lock-stat",
+            _ => ?,
+        }
+        assert failed
+        assert !std.sys.Fs.exists("/.lock")?
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+    }
+}
+
+priv layer ClaimReadDenied: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.starts_with("/.lock.reap-") && path.ends_with("/owner") {
+            fail std.sys.IoError { kind: .Denied, path: path.clone() }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "mesh claim sweeper skips unreadable owner and obeys one second cadence" {
+    provide { std.sys.MemFs, ClaimReadDenied, std.sys.Clock.Test } {
+        seed_lock_file("/.lock.reap-2-t0-denied", .None)?
+        seed_lock_file("/.lock.reap-2-t0-too-soon", .None)?
+        let ctx = test_lock_ctx()
+        let last_sweep = 30_000i64
+        std.sys.Clock.Test.advance(std.time.millis(30_999i64))
+        assert !reap_stale_short_lock(ctx, 30_000i64, mut last_sweep)
+        assert last_sweep == 30_000i64
+        assert std.sys.Fs.exists("/.lock.reap-2-t0-too-soon")?
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+        assert !reap_stale_short_lock(ctx, 30_000i64, mut last_sweep)
+        assert last_sweep == 31_000i64
+        assert std.sys.Fs.exists("/.lock.reap-2-t0-denied")?
+        assert std.sys.Fs.exists("/.lock.reap-2-t0-too-soon")?
+    }
+}
+
+priv layer ClaimRestoreRace(revert_to_dead: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.starts_with("/.lock.reap-") && to == "/.lock" {
+            // A successor populated the canonical path before the rename-back.
+            seed_lock_file("/.lock", .Some("successor\n88\n30001\n"))?
+            if revert_to_dead {
+                std.sys.Fs.write(std.path.join(from, "owner"), std.bytes.of_str("other\n999999\n0\n"))?
+            }
+            fail std.sys.IoError { kind: .NotEmpty, path: to.clone() }
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    seed_procfs()?
+    seed_live_pid()?
+    let live = identity_owner(77i64, 0i64, test_identity())
+    seed_lock_file("/.lock", .Some(live.clone()))?
+    let expected = ReapExpected { owner: .Some("other\n999999\n0\n"), stat: std.sys.Fs.stat("/.lock")?, now: 30_001i64, stale_ms: 30_000i64 }
+    let claim = claim_path("/.lock")
+    assert !reap_lock_by_rename_claim(test_lock_ctx(), expected)
+    assert std.sys.Fs.read_text("/.lock/owner")? == "successor\n88\n30001\n"
+    if revert_to_dead { assert !std.sys.Fs.exists(claim)? } else {
+        assert std.sys.Fs.read_text(std.path.join(claim, "owner"))? == live
+    }
+}
+
+test "mesh failed rename back leaves displaced live claim never deletes it" {
+    provide { std.sys.MemFs, ClaimRestoreRace(false), std.sys.Clock.Test } {
+        test_restore_race(false)?
+    }
+}
+
+test "mesh failed rename back deletes only after a second positive stale verification" {
+    provide { std.sys.MemFs, ClaimRestoreRace(true), std.sys.Clock.Test } {
+        test_restore_race(true)?
     }
 }

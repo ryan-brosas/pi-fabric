@@ -262,13 +262,22 @@ priv fn save_state(path: str, state: MeshState) needs { std.sys.Fs } fails { std
     std.sys.Fs.write_durable(path, bytes, std.os.SyncMode.Stable)?
 }
 
-priv const MESH_LOCK_TIMEOUT_MS: u64 = 5000u64
+priv const MESH_LOCK_TIMEOUT_MS: u64 = 10_000u64
+priv const MESH_STALE_LOCK_MS: i64 = 30_000i64
+priv const SHORT_LOCK_MAX_HOLD_MS: i64 = 600_000i64
+priv const CLAIM_SWEEP_INTERVAL_MS: i64 = 1000i64
+priv const PID_START_TOLERANCE_MS: i64 = 2000i64
+
+@derive(Copy)
+priv struct ShortLockOpts {
+    timeout_ms: u64 = MESH_LOCK_TIMEOUT_MS,
+    stale_ms: i64 = MESH_STALE_LOCK_MS,
+}
 
 priv struct LockCtx {
     lock_path: str,
     parent_dir: str,
     token: str,
-    suffix: str,
     temporary_name: str,
 }
 
@@ -304,11 +313,9 @@ priv fn owns_lock(ctx: LockCtx, source: str) -> bool needs { std.sys.Fs } {
 }
 
 // Rename before deleting, then recheck: a replaced canonical path is never ours.
-priv fn take_own_lock(ctx: LockCtx, source: str) -> bool needs { std.sys.Fs } {
+priv fn take_own_lock(ctx: LockCtx, source: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !owns_lock(ctx, source) { return false }
-    let trash = ctx.lock_path.clone()
-    trash.push(".reap-rel-")
-    trash.push(ctx.suffix)
+    let trash = claim_path(ctx.lock_path)
     if !rename_quiet(source, trash) { return false }
     if !owns_lock(ctx, trash) {
         let _ = rename_quiet(trash, source)
@@ -361,14 +368,23 @@ priv fn try_acquire_short_lock(ctx: LockCtx, owner_text: str) -> bool needs { st
         _ => ?,
     }
     if !created_dir { return false }
-    let created = std.sys.Fs.stat(ctx.lock_path)?
     let tmp = std.path.join(ctx.lock_path, ctx.temporary_name)
-    let published = try {
+    let owner_path = std.path.join(ctx.lock_path, "owner")
+    let (created, published) = try {
+        let created = std.sys.Fs.stat(ctx.lock_path)?
         std.sys.Fs.write(tmp, std.bytes.of_str(owner_text))?
-        publish_owner(tmp, std.path.join(ctx.lock_path, "owner"))?
+        (created, publish_owner(tmp, owner_path)?)
     } catch {
-        std.sys.IoError { kind: .NotFound, .. } => false,
-        _ => ?,
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let _ = remove_quiet(tmp)
+            return false
+        },
+        error => {
+            let _ = remove_quiet(tmp)
+            // Fs.remove only removes EMPTY directories. Never recursively remove this path.
+            if !exists_quiet(owner_path) { let _ = remove_quiet(ctx.lock_path) }
+            fail error
+        },
     }
     let _ = remove_quiet(tmp)
     // Publication lost to another owner: never touch the canonical directory.
@@ -391,13 +407,304 @@ priv fn try_acquire_short_lock(ctx: LockCtx, owner_text: str) -> bool needs { st
     false
 }
 
+priv fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    // Unknown existence is not permission to remove someone else's lock.
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+}
+
+priv fn lock_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn decimal_ms(text: str) -> Option<i64> {
+    if text.is_empty() { return .None }
+    for c in text.chars() { if c < 48u32 || c > 57u32 { return .None } }
+    try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn read_trimmed(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)?.trim() } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    if text.is_empty() || text.len() > limit { .None } else { .Some(text) }
+}
+
+priv fn proc_started_at(pid: str) -> Option<i64> needs { std.sys.Fs } {
+    let .Some(boot_text) = read_trimmed("/proc/stat", std.u64.MAX) else { return .None }
+    let boot: Option<i64> = .None
+    for line in boot_text.lines() {
+        if line.starts_with("btime ") { boot = decimal_ms(line[6u64..line.len()].trim()) }
+    }
+    let .Some(seconds) = boot else { return .None }
+    if seconds <= 0i64 || seconds > std.i64.MAX / 1000i64 { return .None }
+    let .Some(stat) = read_trimmed("/proc/$pid/stat", std.u64.MAX) else { return .None }
+    // comm can contain spaces and parentheses: only the LAST ')' ends it.
+    let tail: u64 = 0u64
+    for i in 0..stat.len() { if stat.byte(i) == 41u8 { tail = i + 2u64 } }
+    if tail == 0u64 || tail > stat.len() { return .None }
+    let fields = stat[tail..stat.len()].clone().split(" ")
+    if fields.len() <= 19u64 { return .None }
+    let .Some(ticks) = decimal_ms(fields[19]) else { return .None }
+    if ticks > (std.i64.MAX - 50i64) / 1000i64 { return .None }
+    let offset = (ticks * 1000i64 + 50i64) / 100i64
+    if seconds * 1000i64 > std.i64.MAX - offset { return .None }
+    .Some(seconds * 1000i64 + offset)
+}
+
+priv struct LockIdentity {
+    hostname: str,
+    pid_namespace: Option<str>,
+    boot_id: Option<str>,
+    started_at: f64,
+}
+
+priv fn current_owner_identity() -> Option<LockIdentity> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(hostname) = read_trimmed("/proc/sys/kernel/hostname", 255u64) else { return .None }
+    let pid_namespace: Option<str> = try {
+        let ns = std.sys.Fs.read_link("/proc/self/ns/pid")?
+        if ns.is_empty() || ns.len() > 128u64 { .None } else { .Some(ns) }
+    } catch { std.sys.IoError { .. } => .None }
+    let boot_id = read_trimmed("/proc/sys/kernel/random/boot_id", 128u64)
+    let started = proc_started_at("self")
+    if started.is_none() { boot_id = .None }
+    .Some(LockIdentity {
+        hostname: hostname, pid_namespace: pid_namespace, boot_id: boot_id,
+        started_at: (started ?? lock_now_ms()).to_f64(),
+    })
+}
+
+priv fn encode_owner_identity(identity: LockIdentity) -> str {
+    let text: str = "{\"hostname\":"
+    text.push(json_string(identity.hostname))
+    if identity.pid_namespace is .Some(ns) {
+        text.push(",\"pidNamespace\":")
+        text.push(json_string(ns))
+    }
+    if identity.boot_id is .Some(boot) {
+        text.push(",\"bootId\":")
+        text.push(json_string(boot))
+    }
+    text.push(",\"startedAt\":")
+    let started = identity.started_at
+    if started >= -9_007_199_254_740_991.0 && started <= 9_007_199_254_740_991.0 && started == started.to_i64().to_f64() {
+        std.text.push_i64(mut text, started.to_i64())
+    } else { text.push(std.json.encode(started)) }
+    text.push("}")
+    text
+}
+
+priv fn bounded_json_string(node: std.json.Value, limit: u64) -> Option<str> {
+    let .Some(text) = node.as_str() else { return .None }
+    if text.is_empty() || text.len() > limit { .None } else { .Some(text) }
+}
+
+priv fn decode_owner_identity(line: str) -> Option<LockIdentity> {
+    if line.len() > 1024u64 || !line.starts_with("{") { return .None }
+    let node = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(host) = node.get_view("hostname") else { return .None }
+    let .Some(hostname) = bounded_json_string(host, 255u64) else { return .None }
+    let pid_namespace: Option<str> = .None
+    if node.get_view("pidNamespace") is .Some(ns) {
+        let .Some(value) = bounded_json_string(ns, 128u64) else { return .None }
+        pid_namespace = .Some(value)
+    }
+    let boot_id: Option<str> = .None
+    if node.get_view("bootId") is .Some(boot) {
+        let .Some(value) = bounded_json_string(boot, 128u64) else { return .None }
+        boot_id = .Some(value)
+    }
+    let .Some(start) = node.get_view("startedAt") else { return .None }
+    let .Some(started_at) = start.as_f64() else { return .None }
+    .Some(LockIdentity { hostname: hostname, pid_namespace: pid_namespace, boot_id: boot_id, started_at: started_at })
+}
+
+priv struct ShortLockOwner {
+    pid: Option<i64>,
+    created_at: Option<i64>,
+    identity: Option<LockIdentity>,
+}
+
+priv fn parse_short_lock_owner(text: Option<str>) -> ShortLockOwner {
+    let lines = (text ?? "").lines()
+    let pid: Option<i64> = .None
+    if lines.len() > 1u64 {
+        if decimal_ms(lines[1].trim()) is .Some(value) { if value > 0i64 { pid = .Some(value) } }
+    }
+    ShortLockOwner {
+        pid: pid,
+        created_at: if lines.len() > 2u64 { decimal_ms(lines[2].trim()) } else { .None },
+        identity: if lines.len() > 3u64 { decode_owner_identity(lines[3].trim()) } else { .None },
+    }
+}
+
+priv fn same_namespace(owner: LockIdentity, local: LockIdentity) -> bool {
+    owner.hostname == local.hostname && owner.pid_namespace == local.pid_namespace && owner.boot_id == local.boot_id
+}
+
+@derive(Copy)
+priv enum LockLiveness { Alive, Dead, Unknown }
+
+priv fn proc_liveness(pid: i64, identity: Option<LockIdentity>) -> LockLiveness needs { std.sys.Fs } {
+    let available = try { std.sys.Fs.exists("/proc/self/stat")? } catch { std.sys.IoError { .. } => false }
+    if !available { return .Unknown }
+    let path: str = "/proc/$pid/stat"
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return .Unknown }
+    if !present { return .Dead }
+    // An unreadable process file proves nothing. An existing legacy PID is alive.
+    if identity is .Some(owner) {
+        let readable = try { std.sys.Fs.read_text(path)?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .Dead,
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        if !readable { return .Unknown }
+        if owner.boot_id.is_some() {
+            if proc_started_at("$pid") is .Some(actual) {
+                let delta = actual.to_f64() - owner.started_at
+                if delta > PID_START_TOLERANCE_MS.to_f64() || delta < -PID_START_TOLERANCE_MS.to_f64() { return .Dead }
+            }
+        }
+    }
+    .Alive
+}
+
+priv fn short_lock_reapable(owner_text: Option<str>, lock_modified_ms: Option<i64>, now: i64, stale_ms: i64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let owner = parse_short_lock_owner(owner_text)
+    let since: Option<i64> = match owner.created_at {
+        .Some(created) if created <= now => .Some(created),
+        _ => lock_modified_ms,
+    }
+    let .Some(since_ms) = since else { return false }
+    let age = now - since_ms
+    let .Some(pid) = owner.pid else { return age > stale_ms }
+    let same = false
+    let self_identity = current_owner_identity()
+    if owner.identity is .Some(identity) {
+        if self_identity is .Some(local) { same = same_namespace(identity, local) }
+    }
+    if age <= stale_ms {
+        return same && proc_liveness(pid, owner.identity) is .Dead
+    }
+    let ceiling = std.num.max(SHORT_LOCK_MAX_HOLD_MS, stale_ms)
+    if age > ceiling { return true }
+    if owner.identity is .Some(identity) {
+        if same { return proc_liveness(pid, owner.identity) is .Dead }
+        if self_identity is .Some(local) {
+            if identity.hostname == local.hostname && identity.boot_id.is_some() && local.boot_id.is_some() && identity.boot_id != local.boot_id {
+                return true
+            }
+        }
+        // Remote namespaces/hosts cannot be signalled: creation is the heartbeat.
+        return false
+    }
+    proc_liveness(pid, .None) is .Dead
+}
+
+priv fn claim_path(lock_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(".lock")
+    let now = lock_now_ms()
+    let mono = std.sys.Clock.now()
+    "$lock_path.reap-$pid-t$now-$nonce-$mono"
+}
+
+priv fn same_lock_inode(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn remove_claim(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let children = std.sys.Fs.list(path)?
+        for child in children { std.sys.Fs.remove(std.path.join(path, child.name))? }
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct ReapExpected {
+    owner: Option<str>,
+    stat: std.sys.Stat,
+    now: i64,
+    stale_ms: i64,
+}
+
+priv fn verify_claim(path: str, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    read_owner_text(path) == expected.owner && short_lock_reapable(expected.owner, .Some(stat.modified.ns / 1_000_000i64), expected.now, expected.stale_ms)
+}
+
+priv fn reap_lock_by_rename_claim(ctx: LockCtx, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let claim = claim_path(ctx.lock_path)
+    if !rename_quiet(ctx.lock_path, claim) { return false }
+    let claimed: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(claim)?) } catch { std.sys.IoError { .. } => .None }
+    let inode_matches = match claimed { .Some(stat) => same_lock_inode(stat, expected.stat), .None => false }
+    if !inode_matches {
+        let _ = rename_quiet(claim, ctx.lock_path)
+        return false
+    }
+    if !verify_claim(claim, expected) {
+        if !rename_quiet(claim, ctx.lock_path) && verify_claim(claim, expected) { let _ = remove_claim(claim) }
+        return false
+    }
+    remove_claim(claim)
+}
+
+priv fn claim_stamp(name: str) -> Option<i64> {
+    let parts = name.split("-")
+    for i in 1u64..parts.len() {
+        let part = parts[i]
+        if part.starts_with("t") && part.len() > 1u64 && part.len() <= 16u64 && i + 1u64 < parts.len() && !parts[i + 1u64].is_empty() {
+            if decimal_ms(part[1u64..part.len()]) is .Some(stamp) { return .Some(stamp) }
+        }
+    }
+    .None
+}
+
+priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let claims = try { std.sys.Fs.list(ctx.parent_dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in claims {
+        if !entry.name.starts_with(".lock.reap-") { continue }
+        let claim = std.path.join(ctx.parent_dir, entry.name)
+        let stat = try { std.sys.Fs.stat(claim)? } catch { std.sys.IoError { .. } => continue }
+        let modified = stat.modified.ns / 1_000_000i64
+        let since = claim_stamp(entry.name) ?? modified
+        if now - since <= stale_ms { continue }
+        let owner: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(claim, "owner"))?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            std.sys.IoError { .. } | std.Malformed { .. } => continue,
+        }
+        if short_lock_reapable(owner, .Some(modified), now, stale_ms) { let _ = remove_claim(claim) }
+    }
+}
+
+priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = lock_now_ms()
+    if now - last_sweep_ms >= CLAIM_SWEEP_INTERVAL_MS {
+        last_sweep_ms = now
+        sweep_stale_lock_claims(ctx, now, stale_ms)
+    }
+    // Pin the judged inode BEFORE reading the owner; the rename must claim it.
+    let stat = try { std.sys.Fs.stat(ctx.lock_path)? } catch { std.sys.IoError { .. } => return false }
+    let owner = read_owner_text(ctx.lock_path)
+    if !short_lock_reapable(owner, .Some(stat.modified.ns / 1_000_000i64), now, stale_ms) { return false }
+    if read_owner_text(ctx.lock_path) != owner { return false }
+    reap_lock_by_rename_claim(ctx, ReapExpected { owner: owner, stat: stat, now: now, stale_ms: stale_ms })
+}
+
 priv fn with_short_lock<R>(state_path: str, f: () -> R from { f } fails E) -> R
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    with_short_lock_opts(state_path, ShortLockOpts {}) { => f()? }?
+}
+
+priv fn with_short_lock_opts<R>(state_path: str, opts: ShortLockOpts, f: () -> R from { f } fails E) -> R
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
     let parent_dir = lock_parent_for(state_path)
     let lock_path = lock_path_for(state_path)
     if parent_dir != "." && parent_dir != "/" { std.sys.Fs.make_dir_all(parent_dir)? }
     let start_ns = std.sys.Clock.now()
     let attempts = 0u64
+    let last_sweep_ms: i64 = 0i64
     loop {
         let (pid, nonce) = std.sys.Fs.temp_seed(".lock")
         let mono = std.sys.Clock.now()
@@ -405,18 +712,22 @@ priv fn with_short_lock<R>(state_path: str, f: () -> R from { f } fails E) -> R
         let token: str = "blood-$suffix-$attempts"
         let ctx = LockCtx {
             lock_path: lock_path.clone(), parent_dir: parent_dir.clone(), token: token.clone(),
-            suffix: suffix, temporary_name: "owner.$pid.$nonce.$attempts.tmp",
+            temporary_name: "owner.$pid.$nonce.$attempts.tmp",
         }
-        let wall = std.sys.Clock.wall()
-        let wall_ms = if wall.ns > 0i64 { wall.ns / 1_000_000i64 } else { 0i64 }
+        let wall_ms = lock_now_ms()
         let pid_val = if pid > 0i32 { pid } else { 1i32 }
         let owner_text: str = "$token\n$pid_val\n$wall_ms\n"
+        if current_owner_identity() is .Some(identity) {
+            owner_text.push(encode_owner_identity(identity))
+            owner_text.push("\n")
+        }
         if try_acquire_short_lock(ctx, owner_text)? {
             defer release_short_lock(ctx)
             return f()?
         }
+        if reap_stale_short_lock(ctx, opts.stale_ms, mut last_sweep_ms) { continue }
         let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
-        if elapsed_ms >= MESH_LOCK_TIMEOUT_MS || (elapsed_ms == 0u64 && attempts >= 200u64) {
+        if elapsed_ms >= opts.timeout_ms || (elapsed_ms == 0u64 && attempts >= 200u64) {
             fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: lock_path.clone() }
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
