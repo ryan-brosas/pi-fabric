@@ -335,3 +335,28 @@ test "chain pipeline and input size boundaries" {
     cmd.push("x")
     assert parse(cmd).is_none()
 }
+
+test "fuzz shell parser" (seed: u64, mut t: std.Tape) {
+    let word = if t.pick(2) == 0 { "hé🚀" } else { "two words" }
+    let command = "env '"
+    command.push(word)
+    command.push("' 2>/dev/null | env && true")
+    let .Some(valid) = parse(command) else { assert false; return }
+    assert valid.pipelines.len() == 2 && valid.pipelines[0].stages.len() == 2
+    assert valid.pipelines[0].stages[0].argv[1] == word
+    let b = std.bytes.Bytes.new()
+    let n = t.pick(128)
+    assert n < 128
+    for _ in 0..n { b.push_byte(t.pick(256).to_u8()) }
+    {
+        let .Ok(s) = try b.to_str() else { return }
+        if parse(s) is .Some(plan) {
+            assert !plan.pipelines.is_empty()
+            assert plan.ops.len() + 1 == plan.pipelines.len()
+            for p in plan.pipelines {
+                assert !p.stages.is_empty() && p.stages.len() <= 16
+                for stage in p.stages { assert !stage.argv.is_empty() && !stage.argv[0].is_empty() }
+            }
+        }
+    }
+}

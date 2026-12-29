@@ -249,3 +249,26 @@ test "astral values use two UTF-16 units and identity value count is capped" {
     append_identity(mut out, 131072, "", pairs)
     assert out.byte(5) == 1 && out.byte(6) == 0
 }
+
+test "fuzz window inputs" (seed: u64, mut t: std.Tape) {
+    let value = if t.pick(2) == 0 { b"h\xc3\xa9\xf0\x9f\x9a\x80" } else { b"abcdefg" }
+    let .Some(clean) = sanitize_value(value) else { assert false; return }
+    assert clean.len() == value.len()
+    for i in 0..value.len() { assert clean[i] == value[i] }
+    let names = parse_spec("MY_SOCK, MY_MUX_*")
+    assert names.len() == 2 && is_extra("MY_SOCK", names) && is_extra("MY_MUX_PANE", names)
+    let b = std.bytes.Bytes.new()
+    let n = t.pick(128)
+    assert n < 128
+    for _ in 0..n { b.push_byte(t.pick(256).to_u8()) }
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    let _clean = sanitize_value(bytes)
+    {
+        let .Ok(s) = try std.text.from_utf8_slice(bytes) else { return }
+        let names = parse_spec(s)
+        assert names.len() <= MAX_EXTRA_NAMES
+        for name in names { assert !name.is_empty() }
+        let _valid = name_valid(s)
+        let _reserved = name_reserved(s)
+    }
+}

@@ -253,3 +253,17 @@ test "Node routing applies first argument flags and end-of-options" {
     assert !valid_build_hash("1234567\n")
     assert valid_build_hash(" 12345678\n")
 }
+
+test "fuzz frame inputs" (seed: u64, mut t: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    let n = t.pick(128)
+    for _ in 0..n { b.push_byte(t.pick(256).to_u8()) }
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    let _frame = parse_header(bytes)
+    let _reexec = decode_reexec(bytes)
+    let tag = t.pick(256).to_u8()
+    let len = if t.pick(2) == 0 { (MAX_FRAME - t.pick(3)).to_u32() } else { t.pick(MAX_FRAME + 1).to_u32() }
+    let wire = header(tag, len)
+    let .Some(h) = parse_header(wire) else { assert false; return }
+    assert h.tag == tag && h.len == len
+}

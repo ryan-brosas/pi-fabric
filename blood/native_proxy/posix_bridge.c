@@ -29,8 +29,8 @@ extern char **environ;
 #endif
 
 static int copy_cstr(const uint8_t *p, size_t n, char *out, size_t cap) {
-    if (n >= cap || memchr(p, 0, n)) return -1;
-    memcpy(out, p, n);
+    if (n >= cap || (n && (!p || memchr(p, 0, n)))) return -1;
+    if (n) memcpy(out, p, n);
     out[n] = 0;
     return 0;
 }
@@ -184,7 +184,7 @@ static void on_signal(int sig) {
     errno = saved_errno;
 }
 int pf_posix_setup_signals(void) {
-    if (pipe(sig_pipe) < 0) return -1;
+    if (sig_pipe[0] >= 0 || pipe(sig_pipe) < 0) return -1;
     for (int i = 0; i < 2; i++) {
         int flags = fcntl(sig_pipe[i], F_GETFL);
         int fdflags = fcntl(sig_pipe[i], F_GETFD);
@@ -199,9 +199,20 @@ int pf_posix_setup_signals(void) {
     sa.sa_handler = on_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
-    if (sigaction(SIGWINCH, &sa, NULL) || sigaction(SIGTERM, &sa, NULL) ||
-        sigaction(SIGHUP, &sa, NULL) || sigaction(SIGCONT, &sa, NULL)) return -1;
-    signal(SIGPIPE, SIG_IGN);
+    const int signals[] = {SIGWINCH, SIGTERM, SIGHUP, SIGCONT, SIGPIPE};
+    struct sigaction old[5];
+    size_t installed = 0;
+    for (; installed < 5; installed++) {
+        if (installed == 4) sa.sa_handler = SIG_IGN;
+        if (sigaction(signals[installed], &sa, &old[installed]) < 0) {
+            int err = errno;
+            while (installed) { installed--; (void)sigaction(signals[installed], &old[installed], NULL); }
+            sig_pipe_write = -1;
+            close(sig_pipe[0]); close(sig_pipe[1]); sig_pipe[0] = sig_pipe[1] = -1;
+            errno = err;
+            return -1;
+        }
+    }
     return 0;
 }
 void pf_posix_ignore_sigpipe(void) { signal(SIGPIPE, SIG_IGN); }
@@ -254,6 +265,7 @@ int pf_posix_editor(const uint8_t *args, size_t args_len, const uint8_t *cwd, si
     memcpy(storage, args, args_len);
     size_t count = 0;
     for (size_t i = 0; i < args_len; i++) if (!storage[i]) count++;
+    if (count > SIZE_MAX - 2) { free(storage); return -1; }
     char **argv = calloc(count + 2, sizeof(*argv));
     if (!argv) { free(storage); return -1; }
     size_t j = 0;
@@ -363,13 +375,14 @@ static void on_worker_child(int sig) {
     errno = saved;
 }
 int pf_posix_worker_init(void) {
-    if (pipe(worker_sigchld_pipe) < 0) return -1;
+    if (worker_sigchld_pipe[0] >= 0 || pipe(worker_sigchld_pipe) < 0) return -1;
     for (int i = 0; i < 2; i++) {
         int flags = fcntl(worker_sigchld_pipe[i], F_GETFL);
         int fdflags = fcntl(worker_sigchld_pipe[i], F_GETFD);
         if (flags < 0 || fdflags < 0 || fcntl(worker_sigchld_pipe[i], F_SETFL, flags | O_NONBLOCK) < 0 ||
             fcntl(worker_sigchld_pipe[i], F_SETFD, fdflags | FD_CLOEXEC) < 0) {
-            close(worker_sigchld_pipe[0]); close(worker_sigchld_pipe[1]); return -1;
+            close(worker_sigchld_pipe[0]); close(worker_sigchld_pipe[1]);
+            worker_sigchld_pipe[0] = worker_sigchld_pipe[1] = -1; return -1;
         }
     }
     worker_sigchld_write = worker_sigchld_pipe[1];
@@ -378,15 +391,27 @@ int pf_posix_worker_init(void) {
     sa.sa_handler = on_worker_child;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_NOCLDSTOP;
-    if (sigaction(SIGCHLD, &sa, NULL) < 0) return -1;
+    struct sigaction old_chld;
+    int installed = 0;
+    if (sigaction(SIGCHLD, &sa, &old_chld) < 0) goto worker_fail;
+    installed = 1;
     char name[] = "/tmp/pi-fabric-pfx-XXXXXX";
     frame_lock = mkstemp(name);
-    if (frame_lock < 0) return -1;
+    if (frame_lock < 0) goto worker_fail;
     (void)unlink(name);
-    if (fcntl(frame_lock, F_SETFD, FD_CLOEXEC) < 0) { close(frame_lock); frame_lock = -1; return -1; }
+    if (fcntl(frame_lock, F_SETFD, FD_CLOEXEC) < 0) goto worker_fail;
     (void)chdir("/");
     signal(SIGPIPE, SIG_IGN);
     return 0;
+worker_fail:;
+    int err = errno;
+    if (installed) (void)sigaction(SIGCHLD, &old_chld, NULL);
+    worker_sigchld_write = -1;
+    if (frame_lock >= 0) { close(frame_lock); frame_lock = -1; }
+    close(worker_sigchld_pipe[0]); close(worker_sigchld_pipe[1]);
+    worker_sigchld_pipe[0] = worker_sigchld_pipe[1] = -1;
+    errno = err;
+    return -1;
 }
 int pf_posix_worker_wait_readable(void) {
     struct pollfd fds[2] = {{0, POLLIN, 0}, {worker_sigchld_pipe[0], POLLIN, 0}};
@@ -419,9 +444,15 @@ int pf_posix_worker_fork(void) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_job_cancel;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGUSR1, &sa, NULL) < 0) return -1;
+    struct sigaction old_usr1;
+    if (sigaction(SIGUSR1, &sa, &old_usr1) < 0) return -1;
     job_cancelled = 0;
     pid_t pid = fork();
+    if (pid != 0) {
+        int err = errno;
+        (void)sigaction(SIGUSR1, &old_usr1, NULL);
+        errno = err;
+    }
     if (pid == 0) {
         signal(SIGCHLD, SIG_DFL);
         worker_sigchld_write = -1;
@@ -437,13 +468,13 @@ int pf_posix_worker_fork(void) {
                     fcntl(wake[i], F_SETFD, fdflags | FD_CLOEXEC) < 0) ok = 0;
             }
             if (ok) { job_wake_read = wake[0]; job_wake_write = wake[1]; }
-            else { close(wake[0]); close(wake[1]); }
-        }
+            else { close(wake[0]); close(wake[1]); _exit(127); }
+        } else _exit(127);
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_job_child;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_NOCLDSTOP;
-        (void)sigaction(SIGCHLD, &sa, NULL);
+        if (sigaction(SIGCHLD, &sa, NULL) < 0) _exit(127);
     }
     return (int)pid;
 }
@@ -560,6 +591,7 @@ int pf_posix_spawn(const uint8_t *args, size_t an, const uint8_t *cwd, size_t cn
     if (!an || args[an - 1] || !args[0] || (sn && sets[sn - 1]) || (un && unsets[un - 1])) return -1;
     char dir[4096];
     if (copy_cstr(cwd, cn, dir, sizeof(dir)) < 0) return -1;
+    if (sn > SIZE_MAX - an || un > SIZE_MAX - an - sn) return -1;
     char *buf = malloc(an + sn + un);
     if (!buf) return -1;
     memcpy(buf, args, an);

@@ -22,3 +22,10 @@ test "PFX2 limit boundaries" {
     assert env(64)
     assert !env(65)
 }
+
+test "fuzz limit predicates" (seed: u64, mut t: std.Tape) {
+    let n = if t.pick(2) == 0 { t.pick(65540) } else { t.pick(std.u64.MAX) }
+    assert payload(n) == (n >= 16 && n <= 65536)
+    assert argv(n) == (n >= 1 && n <= 256)
+    assert env(n) == (n <= 64)
+}
