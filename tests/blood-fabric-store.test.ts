@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   encodeOwnerIdentityLine,
   formatShortLockOwner,
+  lockOwnerProvablyDead,
   releaseShortLock,
   tryAcquireShortLock,
 } from "../src/core/atomic-write.js";
@@ -508,6 +509,68 @@ describe.skipIf(!requireBlood && !explicitBin && !canRun)("blood/fabric_store li
     }
   });
 
+  it("matches TS by preserving dead-PID locks with foreign or incomplete namespace identity", async () => {
+    const exited = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore", timeout: 5_000 });
+    expect(exited.status).toBe(0);
+    const deadPid = exited.pid!;
+    expect(deadPid).toBeGreaterThan(0);
+    expect(() => process.kill(deadPid, 0)).toThrowError(expect.objectContaining({ code: "ESRCH" }));
+
+    const local = JSON.parse(encodeOwnerIdentityLine()) as {
+      hostname: string; pidNamespace?: string; bootId?: string; startedAt: number;
+    };
+    const cases = [{
+      name: "foreign-host",
+      identityLine: JSON.stringify({
+        ...local, hostname: os.hostname() === "remote-host" ? "another-remote-host" : "remote-host",
+      }),
+    }];
+    if (local.pidNamespace !== undefined || local.bootId !== undefined) {
+      // A procfs-less writer might be in a different PID namespace on this host.
+      cases.push({
+        name: "hostname-only",
+        identityLine: JSON.stringify({ hostname: os.hostname(), startedAt: local.startedAt }),
+      });
+    }
+
+    for (const { name, identityLine } of cases) {
+      expect(lockOwnerProvablyDead(deadPid, identityLine), name).toBe(false);
+      const root = tempDir("pf-blood-parity-lock-");
+      const lockPath = path.join(root, ".lock");
+      const statePath = path.join(root, "state.json");
+      const owner = `crashed-ts\n${deadPid}\n${Date.now()}\n${identityLine}\n`;
+      expect(tryAcquireShortLock(lockPath, owner)).toBe(true);
+      const child = spawn(
+        storeBin,
+        ["mesh", statePath, "put", "parity", "any", "1", "blood-actor", "1700000000000"],
+        { stdio: ["ignore", "pipe", "pipe"], timeout: 5_000 },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => { stdout += chunk; });
+      child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+      const done = new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code) => resolve(code));
+      });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(child.exitCode, name).toBeNull();
+        expect(fs.readFileSync(path.join(lockPath, "owner"), "utf8"), name).toBe(owner);
+        expect(fs.existsSync(statePath), name).toBe(false);
+        fs.rmSync(lockPath, { recursive: true });
+        expect(await done, stderr).toBe(0);
+        expect(JSON.parse(stdout)).toEqual({ ok: true, plan: "PutNext", version: 1, highWater: 1 });
+        expect(fs.existsSync(lockPath)).toBe(false);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await done.catch(() => {});
+      }
+    }
+  });
+
   it("recovers stale short-locks and abandoned claims on real filesystem without manual cleanup", () => {
     const root = tempDir("pf-blood-stale-lock-");
     const lockPath = path.join(root, ".lock");
@@ -532,35 +595,36 @@ describe.skipIf(!requireBlood && !explicitBin && !canRun)("blood/fabric_store li
     const tsStore = new MeshStore(root, 65_536, 100);
     expect(tsStore.get("recovered")?.value).toEqual({ ok: true });
 
-    // 2. Linux procfs case: same-namespace dead PID (from exited child) reaped immediately
+    // 2. Linux/macOS: same-namespace dead PID (from exited child) reaped immediately
     // even inside the 30s stale window, alongside a stale dead-owner claim directory.
+    const exited = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+    expect(exited.status).toBe(0);
+    const deadPid = exited.pid!;
+    expect(deadPid).toBeGreaterThan(0);
+    expect(() => process.kill(deadPid, 0)).toThrowError(expect.objectContaining({ code: "ESRCH" }));
     if (process.platform === "linux") {
-      const exited = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
-      expect(exited.status).toBe(0);
-      const deadPid = exited.pid!;
-      expect(deadPid).toBeGreaterThan(0);
       expect(fs.existsSync(`/proc/${deadPid}/stat`)).toBe(false);
-
-      const identityLine = encodeOwnerIdentityLine();
-      const freshDeadOwner = `dead-token\n${deadPid}\n${Date.now()}\n${identityLine}\n`;
-      const staleDeadOwner = `stale-claim-token\n${deadPid}\n${staleAt}\n${identityLine}\n`;
-      const deadClaim = path.join(root, `.lock.reap-${deadPid}-t${staleAt}-dead`);
-
-      fs.mkdirSync(lockPath, { mode: 0o700 });
-      fs.writeFileSync(path.join(lockPath, "owner"), freshDeadOwner, "utf8");
-      fs.mkdirSync(deadClaim, { mode: 0o700 });
-      fs.writeFileSync(path.join(deadClaim, "owner"), staleDeadOwner, "utf8");
-
-      const started = Date.now();
-      const recoveredFast = JSON.parse(
-        runStore(["mesh", statePath, "put", "recovered-fast", "any", '{"fast":true}', "blood-actor", "1700000001000"]),
-      );
-      expect(Date.now() - started).toBeLessThan(5_000);
-      expect(recoveredFast).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
-      expect(fs.existsSync(lockPath)).toBe(false);
-      expect(fs.existsSync(deadClaim)).toBe(false);
-      expect(tsStore.get("recovered-fast")?.value).toEqual({ fast: true });
     }
+
+    const identityLine = encodeOwnerIdentityLine();
+    const freshDeadOwner = `dead-token\n${deadPid}\n${Date.now()}\n${identityLine}\n`;
+    const staleDeadOwner = `stale-claim-token\n${deadPid}\n${staleAt}\n${identityLine}\n`;
+    const deadClaim = path.join(root, `.lock.reap-${deadPid}-t${staleAt}-dead`);
+
+    fs.mkdirSync(lockPath, { mode: 0o700 });
+    fs.writeFileSync(path.join(lockPath, "owner"), freshDeadOwner, "utf8");
+    fs.mkdirSync(deadClaim, { mode: 0o700 });
+    fs.writeFileSync(path.join(deadClaim, "owner"), staleDeadOwner, "utf8");
+
+    const started = Date.now();
+    const recoveredFast = JSON.parse(
+      runStore(["mesh", statePath, "put", "recovered-fast", "any", '{"fast":true}', "blood-actor", "1700000001000"]),
+    );
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(recoveredFast).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(deadClaim)).toBe(false);
+    expect(tsStore.get("recovered-fast")?.value).toEqual({ fast: true });
   });
 
   it("refuses corrupt revision snapshots without rewriting, preserves updatedBy.sessionId, and normalizes legacy tombstones", async () => {

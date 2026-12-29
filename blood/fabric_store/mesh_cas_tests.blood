@@ -17,7 +17,8 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 }
 
 test "mesh put get reload and json structure" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let path: str = "/mesh-state.json"
         let t = now_ms()
         let first = put(path, "alpha", false, 0u64, "{\"x\":1}", "blood", "blood", 1700000000000u64, 1000u64)?
@@ -59,7 +60,8 @@ test "mesh put get reload and json structure" {
 }
 
 test "mesh stale expected conflicts without changing state" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let path: str = "/conflict-state.json"
         let ok = put(path, "k", false, 0u64, "\"one\"", "a", "A", 10u64, 100u64)?
         assert ok.ok
@@ -77,7 +79,8 @@ test "mesh stale expected conflicts without changing state" {
 }
 
 test "mesh delete unchanged and tombstone cap keeps monotonic high water" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let path: str = "/tombstone-state.json"
         let p1 = put(path, "k1", false, 0u64, "1", "a", "A", 1u64, 2u64)?
         let p2 = put(path, "k2", false, 0u64, "2", "a", "A", 2u64, 2u64)?
@@ -120,7 +123,8 @@ test "mesh delete unchanged and tombstone cap keeps monotonic high water" {
 }
 
 test "decision raise answer cancel and lazy expiry" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let path: str = "/decision-state.json"
         let t0 = now_ms()
         assert t0 == 0u64
@@ -247,7 +251,8 @@ test "concurrent decision raise answer cancel linearizable at most one terminal 
 
 
 test "mesh directory lock contention times out without touching another owner then releases cleanly" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let path: str = "/state.json"
         let owner: str = "another-owner\n123\n0\n"
         std.sys.Fs.create_dir_mode("/.lock", 448u32)?
@@ -273,7 +278,7 @@ test "mesh directory lock contention times out without touching another owner th
     }
 }
 
-priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path: str = "/corrupt.json"
     std.sys.Fs.write(path, std.bytes.of_str(raw))?
@@ -306,7 +311,8 @@ priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock, std
 }
 
 test "mesh strict snapshot validation refuses corrupt clocks and inconsistent entries" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert_corrupt_snapshot("{\"format\":1,\"revisionFormat\":2,\"entries\":{},\"versions\":{},\"tombstoneOrder\":[]}")?
         assert_corrupt_snapshot("{\"format\":1,\"entries\":{},\"versions\":{\"a\":5},\"highWater\":3}")?
         assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":1,\"version\":2,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":3},\"highWater\":3}")?
@@ -322,7 +328,8 @@ test "mesh strict snapshot validation refuses corrupt clocks and inconsistent en
 }
 
 test "mesh preserves untouched identity sessionId across unrelated put delete and CLI encoding" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let raw: str = "{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":{\"v\":1},\"version\":1,\"updatedAt\":7,\"updatedBy\":{\"id\":\"alice\",\"name\":\"Alice\",\"kind\":\"agent\",\"sessionId\":\"session-42\"}}}}"
         let path: str = "/sessions.json"
         std.sys.Fs.write(path, std.bytes.of_str(raw))?
@@ -364,7 +371,8 @@ priv fn assert_tombstone_cap(state: MeshState, cap: u64, high_water: u64) {
 }
 
 test "mesh put and delete compact unordered legacy tombstones preserving allocation clock" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let legacy: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"highWater\":3}"
         let put_path: str = "/compact-put.json"
         std.sys.Fs.write(put_path, std.bytes.of_str(legacy))?
@@ -393,7 +401,8 @@ test "mesh put and delete compact unordered legacy tombstones preserving allocat
 }
 
 test "mesh tombstone normalization removes duplicate missing and live ordered keys" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let raw: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"tombstoneOrder\":[\"a\",\"a\",\"missing\",\"b\",\"live\"],\"highWater\":9}"
         std.sys.Fs.write("/normalize.json", std.bytes.of_str(raw))?
         let p = put("/normalize.json", "live", true, 0u64, "1", "a", "A", 1u64, 2u64)?
@@ -406,7 +415,8 @@ test "mesh tombstone normalization removes duplicate missing and live ordered ke
 }
 
 test "mesh short lock owner text pathname parent creation and error cleanup" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert lock_path_for("state.json") == ".lock"
         assert lock_path_for("./state.json") == ".lock"
         assert lock_path_for("/state.json") == "/.lock"
@@ -437,7 +447,8 @@ test "mesh short lock owner text pathname parent creation and error cleanup" {
 }
 
 test "mesh short lock claim barrier and displaced owner release" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let ctx = LockCtx { lock_path: "/.lock", parent_dir: "/", token: "mine", temporary_name: "owner.1.2.0.tmp" }
         std.sys.Fs.create_dir_mode("/.lock.reap-other", 448u32)?
         std.sys.Fs.write("/.lock.reap-other/owner", std.bytes.of_str("other\n2\n0\n"))?
@@ -455,7 +466,8 @@ test "mesh short lock claim barrier and displaced owner release" {
 }
 
 test "mesh rejects malformed snapshot field types without rewriting bytes" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert_corrupt_snapshot("")?
         assert_corrupt_snapshot("   ")?
         assert_corrupt_snapshot("{")?
@@ -539,7 +551,8 @@ priv layer OwnerWriteFault(populate_other: bool): std.sys.Fs needs { std.sys.Fs 
 }
 
 test "mesh failed owner write removes partial temporary and empty lock then put retries" {
-    provide { std.sys.MemFs, OwnerWriteFault(false), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, OwnerWriteFault(false), std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let failed = try {
             let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
             false
@@ -556,7 +569,8 @@ test "mesh failed owner write removes partial temporary and empty lock then put 
 }
 
 test "mesh failed owner write never removes another populated owner directory" {
-    provide { std.sys.MemFs, OwnerWriteFault(true), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, OwnerWriteFault(true), std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let failed = try {
             let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
             false
@@ -588,7 +602,6 @@ priv fn test_proc_stat(ticks: u64) -> str {
 priv fn seed_procfs() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/proc/self/ns")?
     std.sys.Fs.make_dir_all("/proc/sys/kernel/random")?
-    std.sys.Fs.write("/proc/sys/kernel/hostname", std.bytes.of_str(" test-host\n"))?
     std.sys.Fs.write("/proc/sys/kernel/random/boot_id", std.bytes.of_str("test-boot\n"))?
     std.sys.Fs.symlink("pid:[123]", "/proc/self/ns/pid")?
     std.sys.Fs.write("/proc/stat", std.bytes.of_str("cpu 1 2 3\nbtime 100\n"))?
@@ -609,7 +622,7 @@ priv fn seed_live_pid() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(test_proc_stat(100u64)))?
 }
 
-priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let timeout = try {
         with_short_lock_opts(path, ShortLockOpts { timeout_ms: 20u64, stale_ms: 30_000i64 }) { =>
             assert false
@@ -623,7 +636,8 @@ priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock, std.sy
 }
 
 test "mesh procfs identity roundtrips TS fourth line and parses last comm parenthesis" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         assert proc_started_at("self") == .Some(101_000i64)
         let .Some(identity) = current_owner_identity() else { assert false; return }
@@ -644,13 +658,83 @@ test "mesh procfs identity roundtrips TS fourth line and parses last comm parent
         std.sys.Fs.write("/proc/self/stat", std.bytes.of_str("broken"))?
         let .Some(without_start) = current_owner_identity() else { assert false; return }
         assert without_start.boot_id.is_none()
-        std.sys.Fs.write("/proc/sys/kernel/hostname", std.bytes.of_str("  \n"))?
+        std.sys.Env.Test.set_hostname("  \n")
         assert current_owner_identity().is_none()
     }
 }
 
+priv layer HostnameFailure: std.sys.Env needs { std.sys.Env } {
+    fn hostname() -> str fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: "hostname" }
+    }
+    ..
+}
+
+test "mesh portable hostname rejects empty overlong and failing Env responses" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("")
+        assert current_owner_identity().is_none()
+        std.sys.Env.Test.set_hostname("  \n")
+        assert current_owner_identity().is_none()
+        let long_host: str = ""
+        for _ in 0u64..256u64 { long_host.push("h") }
+        std.sys.Env.Test.set_hostname(long_host)
+        assert current_owner_identity().is_none()
+        std.sys.Env.Test.set_hostname("test-host")
+        provide { HostnameFailure } {
+            assert current_owner_identity().is_none()
+        }
+    }
+}
+
+test "mesh macOS procfs-less dead TS owner recovered immediately but foreign host preserved" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("  mac-host\n")
+        assert !std.sys.Fs.exists("/proc")?
+        assert proc_started_at("self").is_none()
+        std.sys.Clock.Test.advance(std.time.millis(1001i64))
+        let .Some(identity) = current_owner_identity() else { assert false; return }
+        assert identity.hostname == "mac-host"
+        assert identity.pid_namespace.is_none()
+        assert identity.boot_id.is_none()
+        assert identity.started_at == 1001.0
+        let local_owner: str = "ts-token\n999999\n1000\n{\"hostname\":\"mac-host\",\"startedAt\":1000}\n"
+        seed_lock_file("/.lock", .Some(local_owner))?
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1001u64, 2u64)?.ok
+        assert !std.sys.Fs.exists("/.lock")?
+        assert std.sys.Clock.now() == 1_001_000_000u64 // No sleep or stale-age wait.
+        assert !std.sys.Fs.exists("/proc")?
+
+        let foreign_owner: str = "ts-token\n999999\n1000\n{\"hostname\":\"remote-host\",\"startedAt\":1000}\n"
+        assert !short_lock_reapable(.Some(foreign_owner.clone()), .Some(1000i64), 1001i64, 30_000i64)
+        assert !short_lock_reapable(.Some(foreign_owner.clone()), .Some(1000i64), 31_001i64, 30_000i64)
+        assert !short_lock_reapable(.Some(foreign_owner.clone()), .Some(1000i64), 601_000i64, 30_000i64)
+        assert short_lock_reapable(.Some(foreign_owner.clone()), .Some(1000i64), 601_001i64, 30_000i64)
+        seed_lock_file("/.lock", .Some(foreign_owner.clone()))?
+        assert_lock_timeout("/state.json")?
+        assert std.sys.Fs.read_text("/.lock/owner")? == foreign_owner
+        assert get("/state.json", "key")?.is_some()
+    }
+}
+
+test "mesh hostname-only dead owner mismatches enriched Linux identity until hold ceiling like TS" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        seed_procfs()?
+        let owner = LockIdentity { hostname: "test-host", pid_namespace: .None, boot_id: .None, started_at: 1000.0 }
+        let .Some(local) = current_owner_identity() else { assert false; return }
+        assert !same_namespace(owner, local)
+        let text = identity_owner(999999i64, 0i64, owner)
+        assert !short_lock_reapable(.Some(text.clone()), .Some(0i64), 1i64, 30_000i64)
+        assert !short_lock_reapable(.Some(text.clone()), .Some(0i64), 30_001i64, 30_000i64)
+        assert !short_lock_reapable(.Some(text.clone()), .Some(0i64), SHORT_LOCK_MAX_HOLD_MS, 30_000i64)
+        assert short_lock_reapable(.Some(text), .Some(0i64), SHORT_LOCK_MAX_HOLD_MS + 1i64, 30_000i64)
+    }
+}
+
 test "mesh stale legacy dead PID recovered by rename claim and put succeeds" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         seed_lock_file("/.lock", .Some("other\n999999\n0\n"))?
         std.sys.Clock.Test.advance(std.time.millis(30_001i64))
@@ -661,7 +745,8 @@ test "mesh stale legacy dead PID recovered by rename claim and put succeeds" {
 }
 
 test "mesh provably dead same namespace PID reaped before stale window by put" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         let owner = identity_owner(999999i64, 0i64, test_identity())
         seed_lock_file("/.lock", .Some(owner.clone()))?
@@ -673,7 +758,8 @@ test "mesh provably dead same namespace PID reaped before stale window by put" {
 }
 
 test "mesh live matching PID within hold ceiling times out without deleting owner" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         seed_live_pid()?
         let owner = identity_owner(77i64, 0i64, test_identity())
@@ -694,7 +780,8 @@ test "mesh live matching PID within hold ceiling times out without deleting owne
 }
 
 test "mesh PID reuse tolerance proves dead within stale window" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         seed_live_pid()?
         let owner = identity_owner(77i64, 0i64, test_identity())
@@ -708,7 +795,8 @@ test "mesh PID reuse tolerance proves dead within stale window" {
 }
 
 test "mesh namespaces and boot identities never use foreign PID liveness" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         let other_ns = test_identity()
         other_ns.pid_namespace = .Some("pid:[456]")
@@ -734,7 +822,8 @@ test "mesh namespaces and boot identities never use foreign PID liveness" {
 }
 
 test "mesh partial owners future timestamps and unknown procfs wait for safe age" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert !short_lock_reapable(.None, .None, 60_000i64, 30_000i64)
         assert !short_lock_reapable(.None, .Some(30_000i64), 60_000i64, 30_000i64)
         assert short_lock_reapable(.Some("partial\n"), .Some(29_999i64), 60_000i64, 30_000i64)
@@ -750,7 +839,8 @@ test "mesh partial owners future timestamps and unknown procfs wait for safe age
 }
 
 test "mesh abandoned old claims dead and missing owners are swept before put" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         seed_lock_file("/.lock.reap-2-t0-dead", .Some("other\n999999\n0\n"))?
         seed_lock_file("/.lock.reap-2-t0-empty", .None)?
@@ -765,7 +855,8 @@ test "mesh abandoned old claims dead and missing owners are swept before put" {
 }
 
 test "mesh fresh claim and stale displaced live claim stay acquisition barriers" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         seed_live_pid()?
         std.sys.Clock.Test.advance(std.time.millis(30_001i64))
@@ -782,7 +873,8 @@ test "mesh fresh claim and stale displaced live claim stay acquisition barriers"
 }
 
 test "mesh rename reaper restores mismatched inode and rotated owner without deleting" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         seed_live_pid()?
         let old_owner: str = "other\n999999\n0\n"
@@ -813,7 +905,8 @@ priv layer AcquireStatFault: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "mesh acquisition stat failure also removes empty lock and preserves error" {
-    provide { std.sys.MemFs, AcquireStatFault, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, AcquireStatFault, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let failed = try {
             let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
             false
@@ -838,7 +931,8 @@ priv layer ClaimReadDenied: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "mesh claim sweeper skips unreadable owner and obeys one second cadence" {
-    provide { std.sys.MemFs, ClaimReadDenied, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, ClaimReadDenied, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_lock_file("/.lock.reap-2-t0-denied", .None)?
         seed_lock_file("/.lock.reap-2-t0-too-soon", .None)?
         let ctx = test_lock_ctx()
@@ -870,7 +964,7 @@ priv layer ClaimRestoreRace(revert_to_dead: bool): std.sys.Fs needs { std.sys.Fs
     ..
 }
 
-priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     seed_procfs()?
     seed_live_pid()?
     let live = identity_owner(77i64, 0i64, test_identity())
@@ -885,19 +979,21 @@ priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Cloc
 }
 
 test "mesh failed rename back leaves displaced live claim never deletes it" {
-    provide { std.sys.MemFs, ClaimRestoreRace(false), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, ClaimRestoreRace(false), std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         test_restore_race(false)?
     }
 }
 
 test "mesh failed rename back deletes only after a second positive stale verification" {
-    provide { std.sys.MemFs, ClaimRestoreRace(true), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, ClaimRestoreRace(true), std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         test_restore_race(true)?
     }
 }
 
 // Reproduce hidepid=4: signal probing works but /proc/77/stat is not visible.
-priv fn assert_hidden_live_pid(pid: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn assert_hidden_live_pid(pid: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     assert proc_liveness(pid, .Some(test_identity())) is .Alive
     let owner = identity_owner(pid, 0i64, test_identity())
     assert !short_lock_reapable(.Some(owner.clone()), .Some(0i64), 1i64, 30_000i64)
@@ -914,7 +1010,8 @@ priv fn assert_hidden_live_pid(pid: i64) needs { std.sys.Fs, std.sys.Clock, std.
 }
 
 test "mesh signal zero handles ESRCH EPERM unknown and invalid PID" {
-    provide { std.sys.Process.Test, MockProcess } {
+    provide { std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert signal_probe(0i64) is .Dead
         assert signal_probe(-1i64) is .Dead
         assert signal_probe(2_147_483_648i64) is .Dead
@@ -926,7 +1023,8 @@ test "mesh signal zero handles ESRCH EPERM unknown and invalid PID" {
 }
 
 test "mesh hidepid live and EPERM owners are not reaped with absent proc stat" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         seed_procfs()?
         assert !std.sys.Fs.exists("/proc/77/stat")?
         assert !std.sys.Fs.exists("/proc/88/stat")?
@@ -961,7 +1059,8 @@ priv layer OwnerNotFoundRace(mode: u64): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "mesh NotFound removes delayed reaper restored own empty inode and retries put" {
-    provide { std.sys.MemFs, OwnerNotFoundRace(0u64), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, OwnerNotFoundRace(0u64), std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert !try_acquire_short_lock(test_lock_ctx(), "mine\n1\n0\n")?
         assert std.sys.Fs.exists("/notfound-fired")?
         assert !std.sys.Fs.exists("/.lock")?
@@ -972,7 +1071,8 @@ test "mesh NotFound removes delayed reaper restored own empty inode and retries 
 }
 
 test "mesh put itself retries restored empty NotFound lock without stale timeout" {
-    provide { std.sys.MemFs, OwnerNotFoundRace(0u64), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, OwnerNotFoundRace(0u64), std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
         assert std.sys.Clock.now() == 10_000_000u64
         assert !std.sys.Fs.exists("/.lock")?
@@ -1063,7 +1163,8 @@ test "decision loaded records reject malformed required fields and deadlines" {
         assert refused
     }
     let invalid_deadlines = ["null", "\"1000\"", "-1", "1.5", "18446744073709551616", "true", "{}"]
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         for raw in invalid_deadlines {
             let root = json_object_set(fixture_decision()?, "deadline", std.json.Value.parse(raw)?)
             assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 1u64, 2u64)?.ok
@@ -1079,7 +1180,8 @@ test "decision loaded records reject malformed required fields and deadlines" {
 }
 
 test "decision answers and cancellation patch only nested answer and status" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let root = fixture_decision()?
         let path: str = "/state.json"
         assert put(path, "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
@@ -1142,7 +1244,8 @@ priv layer DecisionWriteRace: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "decision get reloads winner on expiry CAS conflict without dropping fields" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let root = fixture_decision()?
         assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
         provide { DecisionWriteRace } {
@@ -1157,7 +1260,8 @@ test "decision get reloads winner on expiry CAS conflict without dropping fields
 
 test "decision answer and cancel reject lost escalation CAS without overwriting winner" {
     for cancel in [false, true] {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
             let root = fixture_decision()?
             assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
             provide { DecisionWriteRace } {
@@ -1183,7 +1287,8 @@ test "decision IDs and titles reject invalid input without creating mesh state" 
     let too_long = repeated_text("a", 65u64)
     let invalid_ids: Vec<str> = ["d1", "dec_short", "dec_bad!char123", "dec_$too_long", "dec_éabcdefg"]
     for id in invalid_ids {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
             let path: str = "/state.json"
             assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: id.clone(), title: "Valid", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.plan == "InvalidId"
             assert answer_decision(AnswerDecisionInput { state_path: path.clone(), id: id.clone(), answered_by: "bob", text: .Some("yes"), now_ms: 0u64, option_id: .None })?.plan == "InvalidId"
@@ -1199,7 +1304,8 @@ test "decision IDs and titles reject invalid input without creating mesh state" 
     }
     let invalid_titles: Vec<str> = ["", " \t\n", repeated_text("a", 201u64), repeated_text("😀", 101u64)]
     for title in invalid_titles {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
             assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_title001", title: title.clone(), holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.plan == "InvalidTitle"
             assert !std.sys.Fs.exists("/state.json")?
         }
@@ -1207,7 +1313,8 @@ test "decision IDs and titles reject invalid input without creating mesh state" 
     let longest = repeated_text("z", 64u64)
     let valid_ids: Vec<str> = ["dec_Az09_-ab", "dec_$longest"]
     for id in valid_ids {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
             assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: id.clone(), title: repeated_text("😀", 100u64), holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
         }
     }
@@ -1217,7 +1324,8 @@ test "decision answers count UTF16 units at ASCII and astral boundaries without 
     for options in [false, true] {
         for astral in [false, true] {
             for oversized in [false, true] {
-                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
                     let path: str = "/state.json"
                     let id: str = "dec_fixture123"
                     if options {
@@ -1246,7 +1354,8 @@ test "decision answers count UTF16 units at ASCII and astral boundaries without 
 test "decision explicit empty text is preserved and absent text is optional only for options" {
     for options in [false, true] {
         for present in [false, true] {
-            provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
                 let path: str = "/state.json"
                 let id: str = "dec_fixture123"
                 if options {
@@ -1272,7 +1381,8 @@ test "decision explicit empty text is preserved and absent text is optional only
 
 // Multibyte content ensures the boundary is UTF-8 bytes, not character count.
 test "mesh snapshot exact byte ceiling accepts equal and rejects one byte over unchanged" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert MESH_DEFAULT_MAX_STATE_BYTES == 33_554_432u64
         assert put("/sizing.json", "key", true, 0u64, "\"é\"", "a", "A", 1u64, 2u64)?.ok
         let encoded_len = std.sys.Fs.stat("/sizing.json")?.len
@@ -1293,7 +1403,8 @@ test "mesh snapshot exact byte ceiling accepts equal and rejects one byte over u
 }
 
 test "mesh oversized existing snapshot rejects loads reads puts and deletes without rewriting" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert load_state_with_limit("/absent.json", 1u64)?.high_water == 0u64
         assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
         let before = std.sys.Fs.read_text("/state.json")?
@@ -1362,7 +1473,8 @@ test "mesh oversized save never calls durable write" {
 }
 
 test "decision raises answers cancellation and lazy expiry honor configured byte ceiling" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_ceiling01", title: "Keep?", holder: "a", now_ms: 1u64, deadline_ms: 10u64 })?.ok
         let before = std.sys.Fs.read_text("/state.json")?
         let ceiling = before.len()
@@ -1388,7 +1500,8 @@ test "decision raises answers cancellation and lazy expiry honor configured byte
 }
 
 test "overdue decision expiry persistence failure never returns stale open state or a false Expired plan" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_ceiling01", title: "Keep?", holder: "a", now_ms: 1u64, deadline_ms: 2u64 })?.ok
         let before = std.sys.Fs.read_text("/state.json")?
         let ceiling = std.sys.Fs.stat("/state.json")?.len
@@ -1413,7 +1526,8 @@ test "overdue decision expiry persistence failure never returns stale open state
 test "mesh key validation rejects unsafe keys before parsing locking or disk access" {
     let invalid: Vec<str> = ["", "constructor", "prototype", "__proto__", "a/constructor/b", "a:prototype", "foo:__proto__/bar", "bad key", "-leading", ".dot", repeated_text("a", 257u64), "/lead", "é", "a/constructor:b"]
     for seeded in [false, true] {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
             if seeded { assert put("/state.json", "alpha", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok }
             let before = if seeded { std.sys.Fs.read_text("/state.json")? } else { "" }
             for key in invalid {
@@ -1434,7 +1548,8 @@ test "mesh key validation rejects unsafe keys before parsing locking or disk acc
 
 test "mesh key validation accepts ASCII boundary keys and safe lookalike segments" {
     let valid: Vec<str> = ["a", repeated_text("a", 256u64), "a/constructor2", "my_prototype", "decisions/dec_12345678", "x:my_prototype", "Z09._:/-", "a//::/"]
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         for key in valid {
             assert put("/state.json", key, true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
             assert get("/state.json", key)?.is_some()
@@ -1445,7 +1560,8 @@ test "mesh key validation accepts ASCII boundary keys and safe lookalike segment
 }
 
 test "mesh delete rejects byte growth from legacy tombstone normalization" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
         let state = empty_state()
         state.high_water = 1u64
         state.entries.insert("key", MeshEntry { key: "key", value: "null", version: 1u64, updated_at: 1u64, updated_by_id: "a", updated_by_name: "A", updated_by_kind: "agent", updated_by_session_id: .None })

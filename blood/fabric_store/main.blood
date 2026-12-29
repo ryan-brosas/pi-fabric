@@ -94,7 +94,7 @@ priv fn cmd_transition() needs { std.sys.Stdio } fails { std.sys.IoError, std.Ma
     if !out.is_empty() { std.sys.Stdio.write_out(out)? }
 }
 
-priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
     if args.len() < 4u64 {
         std.sys.Stdio.eprintln("fabric_store: mesh needs a state path and subcommand")
         return 1u8

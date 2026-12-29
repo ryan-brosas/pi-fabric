@@ -485,8 +485,11 @@ priv struct LockIdentity {
     started_at: f64,
 }
 
-priv fn current_owner_identity() -> Option<LockIdentity> needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(hostname) = read_trimmed("/proc/sys/kernel/hostname", 255u64) else { return .None }
+priv fn current_owner_identity() -> Option<LockIdentity> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let hostname = try { std.sys.Env.hostname()?.trim() } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if hostname.is_empty() || hostname.len() > 255u64 { return .None }
     let pid_namespace: Option<str> = try {
         let ns = std.sys.Fs.read_link("/proc/self/ns/pid")?
         if ns.is_empty() || ns.len() > 128u64 { .None } else { .Some(ns) }
@@ -599,7 +602,7 @@ priv fn proc_liveness(pid: i64, identity: Option<LockIdentity>) -> LockLiveness 
 }
 
 priv fn short_lock_reapable(owner_text: Option<str>, lock_modified_ms: Option<i64>, now: i64, stale_ms: i64) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let owner = parse_short_lock_owner(owner_text)
     let since: Option<i64> = match owner.created_at {
         .Some(created) if created <= now => .Some(created),
@@ -658,12 +661,12 @@ priv struct ReapExpected {
     stale_ms: i64,
 }
 
-priv fn verify_claim(path: str, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn verify_claim(path: str, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
     read_owner_text(path) == expected.owner && short_lock_reapable(expected.owner, .Some(stat.modified.ns / 1_000_000i64), expected.now, expected.stale_ms)
 }
 
-priv fn reap_lock_by_rename_claim(ctx: LockCtx, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn reap_lock_by_rename_claim(ctx: LockCtx, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let claim = claim_path(ctx.lock_path)
     if !rename_quiet(ctx.lock_path, claim) { return false }
     let claimed: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(claim)?) } catch { std.sys.IoError { .. } => .None }
@@ -690,7 +693,7 @@ priv fn claim_stamp(name: str) -> Option<i64> {
     .None
 }
 
-priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let claims = try { std.sys.Fs.list(ctx.parent_dir)? } catch { std.sys.IoError { .. } => return }
     for entry in claims {
         if !entry.name.starts_with(".lock.reap-") { continue }
@@ -707,7 +710,7 @@ priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { s
     }
 }
 
-priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let now = lock_now_ms()
     if now - last_sweep_ms >= CLAIM_SWEEP_INTERVAL_MS {
         last_sweep_ms = now
@@ -722,12 +725,12 @@ priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i6
 }
 
 priv fn with_short_lock<R>(state_path: str, f: () -> R from { f } fails E) -> R
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, E } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, E } {
     with_short_lock_opts(state_path, ShortLockOpts {}) { => f()? }?
 }
 
 priv fn with_short_lock_opts<R>(state_path: str, opts: ShortLockOpts, f: () -> R from { f } fails E) -> R
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, E } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, E } {
     let parent_dir = lock_parent_for(state_path)
     let lock_path = lock_path_for(state_path)
     if parent_dir != "." && parent_dir != "/" { std.sys.Fs.make_dir_all(parent_dir)? }
@@ -862,12 +865,12 @@ priv fn put_locked_with_limit(state_path: str, key: str, any: bool, expected: u6
 }
 
 pub fn put(state_path: str, key: str, any: bool, expected: u64, value_json: str, actor_id: str, actor_name: str, now_ms: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     put_with_max_state_bytes(state_path, key, any, expected, value_json, actor_id, actor_name, now_ms, max_tombstones, MESH_DEFAULT_MAX_STATE_BYTES)?
 }
 
 pub fn put_with_max_state_bytes(state_path: str, key: str, any: bool, expected: u64, value_json: str, actor_id: str, actor_name: str, now_ms: u64, max_tombstones: u64, max_state_bytes: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !valid_mesh_key(key) { return rejected("InvalidKey") }
     let parsed = std.json.Value.parse(value_json)?
     let canonical = std.json.Value.encode(parsed)
@@ -914,12 +917,12 @@ priv fn delete_locked_with_limit(state_path: str, key: str, any: bool, expected:
 }
 
 pub fn delete(state_path: str, key: str, any: bool, expected: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     delete_with_max_state_bytes(state_path, key, any, expected, max_tombstones, MESH_DEFAULT_MAX_STATE_BYTES)?
 }
 
 pub fn delete_with_max_state_bytes(state_path: str, key: str, any: bool, expected: u64, max_tombstones: u64, max_state_bytes: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     if !valid_mesh_key(key) { return rejected("InvalidKey") }
     with_short_lock(state_path) { => delete_locked_with_limit(state_path, key, any, expected, max_tombstones, max_state_bytes)? }?
 }
@@ -1101,7 +1104,7 @@ pub struct AnswerDecisionInput {
 }
 
 pub fn raise_decision(req: RaiseDecisionInput)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !valid_decision_id(req.id) { return rejected("InvalidId") }
     if req.title.trim().is_empty() || utf16_len(req.title) > MAX_DECISION_TITLE_CHARS { return rejected("InvalidTitle") }
     let root = json_object_set(json_object(), "id", json_text(req.id))
@@ -1118,13 +1121,13 @@ pub fn raise_decision(req: RaiseDecisionInput)
 }
 
 priv fn persist_decision(state_path: str, id: str, record: DecisionRecord, actor: str, now_ms: u64, max_state_bytes: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     put_with_max_state_bytes(state_path, decision_key(id), false, record.version, std.json.Value.encode(record.decision), actor, actor, now_ms, MESH_DEFAULT_MAX_TOMBSTONES, max_state_bytes)?
 }
 
 // Return the post-deadline revision so answering an escalated record CASes that revision.
 priv fn expire_decision(state_path: str, id: str, initial_record: DecisionRecord, now_ms: u64, max_state_bytes: u64)
-    -> (DecisionRecord, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> (DecisionRecord, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let record = initial_record.clone()
     let (root, changed) = apply_decision_deadline(record.decision, now_ms)
     if !changed { return (record, "") }
@@ -1135,12 +1138,12 @@ priv fn expire_decision(state_path: str, id: str, initial_record: DecisionRecord
 }
 
 pub fn get_decision(state_path: str, id: str, now_ms: u64)
-    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     get_decision_with_max_state_bytes(state_path, id, now_ms, MESH_DEFAULT_MAX_STATE_BYTES)?
 }
 
 pub fn get_decision_with_max_state_bytes(state_path: str, id: str, now_ms: u64, max_state_bytes: u64)
-    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !valid_decision_id(id) { fail std.Malformed { at: 0u64 } }
     for _attempt in 0..8u64 {
         let .Some(record) = load_decision_record(state_path, id, max_state_bytes)? else { return .None }
@@ -1152,13 +1155,13 @@ pub fn get_decision_with_max_state_bytes(state_path: str, id: str, now_ms: u64, 
 }
 
 pub fn get_decision_json(state_path: str, id: str, now_ms: u64)
-    -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let .Some(root) = get_decision(state_path, id, now_ms)? else { return .None }
     .Some(std.json.Value.encode(root))
 }
 
 pub fn get_decision_json_with_max_state_bytes(state_path: str, id: str, now_ms: u64, max_state_bytes: u64)
-    -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let .Some(root) = get_decision_with_max_state_bytes(state_path, id, now_ms, max_state_bytes)? else { return .None }
     .Some(std.json.Value.encode(root))
 }
@@ -1178,7 +1181,7 @@ priv fn validate_decision_option(root: std.json.Value, option_id: Option<str>) -
 }
 
 pub fn answer_decision(req: AnswerDecisionInput)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !valid_decision_id(req.id) { return rejected("InvalidId") }
     if req.text is .Some(t) { if utf16_len(t) > MAX_DECISION_TEXT_CHARS { return rejected("InvalidAnswer") } }
     let .Some(record) = load_decision_record(req.state_path, req.id, req.max_state_bytes)? else { return rejected("NotFound") }
@@ -1199,12 +1202,12 @@ pub fn answer_decision(req: AnswerDecisionInput)
 }
 
 pub fn cancel_decision(state_path: str, id: str, now_ms: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     cancel_decision_with_max_state_bytes(state_path, id, now_ms, MESH_DEFAULT_MAX_STATE_BYTES)?
 }
 
 pub fn cancel_decision_with_max_state_bytes(state_path: str, id: str, now_ms: u64, max_state_bytes: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !valid_decision_id(id) { return rejected("InvalidId") }
     let .Some(record) = load_decision_record(state_path, id, max_state_bytes)? else { return rejected("NotFound") }
     let (current, fail_plan) = expire_decision(state_path, id, record, now_ms, max_state_bytes)?
