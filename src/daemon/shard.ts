@@ -1344,6 +1344,12 @@ export class DaemonShard {
         models,
         ...(modelRuntime ? { modelRuntime } : {}),
         builtInTools: builtInToolsMap,
+        getAgentTools: async (conversationId) => {
+          const conversation = await harnessRef?.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conversation) return { tools: [], callable: [] };
+          const { tools, callable } = await conversation.agent(BACKGROUND_CONTEXT);
+          return { tools, callable };
+        },
         bridgeEnabled: options.bridgePiExtensions ?? true,
         discoverFromSettings: options.loadPiExtensions ?? !options.models,
         ...(options.piExtensionPaths ? { piExtensionPaths: options.piExtensionPaths } : {}),
@@ -2142,6 +2148,7 @@ export class DaemonShard {
     }
 
     if (this.#piBridge && nextPiExtensions) {
+      if (toolChange.tools) await this.#piBridge.refreshConversationTools(conversation.id);
       if (modelRef !== undefined) {
         const nextModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
         await this.#piBridge.emitModelSelect(

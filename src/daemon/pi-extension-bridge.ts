@@ -40,6 +40,7 @@ import {
   section,
   ToolTask,
   wrapTool,
+  type Agent,
   type ConversationId,
   type Extension,
   type JsonObject,
@@ -133,6 +134,8 @@ export interface PiExtensionFactoryEntry {
   factory: ExtensionFactory;
 }
 
+type AgentTools = Pick<Agent, "tools" | "callable">;
+
 export interface PiExtensionBridgeOptions {
   agentDir: string;
   defaultCwd: string;
@@ -141,6 +144,8 @@ export interface PiExtensionBridgeOptions {
   modelRuntime?: ModelRuntime;
   /** Built-in coding tools already installed in the shard (used for `wrapTool` overrides like anchor-aware `read`). */
   builtInTools: ReadonlyMap<string, ToolRegistration>;
+  /** Resolve the conversation's durable tool lists before its first extension hook. */
+  getAgentTools?: (conversationId: ConversationId) => Promise<AgentTools>;
   /** Enable legacy Pi ExtensionAPI bridging (default true). */
   bridgeEnabled?: boolean;
   /** Auto-discover extensions from `~/.pi/agent/settings.json` + `<cwd>/.pi/` (default true). */
@@ -353,6 +358,7 @@ export interface PiExtensionBridge {
     routeOptions: { questionRenderers?: boolean },
     context: Context,
   ): Promise<AgentChildQuestionResponse>;
+  refreshConversationTools(conversationId: ConversationId): Promise<void>;
   evictConversation(conversationId: ConversationId): Promise<void>;
   close(): Promise<void>;
 }
@@ -435,6 +441,7 @@ interface ScopedExtensionInstance {
 
 interface ConversationBridgeState {
   conversationId: ConversationId;
+  agentTools: AgentTools | undefined;
   cwd: string;
   projectRoot?: string;
   sessionName?: string | undefined;
@@ -719,8 +726,8 @@ function createScopedExtensionApi(params: {
   onSetSessionName?: (name: string) => void;
   onGetSessionName?: () => string | undefined;
   pending: PendingNamespaces;
-  getAllToolNames: () => string[];
-  getAllToolInfos?: () => ToolInfo[];
+  getActiveTools: () => string[];
+  getAllTools: () => ToolInfo[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
   const handlers = new Map<string, HandlerFn[]>();
   const tools = new Map<string, RegisteredTool>();
@@ -870,11 +877,8 @@ function createScopedExtensionApi(params: {
         child.on("error", (err) => resolve({ stdout, stderr: err.message, code: 1, killed: false }));
       });
     },
-    getActiveTools: () => params.getAllToolNames(),
-    getAllTools: () =>
-      params.getAllToolInfos
-        ? params.getAllToolInfos()
-        : params.getAllToolNames().map((name) => ({ name, description: "" })),
+    getActiveTools: params.getActiveTools,
+    getAllTools: params.getAllTools,
     setActiveTools(toolNames: string[]): void {
       params.onSetActiveTools?.(toolNames);
     },
@@ -1057,11 +1061,18 @@ export async function createPiExtensionBridge(
   let hasToolExecutionUpdateHandlers = false;
   const probePending: PendingNamespaces = new Map();
   const probeBuses: MiniEventBus[] = [];
-  const collectToolInfos = (): ToolInfo[] => {
+  const registeredNames = () => [...options.builtInTools.keys(), ...discoveredTools.keys()];
+  const collectToolInfos = (agent?: AgentTools): ToolInfo[] => {
+    const tools = new Map<string, { tool: ToolRegistration; exposure: ToolInfo["exposure"] }>();
+    for (const tool of agent?.tools ?? options.builtInTools.values()) {
+      tools.set(tool.name, { tool, exposure: agent ? "model-only" : "direct" });
+    }
+    for (const tool of agent?.callable ?? []) {
+      tools.set(tool.name, { tool, exposure: tools.has(tool.name) ? "direct" : "codemode" });
+    }
     const out: ToolInfo[] = [];
-    const seen = new Set<string>();
     for (const [toolName, registered] of discoveredTools) {
-      seen.add(toolName);
+      if (agent && !tools.has(toolName)) continue;
       const def = registered.definition;
       out.push({
         name: toolName,
@@ -1070,7 +1081,7 @@ export async function createPiExtensionBridge(
         ...(def.outputSchema !== undefined ? { outputSchema: def.outputSchema } : {}),
         ...(def.promptGuidelines !== undefined ? { promptGuidelines: def.promptGuidelines } : {}),
         ...(def.reachesTools !== undefined ? { reachesTools: def.reachesTools } : {}),
-        exposure: def.exposure ?? "direct",
+        exposure: def.exposure ?? tools.get(toolName)?.exposure ?? "direct",
         ...(def.namespace !== undefined ? { namespace: def.namespace } : {}),
         ...(def.annotations !== undefined ? { annotations: def.annotations } : {}),
         sourceInfo: registered.sourceInfo ?? {
@@ -1081,14 +1092,14 @@ export async function createPiExtensionBridge(
         },
       } as ToolInfo);
     }
-    for (const [toolName, builtIn] of options.builtInTools) {
-      if (seen.has(toolName)) continue;
+    for (const [toolName, { tool: builtIn, exposure }] of tools) {
+      if (discoveredTools.has(toolName)) continue;
       out.push({
         name: toolName,
         description: builtIn.description ?? "",
         parameters: builtIn.parameters,
         ...(builtIn.structuredOutputSchema !== undefined ? { outputSchema: builtIn.structuredOutputSchema } : {}),
-        exposure: "direct",
+        exposure,
         ...(builtIn.namespace !== undefined ? { namespace: builtIn.namespace } : {}),
         sourceInfo: { path: "", source: "builtin", scope: "user", origin: "top-level" },
       } as ToolInfo);
@@ -1118,8 +1129,8 @@ export async function createPiExtensionBridge(
       onUnregisterVirtualModel: unregisterVirtualModelFromModels,
       onAppendEntry: () => {},
       onSendMessage: () => {},
-      getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
-      getAllToolInfos: collectToolInfos,
+      getActiveTools: registeredNames,
+      getAllTools: () => collectToolInfos(),
     });
     try {
       await item.factory(api);
@@ -1668,6 +1679,7 @@ export async function createPiExtensionBridge(
 
       const state: ConversationBridgeState = {
         conversationId,
+        agentTools: await options.getAgentTools?.(conversationId),
         cwd: meta?.cwd ?? options.defaultCwd,
         ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
         ...(meta?.name ? { sessionName: meta.name } : {}),
@@ -1775,8 +1787,8 @@ export async function createPiExtensionBridge(
               }
             }
           },
-          getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
-          getAllToolInfos: collectToolInfos,
+          getActiveTools: () => state.agentTools?.tools.map((tool) => tool.name) ?? registeredNames(),
+          getAllTools: () => collectToolInfos(state.agentTools),
         });
         try {
           await item.factory(api);
@@ -2190,6 +2202,7 @@ export async function createPiExtensionBridge(
         const meta = readFabricMeta(await input.read.snapshot(FabricMetaDoc, input.conversationId, context));
         const doc = await input.read.snapshot(PiExtensionEntriesDoc, input.conversationId, context);
         const state = await getOrCreateConversationState(input.conversationId, meta, doc);
+        state.agentTools = { tools: input.agent.tools, callable: input.agent.callable };
         const ctx = makeExtensionContext(state, meta);
         let prompt = meta?.systemPrompt ?? "";
         const additions: string[] = [];
@@ -3025,6 +3038,10 @@ export async function createPiExtensionBridge(
       } finally {
         lifetime.abort();
       }
+    },
+    refreshConversationTools: async (conversationId) => {
+      const state = convStates.get(conversationId) ?? await pendingStates.get(conversationId);
+      if (state && options.getAgentTools) state.agentTools = await options.getAgentTools(conversationId);
     },
     evictConversation,
     close: async () => {

@@ -1006,6 +1006,37 @@ export class AgentManager {
     return undefined;
   }
 
+  async #shouldUseSharedDaemon(params: {
+    runner: string;
+    request: AgentRunRequest;
+    extensions: boolean;
+    cwd: string;
+    hasOsSandbox: boolean;
+    hasExternalRunner: boolean;
+    inheritedSessionPins: readonly InheritedSessionPin[] | undefined;
+  }): Promise<boolean> {
+    if (params.hasExternalRunner || params.runner !== "pi-durable") return false;
+    const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
+    const { shouldUseSharedDaemon } = await import("../daemon/eligibility.js");
+    return shouldUseSharedDaemon({
+      mode: daemonCfg.mode,
+      autoStart: daemonCfg.autoStart,
+      runner: params.runner,
+      transport: params.request.transport ?? this.config.transport,
+      extensions: params.extensions,
+      cwd: params.cwd,
+      hasLaunchWrapper: Boolean(this.config.launchWrapper || params.hasOsSandbox),
+      hasCustomWorkerPath: this.#hasCustomWorkerPath,
+      hasExternalRunner: params.hasExternalRunner,
+      durableWorkerRecovery: this.config.durableWorkerRecovery === true,
+      durableWorkerSession: this.config.durableWorkerSession === true,
+      hasChildSkills: Boolean(params.request.childSkills),
+      hasSessionPins: Boolean(params.inheritedSessionPins && params.inheritedSessionPins.length > 0),
+      bridgePiExtensions: daemonCfg.bridgePiExtensions ?? true,
+      ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
+    });
+  }
+
   /** Preload any custom runner modules configured in `agents.runnerModules`. */
   async ensureRunnerModules(runner?: string): Promise<void> {
     if (runner !== undefined && (BUILT_IN_RUNNER_IDS.has(runner) || getAgentRunner(runner))) {
@@ -1303,15 +1334,42 @@ export class AgentManager {
           : `Write confinement (readOnly, writableRoots, shell) needs the writePolicy capability; ${runnerAdapter.label} does not declare it`,
       );
     }
-    if (
-      confined &&
-      (request.shell ?? this.#parentWritePolicy?.shell ?? "deny") !== "unconfined" &&
-      ((kernel === "python" && pythonRuntime === "cpython") ||
-        (kernel === "typescript" && /^(node|bun)-process$/.test(this.#executorRuntime?.() ?? "")))
-    ) {
+    const shellConfined =
+      confined && (request.shell ?? this.#parentWritePolicy?.shell ?? "deny") !== "unconfined";
+    const nativeTsExecutor =
+      kernel === "typescript" && /^(node|bun)-process$/.test(this.#executorRuntime?.() ?? "");
+    if (shellConfined && kernel === "python" && pythonRuntime === "cpython") {
       throw new Error(
         'A confined agent cannot use a native Fabric executor (CPython, node-process, bun-process); use QuickJS/Monty or shell: "unconfined"',
       );
+    }
+    if (shellConfined && nativeTsExecutor) {
+      const precheckRecursive = capabilities.recursiveFabric && request.recursive === true;
+      const precheckExtensions = precheckRecursive ? true : (request.extensions ?? this.config.extensions);
+      const precheckPins = (runner === "pi" || runner === "pi-durable") && precheckExtensions
+        ? this.#inheritedSessionPins(request)
+        : undefined;
+      const precheckSandbox =
+        !this.config.launchWrapper &&
+        this.config.osSandbox &&
+        this.config.osSandbox !== "off"
+          ? detectOsSandbox(this.config.osSandbox)
+          : undefined;
+      // The shared daemon always runs fabric_exec in QuickJS WASM, never the parent's node/bun-process executor.
+      const sharedDaemonHosted = await this.#shouldUseSharedDaemon({
+        runner,
+        request,
+        extensions: precheckExtensions,
+        cwd: selectedCwd,
+        hasOsSandbox: Boolean(precheckSandbox),
+        hasExternalRunner: Boolean(hostedAdapter),
+        inheritedSessionPins: precheckPins,
+      });
+      if (!sharedDaemonHosted) {
+        throw new Error(
+          'A confined agent cannot use a native Fabric executor (CPython, node-process, bun-process); use QuickJS/Monty or shell: "unconfined"',
+        );
+      }
     }
     const worktreeSetup = request.worktree ? request.worktreeSetup ?? this.config.worktree?.setup : undefined;
     if (worktreeSetup !== undefined && (typeof worktreeSetup !== "string" || worktreeSetup.length > 8_192)) {
@@ -1602,29 +1660,24 @@ export class AgentManager {
           ? detectOsSandbox(this.config.osSandbox)
           : undefined;
       let activeHostedAdapter = hostedAdapter;
-      if (!activeHostedAdapter && runner === "pi-durable") {
-        const daemonCfg = this.config.sharedDaemon ?? DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!;
-        const { shouldUseSharedDaemon } = await import("../daemon/eligibility.js");
-        const useDaemon = shouldUseSharedDaemon({
-          mode: daemonCfg.mode,
-          autoStart: daemonCfg.autoStart,
+      if (
+        !activeHostedAdapter &&
+        await this.#shouldUseSharedDaemon({
           runner,
-          transport: request.transport ?? this.config.transport,
+          request,
           extensions,
           cwd: agentCwd,
-          hasLaunchWrapper: Boolean(this.config.launchWrapper || detectedSandbox),
-          hasCustomWorkerPath: this.#hasCustomWorkerPath,
+          hasOsSandbox: Boolean(detectedSandbox),
           hasExternalRunner: Boolean(hostedAdapter),
-          durableWorkerRecovery: this.config.durableWorkerRecovery === true,
-          durableWorkerSession: this.config.durableWorkerSession === true,
-          hasChildSkills: Boolean(request.childSkills),
-          hasSessionPins: Boolean(inheritedSessionPins && inheritedSessionPins.length > 0),
-          bridgePiExtensions: daemonCfg.bridgePiExtensions ?? true,
-          ...(this.#sharedDaemonOptions?.agentDir ? { agentDir: this.#sharedDaemonOptions.agentDir } : {}),
-        });
-        if (useDaemon) {
-          activeHostedAdapter = await this.#ensureSharedDaemonRunner();
-        }
+          inheritedSessionPins,
+        })
+      ) {
+        activeHostedAdapter = await this.#ensureSharedDaemonRunner();
+      }
+      if (!activeHostedAdapter && shellConfined && nativeTsExecutor) {
+        throw new Error(
+          'A confined agent cannot use a native Fabric executor (CPython, node-process, bun-process); use QuickJS/Monty or shell: "unconfined"',
+        );
       }
       if (pipelineOptions?.verify !== undefined && pipelineOptions.verify !== false) {
         const cp = await import("./coding-pipeline.js");

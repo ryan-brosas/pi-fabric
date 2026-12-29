@@ -108,10 +108,17 @@ describe("coding-pipeline helpers", () => {
     expect(normalizeAutoMergeConfig(false)).toBeUndefined();
     expect(normalizeAutoMergeConfig(true, { strategy: "squash", parkOnDirtyParent: true })).toEqual({
       enabled: true,
+      cleanup: true,
+      deleteBranch: true,
       strategy: "squash",
       parkOnDirtyParent: true,
       verifyAfterMerge: true,
       autoRebase: true,
+    });
+    expect(normalizeAutoMergeConfig(true)).toMatchObject({ cleanup: true, deleteBranch: true });
+    expect(normalizeAutoMergeConfig({ cleanup: false, deleteBranch: false })).toMatchObject({
+      cleanup: false,
+      deleteBranch: false,
     });
     expect(
       normalizeAutoMergeConfig(

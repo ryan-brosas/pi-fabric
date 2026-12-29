@@ -256,6 +256,8 @@ export function normalizeAutoMergeConfig(
   if (input === true) {
     return {
       enabled: true,
+      cleanup: true,
+      deleteBranch: true,
       ...(defaults.strategy ? { strategy: defaults.strategy } : {}),
       parkOnDirtyParent: defaults.parkOnDirtyParent ?? true,
       verifyAfterMerge: defaults.verifyAfterMerge ?? true,
@@ -268,8 +270,8 @@ export function normalizeAutoMergeConfig(
     return {
       enabled: true,
       ...(input.strategy ?? defaults.strategy ? { strategy: input.strategy ?? defaults.strategy } : {}),
-      ...(input.cleanup !== undefined ? { cleanup: input.cleanup } : {}),
-      ...(input.deleteBranch !== undefined ? { deleteBranch: input.deleteBranch } : {}),
+      cleanup: input.cleanup ?? true,
+      deleteBranch: input.deleteBranch ?? true,
       parkOnDirtyParent: input.parkOnDirtyParent ?? defaults.parkOnDirtyParent ?? true,
       ...(input.commitMessage !== undefined ? { commitMessage: input.commitMessage } : {}),
       verifyAfterMerge,
