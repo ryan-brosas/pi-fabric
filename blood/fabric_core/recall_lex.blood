@@ -1,0 +1,78 @@
+namespace fabric_core
+
+priv fn token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// ASCII produces exactly the same tokens as NFKC + /[\p{L}\p{N}_]+/gu.
+// Refuse any non-ASCII byte, even if it appears after a too-small destination.
+pub fn recall_tokenize_ascii(src: [u8], mut dst: [u8]) -> i64 {
+    let size: u64 = 0
+    let in_token = false
+    let has_token = false
+    for c in src {
+        if c >= 128 { return -1 }
+        if token_byte(c) {
+            if !in_token && has_token { size += 1 }
+            size += 1
+            in_token = true
+            has_token = true
+        } else {
+            in_token = false
+        }
+    }
+    if size > dst.len() || size > 9223372036854775807 { return -2 }
+    let at: u64 = 0
+    in_token = false
+    has_token = false
+    for c in src {
+        if token_byte(c) {
+            if !in_token && has_token {
+                dst[at] = 0
+                at += 1
+            }
+            dst[at] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            at += 1
+            in_token = true
+            has_token = true
+        } else {
+            in_token = false
+        }
+    }
+    size.to_i64()
+}
+
+// A zero tf is not scored by bm25Score; otherwise this preserves its
+// operation order. The average is supplied in thousandths by the ABI.
+pub fn recall_bm25_term_score(tf: u64, doc_len: u64, avg_x1000: u64, df: u64, docs: u64) -> f64 {
+    if tf == 0 || avg_x1000 == 0 || df > docs { return 0.0 }
+    let n = docs.to_f64()
+    let f = df.to_f64()
+    let t = tf.to_f64()
+    let average = avg_x1000.to_f64() / 1000.0
+    let idf = std.f64.ln((n - f + 0.5) / (f + 0.5) + 1.0)
+    let normalized = (t * (1.2 + 1.0)) / (t + 1.2 * (1.0 - 0.75 + 0.75 * (doc_len.to_f64() / average)))
+    idf * normalized
+}
+
+test "ASCII tokens and rejection" {
+    let input = std.bytes.of_str("Hello, WORLD_42!! ok")
+    let dst: Vec<u8> = Vec.filled(20, 0)
+    let count = recall_tokenize_ascii(input, mut dst)
+    assert count == 17
+    assert dst[0] == 'h' && dst[5] == 0 && dst[6] == 'w'
+    let utf8 = std.bytes.of_str("café")
+    assert recall_tokenize_ascii(utf8, mut dst) == -1
+    let small: Vec<u8> = Vec.filled(1, 0)
+    assert recall_tokenize_ascii(input, mut small) == -2
+    let mixed: Vec<u8> = [65, 66, 255]
+    assert recall_tokenize_ascii(mixed, mut small) == -1
+}
+
+test "BM25 boundary and finite scoring" {
+    assert recall_bm25_term_score(0, 1, 1000, 1, 1) == 0.0
+    assert recall_bm25_term_score(1, 1, 0, 1, 1) == 0.0
+    assert recall_bm25_term_score(1, 1, 1000, 2, 1) == 0.0
+    let score = recall_bm25_term_score(1, 1, 1000, 1, 1)
+    assert score > 0.287 && score < 0.289
+}

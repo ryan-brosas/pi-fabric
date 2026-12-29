@@ -1,0 +1,145 @@
+namespace fabric_core
+
+pub fn model_output_budget(configured: i64, success: u8) -> i64 {
+    if success == 1 || configured < 20000 { return configured }
+    20000
+}
+
+// The source uses JS Number: round each operation as binary64, including
+// the intermediate above 2^53. Saturate only when the ABI cannot hold the
+// result as an i64 (the JS result itself may be larger than the ABI).
+priv fn positive_i64(value: f64) -> i64 {
+    if value <= 0.0 { return 0 }
+    if value >= 9223372036854775808.0 { return std.i64.MAX }
+    value.to_i64()
+}
+
+pub fn output_format_budget(max_chars: i64, reserved_chars: i64) -> i64 {
+    let max = max_chars.to_f64()
+    let available = max - reserved_chars.to_f64() - 256.0
+    if available > 0.0 { return positive_i64(available) }
+    positive_i64(max - 256.0)
+}
+
+priv fn decimal_digits(value: u64) -> u64 {
+    let digits: u64 = 1
+    let remaining = value
+    while remaining >= 10 {
+        remaining /= 10
+        digits += 1
+    }
+    digits
+}
+
+priv fn marker_len(omitted: u64) -> u64 { 44 + decimal_digits(omitted) }
+
+// Calculates in UTF-16 code units. Surrogate adjustments require the buffer
+// and are performed separately by fit_body_utf16.
+priv fn fit_body_initial(visible_len: u64, body_budget: i64, mut head: u64, mut tail: u64, mut omitted_out: u64) -> bool {
+    head = 0
+    tail = 0
+    omitted_out = 0
+    if visible_len == 0 || body_budget <= 0 { return false }
+    let limit = body_budget.to_u64()
+    if visible_len <= limit {
+        head = visible_len
+        tail = visible_len
+        return true
+    }
+    let omitted = visible_len - limit
+    let marker = marker_len(omitted)
+    for _ in 0..3 {
+        let room = if limit > marker { limit - marker } else { 0 }
+        let next = visible_len - room
+        if next == omitted { break }
+        omitted = next
+        marker = marker_len(omitted)
+    }
+    if limit <= marker { return false }
+    let available = limit - marker
+    head = available / 2 + available % 2
+    tail = visible_len - available / 2
+    if head > tail { tail = head }
+    omitted_out = visible_len - head - (visible_len - tail)
+    true
+}
+
+pub fn fit_body_plan(visible_len: u64, body_budget: i64, mut head: u64, mut tail: u64, mut omitted_out: u64) -> bool {
+    if !fit_body_initial(visible_len, body_budget, mut head, mut tail, mut omitted_out) { return false }
+    if omitted_out == 0 { return true }
+    let limit = body_budget.to_u64()
+    let kept = head + (visible_len - tail)
+    let omitted = visible_len - kept
+    let marker = marker_len(omitted)
+    while marker > limit - kept {
+        if head > 0 { head -= 1 } else if tail < visible_len { tail += 1 } else { return false }
+        kept = head + (visible_len - tail)
+        omitted = visible_len - kept
+        marker = marker_len(omitted)
+    }
+    if kept == 0 { return false }
+    omitted_out = omitted
+    true
+}
+
+priv fn split_pair(src: [u16], index: u64) -> bool {
+    if index == 0 || index >= src.len() { return false }
+    let before = src[index - 1]
+    let after = src[index]
+    before >= 55296 && before <= 56319 && after >= 56320 && after <= 57343
+}
+
+pub fn safe_end(src: [u16], index: u64) -> u64 {
+    let at = if index < src.len() { index } else { src.len() }
+    if split_pair(src, at) { return at - 1 }
+    at
+}
+
+pub fn safe_start(src: [u16], index: u64) -> u64 {
+    let at = if index < src.len() { index } else { src.len() }
+    if split_pair(src, at) { return at + 1 }
+    at
+}
+
+pub fn fit_body_utf16(src: [u16], body_budget: i64, mut head: u64, mut tail: u64, mut omitted: u64) -> bool {
+    if !fit_body_initial(src.len(), body_budget, mut head, mut tail, mut omitted) { return false }
+    if omitted == 0 { return true }
+    head = safe_end(src, head)
+    tail = safe_start(src, tail)
+    if head > tail { tail = head }
+    let kept = head + (src.len() - tail)
+    omitted = src.len() - kept
+    let limit = body_budget.to_u64()
+    while marker_len(omitted) > limit - kept {
+        if head > 0 { head = safe_end(src, head - 1) } else if tail < src.len() { tail = safe_start(src, tail + 1) } else { return false }
+        kept = head + (src.len() - tail)
+        omitted = src.len() - kept
+    }
+    kept > 0
+}
+
+test "budget policy and saturation" {
+    assert model_output_budget(30000, 1) == 30000
+    assert model_output_budget(30000, 0) == 20000
+    assert model_output_budget(-1, 0) == -1
+    assert output_format_budget(1000, 100) == 644
+    assert output_format_budget(1000, 900) == 744
+    assert output_format_budget(0, 0) == 0
+    assert output_format_budget(std.i64.MIN, std.i64.MAX) == 0
+}
+
+test "body plans and surrogate boundaries" {
+    let head: u64 = 0
+    let tail: u64 = 0
+    let omitted: u64 = 0
+    assert !fit_body_plan(0, 100, mut head, mut tail, mut omitted)
+    assert !fit_body_plan(100, 44, mut head, mut tail, mut omitted)
+    assert fit_body_plan(10, 10, mut head, mut tail, mut omitted)
+    assert head == 10 && tail == 10 && omitted == 0
+    assert fit_body_plan(100, 60, mut head, mut tail, mut omitted)
+    assert head == 7 && tail == 93 && omitted == 86
+    assert fit_body_plan(std.u64.MAX, 100, mut head, mut tail, mut omitted)
+    let units: Vec<u16> = [65, 55357, 56832, 66]
+    assert safe_end(units, 2) == 1
+    assert safe_start(units, 2) == 3
+}

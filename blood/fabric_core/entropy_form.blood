@@ -1,0 +1,71 @@
+namespace fabric_core
+
+pub const NORMAL_FORM_VERSION: u64 = 1
+pub const MAX_NORMAL_FORM_RULES: u64 = 128
+
+priv fn ascii_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+// Validate the entire source before touching the destination, including when
+// it is too small, so invalid spellings are unambiguously refused.
+pub fn entropy_normalize_form(src: [u8], mut dst: [u8]) -> i32 {
+    if src.len() == 0 || !ascii_letter(src[0]) { return -1 }
+    let count: u64 = 0
+    for c in src {
+        if ascii_letter(c) || ascii_digit(c) { count += 1 } else if c != ' ' && c != '_' && c != '-' { return -1 }
+    }
+    if count > dst.len() || count > 2147483647 { return -2 }
+    let at: u64 = 0
+    for c in src {
+        if ascii_letter(c) || ascii_digit(c) {
+            dst[at] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            at += 1
+        }
+    }
+    count.to_i32()
+}
+
+priv fn key_is(src: [u8], text: str) -> bool {
+    if src.len() != text.len() { return false }
+    for i in 0..src.len() {
+        if src[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+// TextEncoder's UTF-8 encoding of a JS string has 1 UTF-16 unit per scalar
+// except astral scalars, which have two. Reject invalid raw UTF-8 inputs.
+pub fn entropy_safe_key(src: [u8]) -> bool {
+    if (try std.bytes.validate_utf8(src)).is_err() { return false }
+    let units: u64 = 0
+    for c in src {
+        if c < 128 { units += 1 } else if c >= 240 { units += 2 } else if c >= 192 { units += 1 }
+        if units > 128 { return false }
+    }
+    !key_is(src, "__proto__") && !key_is(src, "prototype") && !key_is(src, "constructor")
+}
+
+test "form validation and capacity" {
+    let src = std.bytes.of_str("Hello_World-42")
+    let dst: Vec<u8> = Vec.filled(12, 0)
+    assert entropy_normalize_form(src, mut dst) == 12
+    assert dst[0] == 'h' && dst[10] == '4' && dst[11] == '2'
+    let invalid = std.bytes.of_str("1start")
+    assert entropy_normalize_form(invalid, mut dst) == -1
+    let bad = std.bytes.of_str("Okay!invalid")
+    assert entropy_normalize_form(bad, mut dst) == -1
+    let short: Vec<u8> = Vec.filled(1, 0)
+    assert entropy_normalize_form(src, mut short) == -2
+}
+
+test "safe keys and UTF-16 length" {
+    assert !entropy_safe_key(std.bytes.of_str("__proto__"))
+    assert !entropy_safe_key(std.bytes.of_str("prototype"))
+    assert !entropy_safe_key(std.bytes.of_str("constructor"))
+    assert entropy_safe_key(std.bytes.of_str(""))
+    let ascii: Vec<u8> = Vec.filled(129, 65)
+    assert !entropy_safe_key(ascii)
+    let invalid: Vec<u8> = [255]
+    assert !entropy_safe_key(invalid)
+    assert NORMAL_FORM_VERSION == 1 && MAX_NORMAL_FORM_RULES == 128
+}
