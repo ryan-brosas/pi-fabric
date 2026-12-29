@@ -10,6 +10,7 @@ import {
   releaseShortLock,
   tryAcquireShortLock,
 } from "../src/core/atomic-write.js";
+import { applyDecisionDeadline, DecisionStore } from "../src/decisions/store.js";
 import { DaemonIndexDb } from "../src/daemon/index-db.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { storageTransition } from "../src/verified/generated/storage.js";
@@ -51,6 +52,7 @@ function runStore(args: string[], input?: string): string {
     encoding: "utf8",
     ...(input !== undefined ? { input } : {}),
     maxBuffer: 16 * 1024 * 1024,
+    timeout: 20_000,
   });
 }
 
@@ -64,6 +66,7 @@ beforeAll(() => {
     const bloodBin = resolveBloodBinary();
     execFileSync(bloodBin, ["build", "fabric_store", "--release", "--opt", "1", "-o", storeBin], {
       cwd: BLOOD_DIR,
+      timeout: 60_000,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -491,8 +494,10 @@ describe("blood/fabric_store live differential and bidirectional store interop",
 
     const dec1 = JSON.parse(runStore(["mesh", statePath, "decision-get", "d1", "2500"]));
     expect(dec1.status).toBe("answered");
-    expect(dec1.answeredBy).toBe("reviewer");
-    expect(dec1.answerText).toBe("yes");
+    expect(dec1.deadline).toBe(5000);
+    expect(dec1).not.toHaveProperty("expiresAt");
+    expect(dec1.answer).toEqual({ answeredBy: "reviewer", text: "yes", via: "blood-store", at: 2000 });
+    expect(dec1).not.toHaveProperty("answeredBy");
 
     const raise2 = JSON.parse(
       runStore(["mesh", statePath, "decision-raise", "d2", "Timeout?", "lead", "1000", "3000"]),
@@ -507,6 +512,148 @@ describe("blood/fabric_store live differential and bidirectional store interop",
     );
     expect(lateAns.ok).toBe(false);
     expect(lateAns.plan).toBe("Expired");
+  });
+
+  it("answers TS approval options losslessly and rejects wrong or missing optionId without a write", async () => {
+    const dir = tempDir("pf-blood-decision-options-");
+    const statePath = path.join(dir, "state.json");
+    const mesh = new MeshStore(dir, 65_536, 100);
+    const identity = { id: "worker-1", name: "Worker", kind: "agent" as const };
+    const decisions = new DecisionStore(mesh, identity, () => 1000);
+    const original = await decisions.raise({
+      kind: "approval", title: "Ship?", body: "Full approval context",
+      options: [{ id: "approve", label: "Approve" }, { id: "reject", label: "Reject" }],
+      holder: "root", onExpire: "escalate",
+      escalation: { chain: ["root", "user"], hopTimeoutMs: 2000, onFinal: "default" },
+      defaultOptionId: "reject",
+    }, { participantId: "worker-1", sessionId: "sess-dec-1" });
+    // A future writer may extend either the record or its nested metadata.
+    const extended = { ...original, future: { nested: [null, 42, "keep"] }, history: [
+      { holder: "worker-0", until: 999, reason: "escalated", text: "retained", by: "root" },
+    ] };
+    await mesh.put({ key: `decisions/${original.id}`, value: extended, identity });
+    const before = fs.readFileSync(statePath, "utf8");
+    for (const optionArgs of [[], ["wrong"]]) {
+      expect(JSON.parse(runStore([
+        "mesh", statePath, "decision-answer", original.id, "blood-user", "approved", "2000", ...optionArgs,
+      ]))).toEqual({ ok: false, plan: "InvalidAnswer", version: 0, highWater: 0 });
+      expect(fs.readFileSync(statePath, "utf8")).toBe(before);
+    }
+    expect(JSON.parse(runStore([
+      "mesh", statePath, "decision-answer", original.id, "blood-user", "approved", "2000", "approve",
+    ])).ok).toBe(true);
+    const expected = { ...extended, status: "answered", answer: {
+      optionId: "approve", text: "approved", answeredBy: "blood-user", via: "blood-store", at: 2000,
+    } };
+    expect(await decisions.get(original.id)).toEqual(expected);
+    expect(mesh.get(`decisions/${original.id}`)?.value).toEqual(expected);
+    expect(JSON.parse(runStore(["mesh", statePath, "decision-get", original.id, "2000"]))).toEqual(expected);
+  });
+
+  it("expires past TS deadlines with default answers and every escalation hop before refusing late answers", async () => {
+    const dir = tempDir("pf-blood-decision-expiry-");
+    const statePath = path.join(dir, "state.json");
+    const mesh = new MeshStore(dir, 65_536, 100);
+    const identity = { id: "worker-1", name: "Worker", kind: "agent" as const };
+    let now = 1000;
+    const decisions = new DecisionStore(mesh, identity, () => now);
+    for (const escalate of [false, true]) {
+      now = 1000;
+      const original = await decisions.raise({
+        kind: "approval", title: "Past deadline", body: "Keep expiry context",
+        options: [{ id: "approve", label: "Approve" }, { id: "reject", label: "Reject" }],
+        holder: "root", deadline: 2000, onExpire: escalate ? "escalate" : "default",
+        ...(escalate ? { escalation: { chain: ["root", "user", "supervisor:lead"], hopTimeoutMs: 2000, onFinal: "default" } } : {}),
+        defaultOptionId: "reject",
+      }, { participantId: "worker-1", sessionId: "sess-dec-1" });
+      now = escalate ? 6000 : 2000;
+      expect(JSON.parse(runStore([
+        "mesh", statePath, "decision-answer", original.id, "late-user", "too late", String(now), "approve",
+      ])).plan).toBe("Expired");
+      const expected = applyDecisionDeadline(original, now);
+      expect(expected.status).toBe("expired");
+      expect(expected.answer).toEqual({ optionId: "reject", answeredBy: "deadline", via: "expiry", at: now });
+      if (escalate) {
+        expect(expected.escalation?.hop).toBe(2);
+        expect(expected.history).toEqual([
+          { holder: "root", until: 2000, reason: "expired" },
+          { holder: "user", until: 4000, reason: "expired" },
+        ]);
+      }
+      expect(mesh.get(`decisions/${original.id}`)?.value).toEqual(expected);
+      expect(await decisions.get(original.id)).toEqual(expected);
+    }
+  });
+
+  it("persists still-open TS escalation hops and can answer or cancel at the new holder", async () => {
+    const dir = tempDir("pf-blood-decision-hops-");
+    const statePath = path.join(dir, "state.json");
+    const mesh = new MeshStore(dir, 65_536, 100);
+    const identity = { id: "root", name: "Root", kind: "agent" as const };
+    const decisions = new DecisionStore(mesh, identity, () => 1000);
+    for (const operation of ["decision-get", "decision-answer", "decision-cancel"]) {
+      const original = await decisions.raise({
+        title: "Escalate first", holder: "root", body: "Keep me", onExpire: "escalate",
+        escalation: { chain: ["root", "user"], hopTimeoutMs: 2000, onFinal: "cancel" },
+      });
+      const atHop = applyDecisionDeadline(original, 3000);
+      expect(atHop.status).toBe("open");
+      const args = operation === "decision-answer" ? [original.id, "reviewer", "yes", "3000"] : [original.id, "3000"];
+      const result = JSON.parse(runStore(["mesh", statePath, operation, ...args]));
+      if (operation === "decision-get") expect(result).toEqual(atHop);
+      else expect(result.ok).toBe(true);
+      const expected = operation === "decision-get" ? atHop : {
+        ...atHop, status: operation === "decision-answer" ? "answered" : "cancelled",
+        answer: { answeredBy: operation === "decision-answer" ? "reviewer" : "decision", via: "blood-store", at: 3000,
+          ...(operation === "decision-answer" ? { text: "yes" } : {}) },
+      };
+      expect(await decisions.get(original.id)).toEqual(expected);
+    }
+  });
+
+  it("reads Blood-raised TS records, answers them through DecisionStore and returns the complete nested answer", async () => {
+    const dir = tempDir("pf-blood-decision-to-ts-");
+    const statePath = path.join(dir, "state.json");
+    const id = "dec_blood12345";
+    expect(JSON.parse(runStore(["mesh", statePath, "decision-raise", id, "From Blood?", "root", "1000", "0"])).ok).toBe(true);
+    const decisions = new DecisionStore(new MeshStore(dir, 65_536, 100), {
+      id: "ts-user", name: "TS User", kind: "agent",
+    }, () => 2000);
+    const original = await decisions.get(id);
+    expect(original).toEqual({
+      id, kind: "question", title: "From Blood?", input: "text", raisedBy: { participantId: "root" },
+      holder: "root", createdAt: 1000, onExpire: "cancel", status: "open",
+    });
+    const answered = await decisions.answer(id, { text: "from-ts" }, { answeredBy: "ts-user", via: "cli" });
+    expect(answered.status).toBe("answered");
+    expect(answered.answer?.text).toBe("from-ts");
+    expect(JSON.parse(runStore(["mesh", statePath, "decision-get", id, "2000"]))).toEqual(answered);
+  });
+
+  it("rejects malformed persisted TS deadlines without rewriting the record and ignores legacy expiresAt", async () => {
+    const dir = tempDir("pf-blood-decision-malformed-");
+    const statePath = path.join(dir, "state.json");
+    const mesh = new MeshStore(dir, 65_536, 100);
+    const identity = { id: "ts", name: "TS", kind: "agent" as const };
+    const original = { id: "dec_malformed1", title: "Validate", status: "open", createdAt: 0, future: { keep: true } };
+    for (const deadline of [null, "1000", -1, 1.5, true, {}]) {
+      await mesh.put({ key: `decisions/${original.id}`, value: { ...original, deadline }, identity });
+      const before = fs.readFileSync(statePath, "utf8");
+      for (const args of [
+        ["decision-get", original.id, "2000"],
+        ["decision-answer", original.id, "user", "yes", "2000"],
+        ["decision-cancel", original.id, "2000"],
+      ]) {
+        const result = spawnSync(storeBin, ["mesh", statePath, ...args], { encoding: "utf8", timeout: 20_000 });
+        expect(result.status).not.toBe(0);
+        expect(fs.readFileSync(statePath, "utf8")).toBe(before);
+      }
+    }
+    const legacy = { ...original, expiresAt: 1 };
+    await mesh.put({ key: `decisions/${original.id}`, value: legacy, identity });
+    const before = fs.readFileSync(statePath, "utf8");
+    expect(JSON.parse(runStore(["mesh", statePath, "decision-get", original.id, "2000"]))).toEqual(legacy);
+    expect(fs.readFileSync(statePath, "utf8")).toBe(before);
   });
 
   it("interoperates bidirectionally with TypeScript DaemonIndexDb over WAL and migrates legacy schemas", async () => {

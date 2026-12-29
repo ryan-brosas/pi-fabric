@@ -1,12 +1,23 @@
 namespace fabric_store
 
+// Process 77 is live, 88 is permission-protected, 99 has unknown liveness.
+priv layer MockProcess: std.sys.Process needs { std.sys.Process } {
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        if pid == 77u64 { return }
+        if pid == 88u64 { fail std.os.Errno { code: std.os.EPERM } }
+        if pid == 99u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        std.sys.Process.kill(pid, sig)?
+    }
+    ..
+}
+
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1000000u64 }
 }
 
 test "mesh put get reload and json structure" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let path: str = "/mesh-state.json"
         let t = now_ms()
         let first = put(path, "alpha", false, 0u64, "{\"x\":1}", "blood", "blood", 1700000000000u64, 1000u64)?
@@ -48,7 +59,7 @@ test "mesh put get reload and json structure" {
 }
 
 test "mesh stale expected conflicts without changing state" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let path: str = "/conflict-state.json"
         let ok = put(path, "k", false, 0u64, "\"one\"", "a", "A", 10u64, 100u64)?
         assert ok.ok
@@ -66,7 +77,7 @@ test "mesh stale expected conflicts without changing state" {
 }
 
 test "mesh delete unchanged and tombstone cap keeps monotonic high water" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let path: str = "/tombstone-state.json"
         let p1 = put(path, "k1", false, 0u64, "1", "a", "A", 1u64, 2u64)?
         let p2 = put(path, "k2", false, 0u64, "2", "a", "A", 2u64, 2u64)?
@@ -109,20 +120,20 @@ test "mesh delete unchanged and tombstone cap keeps monotonic high water" {
 }
 
 test "decision raise answer cancel and lazy expiry" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let path: str = "/decision-state.json"
         let t0 = now_ms()
         assert t0 == 0u64
-        let r1 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d1", title: "Ship it?", holder: "alice", now_ms: t0, expires_at_ms: 0u64 })?
+        let r1 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d1", title: "Ship it?", holder: "alice", now_ms: t0, deadline_ms: 0u64 })?
         assert r1.ok
         let d1 = get_decision(path, "d1", t0)?
         let .Some(open1) = d1 else { assert false; return }
-        assert open1.status == "open"
+        assert json_str(open1, "status", "") == "open"
 
-        let a1 = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "bob", text: "yes", now_ms: t0 })?
+        let a1 = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "bob", text: "yes", now_ms: t0, option_id: .None })?
         assert a1.ok
         assert a1.plan == "PutNext"
-        let again = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "carol", text: "no", now_ms: t0 })?
+        let again = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "carol", text: "no", now_ms: t0, option_id: .None })?
         assert !again.ok
         assert again.plan == "Conflict"
         let cancelled_after_answer = cancel_decision(path, "d1", t0)?
@@ -130,20 +141,20 @@ test "decision raise answer cancel and lazy expiry" {
         assert cancelled_after_answer.plan == "Conflict"
         let d1_after = get_decision(path, "d1", t0)?
         let .Some(answered) = d1_after else { assert false; return }
-        assert answered.status == "answered"
-        assert answered.answered_by == "bob"
-        assert answered.answer_text == "yes"
-        assert answered.answered_at == t0
+        assert json_str(answered, "status", "") == "answered"
+        assert json_str(require_field(answered, "answer")?, "answeredBy", "") == "bob"
+        assert json_str(require_field(answered, "answer")?, "text", "") == "yes"
+        assert json_u64(require_field(answered, "answer")?, "at", 99u64) == t0
 
-        let r2 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d2", title: "Expire me", holder: "alice", now_ms: t0, expires_at_ms: 500u64 })?
+        let r2 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d2", title: "Expire me", holder: "alice", now_ms: t0, deadline_ms: 500u64 })?
         assert r2.ok
         std.sys.Clock.Test.advance(std.time.millis(1000i64))
         let t1 = now_ms()
         assert t1 == 1000u64
         let d2 = get_decision(path, "d2", t1)?
         let .Some(expired) = d2 else { assert false; return }
-        assert expired.status == "expired"
-        let answer_expired = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d2", answered_by: "bob", text: "late", now_ms: t1 })?
+        assert json_str(expired, "status", "") == "expired"
+        let answer_expired = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d2", answered_by: "bob", text: "late", now_ms: t1, option_id: .None })?
         assert !answer_expired.ok
         assert answer_expired.plan == "Expired"
         let cancel_expired = cancel_decision(path, "d2", t1)?
@@ -152,14 +163,14 @@ test "decision raise answer cancel and lazy expiry" {
         let text = std.sys.Fs.read_text(path)?
         assert text.contains("\"status\":\"expired\"")
 
-        let r3 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d3", title: "Cancel me", holder: "alice", now_ms: t1, expires_at_ms: 0u64 })?
+        let r3 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d3", title: "Cancel me", holder: "alice", now_ms: t1, deadline_ms: 0u64 })?
         assert r3.ok
         let c3 = cancel_decision(path, "d3", t1)?
         assert c3.ok
         let d3 = get_decision(path, "d3", t1)?
         let .Some(cancelled) = d3 else { assert false; return }
-        assert cancelled.status == "cancelled"
-        let answer_cancelled = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d3", answered_by: "bob", text: "late", now_ms: t1 })?
+        assert json_str(cancelled, "status", "") == "cancelled"
+        let answer_cancelled = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d3", answered_by: "bob", text: "late", now_ms: t1, option_id: .None })?
         assert !answer_cancelled.ok
         assert answer_cancelled.plan == "Conflict"
     }
@@ -236,7 +247,7 @@ test "concurrent decision raise answer cancel linearizable at most one terminal 
 
 
 test "mesh directory lock contention times out without touching another owner then releases cleanly" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let path: str = "/state.json"
         let owner: str = "another-owner\n123\n0\n"
         std.sys.Fs.create_dir_mode("/.lock", 448u32)?
@@ -262,7 +273,7 @@ test "mesh directory lock contention times out without touching another owner th
     }
 }
 
-priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock }
+priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path: str = "/corrupt.json"
     std.sys.Fs.write(path, std.bytes.of_str(raw))?
@@ -295,7 +306,7 @@ priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock }
 }
 
 test "mesh strict snapshot validation refuses corrupt clocks and inconsistent entries" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         assert_corrupt_snapshot("{\"format\":1,\"revisionFormat\":2,\"entries\":{},\"versions\":{},\"tombstoneOrder\":[]}")?
         assert_corrupt_snapshot("{\"format\":1,\"entries\":{},\"versions\":{\"a\":5},\"highWater\":3}")?
         assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":1,\"version\":2,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":3},\"highWater\":3}")?
@@ -311,7 +322,7 @@ test "mesh strict snapshot validation refuses corrupt clocks and inconsistent en
 }
 
 test "mesh preserves untouched identity sessionId across unrelated put delete and CLI encoding" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let raw: str = "{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":{\"v\":1},\"version\":1,\"updatedAt\":7,\"updatedBy\":{\"id\":\"alice\",\"name\":\"Alice\",\"kind\":\"agent\",\"sessionId\":\"session-42\"}}}}"
         let path: str = "/sessions.json"
         std.sys.Fs.write(path, std.bytes.of_str(raw))?
@@ -353,7 +364,7 @@ priv fn assert_tombstone_cap(state: MeshState, cap: u64, high_water: u64) {
 }
 
 test "mesh put and delete compact unordered legacy tombstones preserving allocation clock" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let legacy: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"highWater\":3}"
         let put_path: str = "/compact-put.json"
         std.sys.Fs.write(put_path, std.bytes.of_str(legacy))?
@@ -382,7 +393,7 @@ test "mesh put and delete compact unordered legacy tombstones preserving allocat
 }
 
 test "mesh tombstone normalization removes duplicate missing and live ordered keys" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let raw: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"tombstoneOrder\":[\"a\",\"a\",\"missing\",\"b\",\"live\"],\"highWater\":9}"
         std.sys.Fs.write("/normalize.json", std.bytes.of_str(raw))?
         let p = put("/normalize.json", "live", true, 0u64, "1", "a", "A", 1u64, 2u64)?
@@ -395,7 +406,7 @@ test "mesh tombstone normalization removes duplicate missing and live ordered ke
 }
 
 test "mesh short lock owner text pathname parent creation and error cleanup" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         assert lock_path_for("state.json") == ".lock"
         assert lock_path_for("./state.json") == ".lock"
         assert lock_path_for("/state.json") == "/.lock"
@@ -426,7 +437,7 @@ test "mesh short lock owner text pathname parent creation and error cleanup" {
 }
 
 test "mesh short lock claim barrier and displaced owner release" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let ctx = LockCtx { lock_path: "/.lock", parent_dir: "/", token: "mine", temporary_name: "owner.1.2.0.tmp" }
         std.sys.Fs.create_dir_mode("/.lock.reap-other", 448u32)?
         std.sys.Fs.write("/.lock.reap-other/owner", std.bytes.of_str("other\n2\n0\n"))?
@@ -444,7 +455,7 @@ test "mesh short lock claim barrier and displaced owner release" {
 }
 
 test "mesh rejects malformed snapshot field types without rewriting bytes" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         assert_corrupt_snapshot("")?
         assert_corrupt_snapshot("   ")?
         assert_corrupt_snapshot("{")?
@@ -528,7 +539,7 @@ priv layer OwnerWriteFault(populate_other: bool): std.sys.Fs needs { std.sys.Fs 
 }
 
 test "mesh failed owner write removes partial temporary and empty lock then put retries" {
-    provide { std.sys.MemFs, OwnerWriteFault(false), std.sys.Clock.Test } {
+    provide { std.sys.MemFs, OwnerWriteFault(false), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let failed = try {
             let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
             false
@@ -545,7 +556,7 @@ test "mesh failed owner write removes partial temporary and empty lock then put 
 }
 
 test "mesh failed owner write never removes another populated owner directory" {
-    provide { std.sys.MemFs, OwnerWriteFault(true), std.sys.Clock.Test } {
+    provide { std.sys.MemFs, OwnerWriteFault(true), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let failed = try {
             let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
             false
@@ -598,7 +609,7 @@ priv fn seed_live_pid() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/proc/77/stat", std.bytes.of_str(test_proc_stat(100u64)))?
 }
 
-priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let timeout = try {
         with_short_lock_opts(path, ShortLockOpts { timeout_ms: 20u64, stale_ms: 30_000i64 }) { =>
             assert false
@@ -612,7 +623,7 @@ priv fn assert_lock_timeout(path: str) needs { std.sys.Fs, std.sys.Clock } fails
 }
 
 test "mesh procfs identity roundtrips TS fourth line and parses last comm parenthesis" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         assert proc_started_at("self") == .Some(101_000i64)
         let .Some(identity) = current_owner_identity() else { assert false; return }
@@ -628,6 +639,7 @@ test "mesh procfs identity roundtrips TS fourth line and parses last comm parent
         with_short_lock("/state.json") { =>
             let lines = std.sys.Fs.read_text("/.lock/owner")?.lines()
             assert lines[3] == encoded
+            assert lines[1] == "1"
         }?
         std.sys.Fs.write("/proc/self/stat", std.bytes.of_str("broken"))?
         let .Some(without_start) = current_owner_identity() else { assert false; return }
@@ -638,7 +650,7 @@ test "mesh procfs identity roundtrips TS fourth line and parses last comm parent
 }
 
 test "mesh stale legacy dead PID recovered by rename claim and put succeeds" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         seed_lock_file("/.lock", .Some("other\n999999\n0\n"))?
         std.sys.Clock.Test.advance(std.time.millis(30_001i64))
@@ -649,7 +661,7 @@ test "mesh stale legacy dead PID recovered by rename claim and put succeeds" {
 }
 
 test "mesh provably dead same namespace PID reaped before stale window by put" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         let owner = identity_owner(999999i64, 0i64, test_identity())
         seed_lock_file("/.lock", .Some(owner.clone()))?
@@ -661,7 +673,7 @@ test "mesh provably dead same namespace PID reaped before stale window by put" {
 }
 
 test "mesh live matching PID within hold ceiling times out without deleting owner" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         seed_live_pid()?
         let owner = identity_owner(77i64, 0i64, test_identity())
@@ -682,7 +694,7 @@ test "mesh live matching PID within hold ceiling times out without deleting owne
 }
 
 test "mesh PID reuse tolerance proves dead within stale window" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         seed_live_pid()?
         let owner = identity_owner(77i64, 0i64, test_identity())
@@ -696,7 +708,7 @@ test "mesh PID reuse tolerance proves dead within stale window" {
 }
 
 test "mesh namespaces and boot identities never use foreign PID liveness" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         let other_ns = test_identity()
         other_ns.pid_namespace = .Some("pid:[456]")
@@ -716,20 +728,20 @@ test "mesh namespaces and boot identities never use foreign PID liveness" {
         assert !short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 1i64, 30_000i64)
         assert short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 30_001i64, 30_000i64)
         std.sys.Fs.remove("/proc/self/stat")?
-        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 30_001i64, 30_000i64)
+        assert short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 30_001i64, 30_000i64)
         assert short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 600_001i64, 30_000i64)
     }
 }
 
 test "mesh partial owners future timestamps and unknown procfs wait for safe age" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         assert !short_lock_reapable(.None, .None, 60_000i64, 30_000i64)
         assert !short_lock_reapable(.None, .Some(30_000i64), 60_000i64, 30_000i64)
         assert short_lock_reapable(.Some("partial\n"), .Some(29_999i64), 60_000i64, 30_000i64)
         assert !short_lock_reapable(.Some("other\n\n999999\n"), .Some(60_000i64), 60_000i64, 30_000i64)
         assert short_lock_reapable(.Some("other\ninvalid\n999999\n"), .Some(0i64), 60_000i64, 30_000i64)
-        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 60_000i64, 30_000i64)
-        assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 700_000i64, 800_000i64)
+        assert !short_lock_reapable(.Some("other\n99\n0\n"), .Some(0i64), 60_000i64, 30_000i64)
+        assert !short_lock_reapable(.Some("other\n99\n0\n"), .Some(0i64), 700_000i64, 800_000i64)
         seed_procfs()?
         assert !short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 1i64, 30_000i64)
         assert short_lock_reapable(.Some("other\n999999\n999999\n"), .Some(0i64), 60_000i64, 30_000i64)
@@ -738,7 +750,7 @@ test "mesh partial owners future timestamps and unknown procfs wait for safe age
 }
 
 test "mesh abandoned old claims dead and missing owners are swept before put" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         seed_lock_file("/.lock.reap-2-t0-dead", .Some("other\n999999\n0\n"))?
         seed_lock_file("/.lock.reap-2-t0-empty", .None)?
@@ -753,7 +765,7 @@ test "mesh abandoned old claims dead and missing owners are swept before put" {
 }
 
 test "mesh fresh claim and stale displaced live claim stay acquisition barriers" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         seed_live_pid()?
         std.sys.Clock.Test.advance(std.time.millis(30_001i64))
@@ -770,7 +782,7 @@ test "mesh fresh claim and stale displaced live claim stay acquisition barriers"
 }
 
 test "mesh rename reaper restores mismatched inode and rotated owner without deleting" {
-    provide { std.sys.MemFs, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_procfs()?
         seed_live_pid()?
         let old_owner: str = "other\n999999\n0\n"
@@ -801,7 +813,7 @@ priv layer AcquireStatFault: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "mesh acquisition stat failure also removes empty lock and preserves error" {
-    provide { std.sys.MemFs, AcquireStatFault, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, AcquireStatFault, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         let failed = try {
             let _ = put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?
             false
@@ -826,7 +838,7 @@ priv layer ClaimReadDenied: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "mesh claim sweeper skips unreadable owner and obeys one second cadence" {
-    provide { std.sys.MemFs, ClaimReadDenied, std.sys.Clock.Test } {
+    provide { std.sys.MemFs, ClaimReadDenied, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         seed_lock_file("/.lock.reap-2-t0-denied", .None)?
         seed_lock_file("/.lock.reap-2-t0-too-soon", .None)?
         let ctx = test_lock_ctx()
@@ -858,7 +870,7 @@ priv layer ClaimRestoreRace(revert_to_dead: bool): std.sys.Fs needs { std.sys.Fs
     ..
 }
 
-priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     seed_procfs()?
     seed_live_pid()?
     let live = identity_owner(77i64, 0i64, test_identity())
@@ -873,13 +885,290 @@ priv fn test_restore_race(revert_to_dead: bool) needs { std.sys.Fs, std.sys.Cloc
 }
 
 test "mesh failed rename back leaves displaced live claim never deletes it" {
-    provide { std.sys.MemFs, ClaimRestoreRace(false), std.sys.Clock.Test } {
+    provide { std.sys.MemFs, ClaimRestoreRace(false), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         test_restore_race(false)?
     }
 }
 
 test "mesh failed rename back deletes only after a second positive stale verification" {
-    provide { std.sys.MemFs, ClaimRestoreRace(true), std.sys.Clock.Test } {
+    provide { std.sys.MemFs, ClaimRestoreRace(true), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
         test_restore_race(true)?
+    }
+}
+
+// Reproduce hidepid=4: signal probing works but /proc/77/stat is not visible.
+priv fn assert_hidden_live_pid(pid: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    assert proc_liveness(pid, .Some(test_identity())) is .Alive
+    let owner = identity_owner(pid, 0i64, test_identity())
+    assert !short_lock_reapable(.Some(owner.clone()), .Some(0i64), 1i64, 30_000i64)
+    assert !short_lock_reapable(.Some(owner.clone()), .Some(0i64), 30_001i64, 30_000i64)
+    assert !short_lock_reapable(.Some(owner.clone()), .Some(0i64), SHORT_LOCK_MAX_HOLD_MS, 30_000i64)
+    assert short_lock_reapable(.Some(owner.clone()), .Some(0i64), SHORT_LOCK_MAX_HOLD_MS + 1i64, 30_000i64)
+    seed_lock_file("/.lock", .Some(owner.clone()))?
+    assert_lock_timeout("/state.json")?
+    std.sys.Clock.Test.advance(std.time.millis(30_001i64))
+    assert_lock_timeout("/state.json")?
+    assert std.sys.Fs.read_text("/.lock/owner")? == owner
+    std.sys.Fs.remove("/.lock/owner")?
+    std.sys.Fs.remove("/.lock")?
+}
+
+test "mesh signal zero handles ESRCH EPERM unknown and invalid PID" {
+    provide { std.sys.Process.Test, MockProcess } {
+        assert signal_probe(0i64) is .Dead
+        assert signal_probe(-1i64) is .Dead
+        assert signal_probe(2_147_483_648i64) is .Dead
+        assert signal_probe(999999i64) is .Dead
+        assert signal_probe(77i64) is .Alive
+        assert signal_probe(88i64) is .Alive
+        assert signal_probe(99i64) is .Unknown
+    }
+}
+
+test "mesh hidepid live and EPERM owners are not reaped with absent proc stat" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        seed_procfs()?
+        assert !std.sys.Fs.exists("/proc/77/stat")?
+        assert !std.sys.Fs.exists("/proc/88/stat")?
+        assert_hidden_live_pid(77i64)?
+        assert_hidden_live_pid(88i64)?
+        // No procfs at all (e.g. macOS) is also not proof of death.
+        std.sys.Fs.remove("/proc/self/stat")?
+        assert proc_liveness(77i64, .Some(test_identity())) is .Alive
+        assert proc_liveness(88i64, .None) is .Alive
+        assert proc_liveness(99i64, .None) is .Unknown
+        assert proc_liveness(999999i64, .None) is .Dead
+    }
+}
+
+priv layer OwnerNotFoundRace(mode: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        if path.starts_with("/.lock/owner.") && !std.sys.Fs.exists("/notfound-fired")? {
+            std.sys.Fs.write("/notfound-fired", std.bytes.of_str("yes"))?
+            std.sys.Fs.rename("/.lock", "/delayed-reaper")?
+            try { std.sys.Fs.write(path, bytes)? } catch {
+                error => {
+                    // Restore or replace the directory BEFORE the acquisition catch runs.
+                    if mode == 0u64 { std.sys.Fs.rename("/delayed-reaper", "/.lock")? } else {
+                        seed_lock_file("/.lock", if mode == 2u64 { .Some("successor\n77\n0\n") } else { .None })?
+                    }
+                    fail error
+                },
+            }
+        } else { std.sys.Fs.write(path, bytes)? }
+    }
+    ..
+}
+
+test "mesh NotFound removes delayed reaper restored own empty inode and retries put" {
+    provide { std.sys.MemFs, OwnerNotFoundRace(0u64), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        assert !try_acquire_short_lock(test_lock_ctx(), "mine\n1\n0\n")?
+        assert std.sys.Fs.exists("/notfound-fired")?
+        assert !std.sys.Fs.exists("/.lock")?
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        assert std.sys.Clock.now() == 0u64
+        assert !std.sys.Fs.exists("/.lock")?
+    }
+}
+
+test "mesh put itself retries restored empty NotFound lock without stale timeout" {
+    provide { std.sys.MemFs, OwnerNotFoundRace(0u64), std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        assert std.sys.Clock.now() == 10_000_000u64
+        assert !std.sys.Fs.exists("/.lock")?
+    }
+}
+
+priv fn assert_notfound_successor(populated: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    assert !try_acquire_short_lock(test_lock_ctx(), "mine\n1\n0\n")?
+    assert std.sys.Fs.exists("/.lock")?
+    assert !same_lock_inode(std.sys.Fs.stat("/.lock")?, std.sys.Fs.stat("/delayed-reaper")?)
+    if populated { assert std.sys.Fs.read_text("/.lock/owner")? == "successor\n77\n0\n" } else {
+        assert std.sys.Fs.list("/.lock")?.len() == 0u64
+    }
+}
+
+test "mesh NotFound never removes a different successor empty inode" {
+    provide { std.sys.MemFs, OwnerNotFoundRace(1u64), std.sys.Clock.Test } {
+        assert_notfound_successor(false)?
+    }
+}
+
+test "mesh NotFound never removes a different successor populated inode" {
+    provide { std.sys.MemFs, OwnerNotFoundRace(2u64), std.sys.Clock.Test } {
+        assert_notfound_successor(true)?
+    }
+}
+
+priv fn fixture_decision() -> std.json.Value fails { std.json.Bad, std.Malformed } {
+    parse_decision("{\"id\":\"dec_fixture123\",\"kind\":\"approval\",\"title\":\"Approve?\",\"body\":\"details\",\"input\":\"select\",\"options\":[{\"id\":\"yes\",\"label\":\"Yes\"},{\"id\":\"no\",\"label\":\"No\"}],\"raisedBy\":{\"participantId\":\"worker\",\"sessionId\":\"session\"},\"holder\":\"root\",\"createdAt\":0,\"deadline\":1000,\"onExpire\":\"escalate\",\"defaultOptionId\":\"no\",\"escalation\":{\"chain\":[\"root\",\"user\",\"final\"],\"hop\":0,\"hopTimeoutMs\":2000,\"onFinal\":\"default\",\"future\":42},\"history\":[{\"holder\":\"older\",\"until\":0,\"reason\":\"escalated\",\"text\":\"keep\"}],\"future\":{\"exact\":1.2500e+2},\"status\":\"open\"}")?
+}
+
+priv fn assert_decision_retains(original: std.json.Value, updated: std.json.Value) fails { std.Malformed } {
+    let fields = ["id", "kind", "title", "body", "options", "input", "raisedBy", "createdAt", "onExpire", "defaultOptionId", "future"]
+    for key in fields { assert require_field(original, key)? == require_field(updated, key)? }
+}
+
+test "decision deadline escalation catches up every hop preserving history and unknown fields" {
+    let original = fixture_decision()?
+    let (before, unchanged) = apply_decision_deadline(original, 999u64)
+    assert !unchanged && before == original
+    let (next, changed) = apply_decision_deadline(original, 1000u64)
+    assert changed
+    assert json_str(next, "status", "") == "open"
+    assert json_str(next, "holder", "") == "user"
+    assert json_u64(next, "deadline", 0u64) == 3000u64
+    assert json_u64(require_field(next, "escalation")?, "hop", 99u64) == 1u64
+    assert_decision_retains(original, next)?
+    let (final, final_changed) = apply_decision_deadline(original, 5000u64)
+    assert final_changed
+    assert json_str(final, "status", "") == "expired"
+    assert json_str(final, "holder", "") == "final"
+    assert json_u64(final, "deadline", 0u64) == 5000u64
+    let expected_history = std.json.Value.parse("[{\"holder\":\"older\",\"until\":0,\"reason\":\"escalated\",\"text\":\"keep\"},{\"holder\":\"root\",\"until\":1000,\"reason\":\"expired\"},{\"holder\":\"user\",\"until\":3000,\"reason\":\"expired\"}]")?
+    assert require_field(final, "history")? == expected_history
+    let answer = require_field(final, "answer")?
+    assert json_str(answer, "optionId", "") == "no"
+    assert json_str(answer, "answeredBy", "") == "deadline"
+    assert json_str(answer, "via", "") == "expiry"
+    assert json_u64(answer, "at", 0u64) == 5000u64
+    assert_decision_retains(original, final)?
+    assert json_u64(require_field(final, "escalation")?, "future", 0u64) == 42u64
+    let (twice, again) = apply_decision_deadline(final, 9000u64)
+    assert !again && twice == final
+}
+
+test "decision malformed escalation falls back to cancel and expiresAt is not deadline" {
+    let root = fixture_decision()?
+    let malformed = ["{}", "{\"chain\":[],\"hop\":0,\"hopTimeoutMs\":2000}", "{\"chain\":[\"root\",1],\"hop\":0,\"hopTimeoutMs\":2000}", "{\"chain\":[\"root\"],\"hop\":-1,\"hopTimeoutMs\":2000}", "{\"chain\":[\"root\"],\"hop\":1,\"hopTimeoutMs\":2000}", "{\"chain\":[\"root\"],\"hop\":0,\"hopTimeoutMs\":999}"]
+    for raw in malformed {
+        let bad = json_object_set(root, "escalation", std.json.Value.parse(raw)?)
+        let (expired, changed) = apply_decision_deadline(bad, 1000u64)
+        assert changed && json_str(expired, "status", "") == "expired"
+        assert expired.get_view("answer").is_none()
+        assert require_field(expired, "escalation")? == require_field(bad, "escalation")?
+    }
+    let legacy = parse_decision("{\"id\":\"legacy\",\"title\":\"Old\",\"createdAt\":0,\"status\":\"open\",\"expiresAt\":1}")?
+    let (same, changed) = apply_decision_deadline(legacy, 5000u64)
+    assert !changed && same == legacy
+    let zero = json_object_set(legacy, "deadline", json_integer(0u64))
+    let (expired, zero_changed) = apply_decision_deadline(zero, 0u64)
+    assert zero_changed && json_str(expired, "status", "") == "expired"
+}
+
+test "decision loaded records reject malformed required fields and deadlines" {
+    let invalid = ["[]", "{}", "{\"id\":1,\"title\":\"x\",\"status\":\"open\",\"createdAt\":0}", "{\"id\":\"x\",\"title\":1,\"status\":\"open\",\"createdAt\":0}", "{\"id\":\"x\",\"title\":\"x\",\"status\":\"other\",\"createdAt\":0}", "{\"id\":\"x\",\"title\":\"x\",\"status\":\"open\",\"createdAt\":-1}"]
+    for raw in invalid {
+        let refused = try { let _ = parse_decision(raw)?; false } catch { std.Malformed { at } => at == 0u64, _ => ? }
+        assert refused
+    }
+    let invalid_deadlines = ["null", "\"1000\"", "-1", "1.5", "18446744073709551616", "true", "{}"]
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        for raw in invalid_deadlines {
+            let root = json_object_set(fixture_decision()?, "deadline", std.json.Value.parse(raw)?)
+            assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 1u64, 2u64)?.ok
+            let before = std.sys.Fs.read_text("/state.json")?
+            let refused = try { let _ = get_decision("/state.json", "dec_fixture123", 2000u64)?; false } catch {
+                std.Malformed { at } => at == 0u64,
+                _ => ?,
+            }
+            assert refused
+            assert before == std.sys.Fs.read_text("/state.json")?
+        }
+    }
+}
+
+test "decision answers and cancellation patch only nested answer and status" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        let root = fixture_decision()?
+        let path: str = "/state.json"
+        assert put(path, "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
+        let before = std.sys.Fs.read_text(path)?
+        let invalid = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 500u64, option_id: .None })?
+        assert invalid.plan == "InvalidAnswer"
+        assert before == std.sys.Fs.read_text(path)?
+        let wrong = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 500u64, option_id: .Some("wrong") })?
+        assert wrong.plan == "InvalidAnswer"
+        assert before == std.sys.Fs.read_text(path)?
+        // Deadline hands off to user but remains open, then answer CASes the NEW version.
+        let answered = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 1000u64, option_id: .Some("yes") })?
+        assert answered.ok && answered.version == 3u64
+        let .Some(got) = get_decision(path, "dec_fixture123", 1000u64)? else { assert false; return }
+        assert_decision_retains(root, got)?
+        assert json_str(got, "status", "") == "answered"
+        let answer = require_field(got, "answer")?
+        assert json_str(answer, "optionId", "") == "yes"
+        assert json_str(answer, "text", "") == "yes"
+        assert json_str(answer, "answeredBy", "") == "bob"
+        assert json_str(answer, "via", "") == "blood-store"
+        assert json_u64(answer, "at", 0u64) == 1000u64
+        assert put(path, "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
+        assert cancel_decision(path, "dec_fixture123", 500u64)?.ok
+        let .Some(cancelled) = get_decision(path, "dec_fixture123", 500u64)? else { assert false; return }
+        assert_decision_retains(root, cancelled)?
+        let expected = json_object_set(json_object_set(root, "status", json_text("cancelled")), "answer", decision_answer("decision", "blood-store", 500u64))
+        assert cancelled == expected
+        assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "text", title: "Text?", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
+        let text_before = std.sys.Fs.read_text(path)?
+        let wrong_text = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "text", answered_by: "bob", text: "yes", now_ms: 0u64, option_id: .Some("yes") })?
+        assert wrong_text.plan == "InvalidAnswer"
+        assert text_before == std.sys.Fs.read_text(path)?
+    }
+}
+
+// Another writer commits between the decision read and the expiry CAS.
+priv layer DecisionWriteRace: std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if path == "/.lock" && !std.sys.Fs.exists("/decision-race-fired")? {
+            std.sys.Fs.write("/decision-race-fired", std.bytes.of_str("yes"))?
+            try {
+                let state = load_state("/state.json")?
+                let .Some(entry) = state.entries.lookup("decisions/dec_fixture123") else { return }
+                let root = parse_decision(entry.value)?
+                entry.value = std.json.Value.encode(json_object_set(root, "status", json_text("cancelled")))
+                entry.version = entry.version + 1u64
+                state.high_water = entry.version
+                state.versions.insert(entry.key.clone(), entry.version)
+                state.entries.insert(entry.key.clone(), entry)
+                save_state("/state.json", state)?
+            } catch {
+                std.Malformed { .. } | std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+                _ => ?,
+            }
+        }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+test "decision get reloads winner on expiry CAS conflict without dropping fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        let root = fixture_decision()?
+        assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
+        provide { DecisionWriteRace } {
+            let .Some(got) = get_decision("/state.json", "dec_fixture123", 1000u64)? else { assert false; return }
+            assert json_str(got, "status", "") == "cancelled"
+            assert got == json_object_set(root, "status", json_text("cancelled"))
+            let .Some(entry) = get("/state.json", "decisions/dec_fixture123")? else { assert false; return }
+            assert entry.version == 2u64
+        }
+    }
+}
+
+test "decision answer and cancel reject lost escalation CAS without overwriting winner" {
+    for cancel in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+            let root = fixture_decision()?
+            assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
+            provide { DecisionWriteRace } {
+                let outcome = if cancel { cancel_decision("/state.json", "dec_fixture123", 1000u64)? } else {
+                    answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 1000u64, option_id: .Some("yes") })?
+                }
+                assert !outcome.ok && outcome.plan == "Conflict"
+                let .Some(entry) = get("/state.json", "decisions/dec_fixture123")? else { assert false; return }
+                assert entry.version == 2u64
+                assert parse_decision(entry.value)? == json_object_set(root, "status", json_text("cancelled"))
+            }
+        }
     }
 }

@@ -20,18 +20,6 @@ pub struct CasOutcome {
     pub high_water: u64,
 }
 
-pub struct Decision {
-    pub id: str,
-    pub title: str,
-    pub holder: str,
-    pub status: str,
-    pub created_at: u64,
-    pub expires_at: u64,
-    pub answered_by: str,
-    pub answer_text: str,
-    pub answered_at: u64,
-}
-
 priv struct MeshState {
     entries: Map<str, MeshEntry>,
     versions: Map<str, u64>,
@@ -41,7 +29,7 @@ priv struct MeshState {
 
 priv struct DecisionRecord {
     version: u64,
-    decision: Decision,
+    decision: std.json.Value,
 }
 
 priv fn empty_state() -> MeshState {
@@ -370,19 +358,23 @@ priv fn try_acquire_short_lock(ctx: LockCtx, owner_text: str) -> bool needs { st
     if !created_dir { return false }
     let tmp = std.path.join(ctx.lock_path, ctx.temporary_name)
     let owner_path = std.path.join(ctx.lock_path, "owner")
-    let (created, published) = try {
-        let created = std.sys.Fs.stat(ctx.lock_path)?
+    let created: Option<std.sys.Stat> = .None
+    let published = try {
+        created = .Some(std.sys.Fs.stat(ctx.lock_path)?)
         std.sys.Fs.write(tmp, std.bytes.of_str(owner_text))?
-        (created, publish_owner(tmp, owner_path)?)
+        publish_owner(tmp, owner_path)?
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             let _ = remove_quiet(tmp)
+            if created is .Some(orig) { remove_own_empty_lock(ctx.lock_path, owner_path, orig) }
             return false
         },
         error => {
             let _ = remove_quiet(tmp)
             // Fs.remove only removes EMPTY directories. Never recursively remove this path.
-            if !exists_quiet(owner_path) { let _ = remove_quiet(ctx.lock_path) }
+            if created is .Some(orig) { remove_own_empty_lock(ctx.lock_path, owner_path, orig) } else {
+                if !exists_quiet(owner_path) { let _ = remove_quiet(ctx.lock_path) }
+            }
             fail error
         },
     }
@@ -398,13 +390,19 @@ priv fn try_acquire_short_lock(ctx: LockCtx, owner_text: str) -> bool needs { st
         }
         if has_claim { false } else {
             let canonical = std.sys.Fs.stat(ctx.lock_path)?
-            created.dev == canonical.dev && created.inode == canonical.inode &&
-                created.inode_hi == canonical.inode_hi && read_owner_text(ctx.lock_path) == .Some(owner_text.clone())
+            let .Some(orig) = created else { return false }
+            same_lock_inode(orig, canonical) && read_owner_text(ctx.lock_path) == .Some(owner_text.clone())
         }
     } catch { std.sys.IoError { .. } => false }
     if verified { return true }
     release_short_lock(ctx)
     false
+}
+
+// Never remove a successor's inode, or any directory with a published owner.
+priv fn remove_own_empty_lock(path: str, owner_path: str, orig: std.sys.Stat) needs { std.sys.Fs } {
+    let cur = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return }
+    if same_lock_inode(cur, orig) && !exists_quiet(owner_path) { let _ = remove_quiet(path) }
 }
 
 priv fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
@@ -546,19 +544,23 @@ priv fn same_namespace(owner: LockIdentity, local: LockIdentity) -> bool {
 @derive(Copy)
 priv enum LockLiveness { Alive, Dead, Unknown }
 
-priv fn proc_liveness(pid: i64, identity: Option<LockIdentity>) -> LockLiveness needs { std.sys.Fs } {
-    let available = try { std.sys.Fs.exists("/proc/self/stat")? } catch { std.sys.IoError { .. } => false }
-    if !available { return .Unknown }
-    let path: str = "/proc/$pid/stat"
-    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => return .Unknown }
-    if !present { return .Dead }
-    // An unreadable process file proves nothing. An existing legacy PID is alive.
+// Signal zero is authoritative even when procfs hides a live process.
+priv fn signal_probe(pid: i64) -> LockLiveness needs { std.sys.Process } {
+    if pid <= 0i64 || pid > 2_147_483_647i64 { return .Dead }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0i32)?
+        .Alive
+    } catch {
+        std.os.Errno { code } if code == std.os.ESRCH => .Dead,
+        std.os.Errno { code } if code == std.os.EPERM => .Alive,
+        std.os.Errno { .. } => .Unknown,
+    }
+}
+
+priv fn proc_liveness(pid: i64, identity: Option<LockIdentity>) -> LockLiveness needs { std.sys.Fs, std.sys.Process } {
+    let answer = signal_probe(pid)
+    if !(answer is .Alive) { return answer }
     if identity is .Some(owner) {
-        let readable = try { std.sys.Fs.read_text(path)?; true } catch {
-            std.sys.IoError { kind: .NotFound, .. } => return .Dead,
-            std.sys.IoError { .. } | std.Malformed { .. } => false,
-        }
-        if !readable { return .Unknown }
         if owner.boot_id.is_some() {
             if proc_started_at("$pid") is .Some(actual) {
                 let delta = actual.to_f64() - owner.started_at
@@ -570,7 +572,7 @@ priv fn proc_liveness(pid: i64, identity: Option<LockIdentity>) -> LockLiveness 
 }
 
 priv fn short_lock_reapable(owner_text: Option<str>, lock_modified_ms: Option<i64>, now: i64, stale_ms: i64) -> bool
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let owner = parse_short_lock_owner(owner_text)
     let since: Option<i64> = match owner.created_at {
         .Some(created) if created <= now => .Some(created),
@@ -629,12 +631,12 @@ priv struct ReapExpected {
     stale_ms: i64,
 }
 
-priv fn verify_claim(path: str, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn verify_claim(path: str, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
     read_owner_text(path) == expected.owner && short_lock_reapable(expected.owner, .Some(stat.modified.ns / 1_000_000i64), expected.now, expected.stale_ms)
 }
 
-priv fn reap_lock_by_rename_claim(ctx: LockCtx, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn reap_lock_by_rename_claim(ctx: LockCtx, expected: ReapExpected) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let claim = claim_path(ctx.lock_path)
     if !rename_quiet(ctx.lock_path, claim) { return false }
     let claimed: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(claim)?) } catch { std.sys.IoError { .. } => .None }
@@ -661,7 +663,7 @@ priv fn claim_stamp(name: str) -> Option<i64> {
     .None
 }
 
-priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let claims = try { std.sys.Fs.list(ctx.parent_dir)? } catch { std.sys.IoError { .. } => return }
     for entry in claims {
         if !entry.name.starts_with(".lock.reap-") { continue }
@@ -678,7 +680,7 @@ priv fn sweep_stale_lock_claims(ctx: LockCtx, now: i64, stale_ms: i64) needs { s
     }
 }
 
-priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let now = lock_now_ms()
     if now - last_sweep_ms >= CLAIM_SWEEP_INTERVAL_MS {
         last_sweep_ms = now
@@ -693,12 +695,12 @@ priv fn reap_stale_short_lock(ctx: LockCtx, stale_ms: i64, mut last_sweep_ms: i6
 }
 
 priv fn with_short_lock<R>(state_path: str, f: () -> R from { f } fails E) -> R
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, E } {
     with_short_lock_opts(state_path, ShortLockOpts {}) { => f()? }?
 }
 
 priv fn with_short_lock_opts<R>(state_path: str, opts: ShortLockOpts, f: () -> R from { f } fails E) -> R
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, E } {
     let parent_dir = lock_parent_for(state_path)
     let lock_path = lock_path_for(state_path)
     if parent_dir != "." && parent_dir != "/" { std.sys.Fs.make_dir_all(parent_dir)? }
@@ -715,7 +717,7 @@ priv fn with_short_lock_opts<R>(state_path: str, opts: ShortLockOpts, f: () -> R
             temporary_name: "owner.$pid.$nonce.$attempts.tmp",
         }
         let wall_ms = lock_now_ms()
-        let pid_val = if pid > 0i32 { pid } else { 1i32 }
+        let pid_val = std.sys.Process.pid()
         let owner_text: str = "$token\n$pid_val\n$wall_ms\n"
         if current_owner_identity() is .Some(identity) {
             owner_text.push(encode_owner_identity(identity))
@@ -833,7 +835,7 @@ priv fn put_locked(state_path: str, key: str, any: bool, expected: u64, canonica
 }
 
 pub fn put(state_path: str, key: str, any: bool, expected: u64, value_json: str, actor_id: str, actor_name: str, now_ms: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let parsed = std.json.Value.parse(value_json)?
     let canonical = std.json.Value.encode(parsed)
     with_short_lock(state_path) { => put_locked(state_path, key, any, expected, canonical, actor_id, actor_name, now_ms, max_tombstones)? }?
@@ -879,7 +881,7 @@ priv fn delete_locked(state_path: str, key: str, any: bool, expected: u64, max_t
 }
 
 pub fn delete(state_path: str, key: str, any: bool, expected: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     with_short_lock(state_path) { => delete_locked(state_path, key, any, expected, max_tombstones)? }?
 }
 
@@ -894,57 +896,124 @@ priv fn decision_key(id: str) -> str {
     key
 }
 
-priv fn encode_decision(d: Decision) -> str {
-    let out: str = ""
-    out.push("{\"id\":")
-    out.push(json_string(d.id))
-    out.push(",\"title\":")
-    out.push(json_string(d.title))
-    out.push(",\"holder\":")
-    out.push(json_string(d.holder))
-    out.push(",\"status\":")
-    out.push(json_string(d.status))
-    out.push(",\"createdAt\":")
-    std.text.push_u64(mut out, d.created_at)
-    out.push(",\"expiresAt\":")
-    std.text.push_u64(mut out, d.expires_at)
-    if d.status == "answered" {
-        out.push(",\"answeredBy\":")
-        out.push(json_string(d.answered_by))
-        out.push(",\"answerText\":")
-        out.push(json_string(d.answer_text))
-        out.push(",\"answeredAt\":")
-        std.text.push_u64(mut out, d.answered_at)
+// Patch the DOM, not a reduced record: retain unknown fields and exact numbers.
+priv fn json_object_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let keys = keys.clone()
+    let values = values.clone()
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            values.set(i, val.clone())
+            return .Object { keys: keys, values: values }
+        }
     }
-    out.push("}")
-    out
+    keys.push(key.clone())
+    values.push(val.clone())
+    .Object { keys: keys, values: values }
 }
 
-priv fn parse_decision(raw: str) -> Decision fails { std.json.Bad } {
+priv fn json_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn json_integer(n: u64) -> std.json.Value {
+    let text: str = ""
+    std.text.push_u64(mut text, n)
+    .Number { value: std.json.Number { text: text } }
+}
+
+priv fn parse_decision(raw: str) -> std.json.Value fails { std.json.Bad, std.Malformed } {
     let root = std.json.Value.parse(raw)?
-    Decision {
-        id: json_str(root, "id", ""),
-        title: json_str(root, "title", ""),
-        holder: json_str(root, "holder", ""),
-        status: json_str(root, "status", "open"),
-        created_at: json_u64(root, "createdAt", 0u64),
-        expires_at: json_u64(root, "expiresAt", 0u64),
-        answered_by: json_str(root, "answeredBy", ""),
-        answer_text: json_str(root, "answerText", ""),
-        answered_at: json_u64(root, "answeredAt", 0u64),
+    if !(root is .Object { .. }) { fail std.Malformed { at: 0u64 } }
+    let _ = require_str(require_field(root, "id")?)?
+    let _ = require_str(require_field(root, "title")?)?
+    let status = require_str(require_field(root, "status")?)?
+    if status != "open" && status != "answered" && status != "expired" && status != "cancelled" {
+        fail std.Malformed { at: 0u64 }
     }
+    let _ = require_u64(require_field(root, "createdAt")?)?
+    if root.get_view("deadline") is .Some(deadline) { let _ = require_u64(deadline)? }
+    root
 }
 
 priv fn load_decision_record(state_path: str, id: str) -> Option<DecisionRecord> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let key = decision_key(id)
-    let entry_opt = get(state_path, key)?
-    let .Some(entry) = entry_opt else { return .None }
-    let decision = parse_decision(entry.value)?
-    .Some(DecisionRecord { version: entry.version, decision: decision })
+    let .Some(entry) = get(state_path, decision_key(id))? else { return .None }
+    .Some(DecisionRecord { version: entry.version, decision: parse_decision(entry.value)? })
 }
 
-priv fn decision_due(d: Decision, now_ms: u64) -> bool {
-    d.status == "open" && d.expires_at > 0u64 && now_ms >= d.expires_at
+priv struct Escalation {
+    node: std.json.Value,
+    chain: Vec<str>,
+    hop: u64,
+    timeout_ms: u64,
+    on_final: str,
+}
+
+priv fn decision_escalation(root: std.json.Value) -> Option<Escalation> {
+    if json_str(root, "onExpire", "") != "escalate" { return .None }
+    let .Some(node) = root.get_view("escalation") else { return .None }
+    let .Some(chain_node) = node.get_view("chain") else { return .None }
+    let .List { items } = chain_node else { return .None }
+    if items.len() == 0u64 || items.len() > 8u64 { return .None }
+    let chain = Vec.new<str>()
+    for i in 0..items.len() {
+        let .Some(holder) = items.get(i).as_str() else { return .None }
+        chain.push(holder)
+    }
+    let .Some(hop_node) = node.get_view("hop") else { return .None }
+    let .Some(hop) = hop_node.as_u64() else { return .None }
+    let .Some(timeout_node) = node.get_view("hopTimeoutMs") else { return .None }
+    let .Some(timeout_ms) = timeout_node.as_u64() else { return .None }
+    if hop >= chain.len() || timeout_ms < 1000u64 { return .None }
+    .Some(Escalation { node: node.to_owned(), chain: chain, hop: hop, timeout_ms: timeout_ms, on_final: json_str(node, "onFinal", "cancel") })
+}
+
+priv fn decision_answer(answered_by: str, via: str, at: u64) -> std.json.Value {
+    let answer = json_object_set(json_object(), "answeredBy", json_text(answered_by))
+    answer = json_object_set(answer, "via", json_text(via))
+    json_object_set(answer, "at", json_integer(at))
+}
+
+priv fn apply_decision_deadline(initial_root: std.json.Value, now_ms: u64) -> (std.json.Value, bool) {
+    let root = initial_root.clone()
+    if json_str(root, "status", "") != "open" { return (root, false) }
+    let .Some(deadline_node) = root.get_view("deadline") else { return (root, false) }
+    let .Some(deadline) = deadline_node.as_u64() else { return (root, false) }
+    if now_ms < deadline { return (root, false) }
+    let on_expire = if json_str(root, "onExpire", "") == "default" { "default" } else { "cancel" }
+    if decision_escalation(root) is .Some(escalation) {
+        let hop = escalation.hop
+        let holder = json_str(root, "holder", "")
+        let history = match root.get_view("history") {
+            .Some(.List { items }) => items.clone(),
+            _ => std.buf.new<std.json.Value>(),
+        }
+        while deadline <= now_ms && hop + 1u64 < escalation.chain.len() {
+            let entry = json_object_set(json_object(), "holder", json_text(holder))
+            entry = json_object_set(entry, "until", json_integer(deadline))
+            entry = json_object_set(entry, "reason", json_text("expired"))
+            history.push(entry)
+            hop = hop + 1u64
+            holder = escalation.chain[hop].clone()
+            // Avoid overflow even for a malformed, out-of-range epoch supplied by a peer.
+            deadline = deadline + std.num.min(escalation.timeout_ms, std.u64.MAX - deadline)
+        }
+        root = json_object_set(root, "holder", json_text(holder))
+        root = json_object_set(root, "deadline", json_integer(deadline))
+        root = json_object_set(root, "escalation", json_object_set(escalation.node, "hop", json_integer(hop)))
+        if history.len() > 0u64 { root = json_object_set(root, "history", .List { items: history }) }
+        if now_ms < deadline { return (root, true) }
+        on_expire = escalation.on_final
+    }
+    root = json_object_set(root, "status", json_text("expired"))
+    let default_id = json_str(root, "defaultOptionId", "")
+    if on_expire == "default" && !default_id.is_empty() {
+        let answer = json_object_set(decision_answer("deadline", "expiry", now_ms), "optionId", json_text(default_id))
+        root = json_object_set(root, "answer", answer)
+    }
+    (root, true)
 }
 
 pub struct RaiseDecisionInput {
@@ -953,7 +1022,7 @@ pub struct RaiseDecisionInput {
     pub title: str,
     pub holder: str,
     pub now_ms: u64,
-    pub expires_at_ms: u64,
+    pub deadline_ms: u64,
 }
 pub struct AnswerDecisionInput {
     pub state_path: str,
@@ -961,98 +1030,98 @@ pub struct AnswerDecisionInput {
     pub answered_by: str,
     pub text: str,
     pub now_ms: u64,
+    pub option_id: Option<str>,
 }
 
 pub fn raise_decision(req: RaiseDecisionInput)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state_path = req.state_path
-    let id = req.id
-    let title = req.title
-    let holder = req.holder
-    let now_ms = req.now_ms
-    let expires_at_ms = req.expires_at_ms
-    let decision = Decision {
-        id: id.clone(),
-        title: title.clone(),
-        holder: holder.clone(),
-        status: "open",
-        created_at: now_ms,
-        expires_at: expires_at_ms,
-        answered_by: "",
-        answer_text: "",
-        answered_at: 0u64,
-    }
-    let json = encode_decision(decision)
-    let key = decision_key(id)
-    put(state_path, key, false, 0u64, json, "decision", holder, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = json_object_set(json_object(), "id", json_text(req.id))
+    root = json_object_set(root, "kind", json_text("question"))
+    root = json_object_set(root, "title", json_text(req.title))
+    root = json_object_set(root, "input", json_text("text"))
+    root = json_object_set(root, "raisedBy", json_object_set(json_object(), "participantId", json_text(req.holder)))
+    root = json_object_set(root, "holder", json_text(req.holder))
+    root = json_object_set(root, "createdAt", json_integer(req.now_ms))
+    if req.deadline_ms > 0u64 { root = json_object_set(root, "deadline", json_integer(req.deadline_ms)) }
+    root = json_object_set(root, "onExpire", json_text("cancel"))
+    root = json_object_set(root, "status", json_text("open"))
+    put(req.state_path, decision_key(req.id), false, 0u64, std.json.Value.encode(root), "decision", req.holder, req.now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
+}
+
+priv fn persist_decision(state_path: str, id: str, record: DecisionRecord, actor: str, now_ms: u64)
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    put(state_path, decision_key(id), false, record.version, std.json.Value.encode(record.decision), actor, actor, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
+}
+
+// Return the post-deadline revision so answering an escalated record CASes that revision.
+priv fn expire_decision(state_path: str, id: str, initial_record: DecisionRecord, now_ms: u64)
+    -> (DecisionRecord, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let record = initial_record.clone()
+    let (root, changed) = apply_decision_deadline(record.decision, now_ms)
+    if !changed { return (record, true) }
+    record.decision = root
+    let outcome = persist_decision(state_path, id, record, "decision", now_ms)?
+    if outcome.ok { record.version = outcome.version }
+    (record, outcome.ok)
 }
 
 pub fn get_decision(state_path: str, id: str, now_ms: u64)
-    -> Option<Decision> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let record_opt = load_decision_record(state_path, id)?
-    let .Some(record) = record_opt else { return .None }
-    let d = record.decision
-    if !decision_due(d, now_ms) { return .Some(d) }
-    let expired = Decision { status: "expired", ..d }
-    let json = encode_decision(expired)
-    let key = decision_key(expired.id)
-    let outcome = put(state_path, key, false, record.version, json, "decision", expired.holder, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
-    if outcome.ok { return .Some(expired) }
-    let record_opt = load_decision_record(state_path, id)?
-    let .Some(current) = record_opt else { return .Some(expired) }
+    -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for _attempt in 0..8u64 {
+        let .Some(record) = load_decision_record(state_path, id)? else { return .None }
+        let (current, ok) = expire_decision(state_path, id, record, now_ms)?
+        if ok { return .Some(current.decision) }
+    }
+    let .Some(current) = load_decision_record(state_path, id)? else { return .None }
     .Some(current.decision)
 }
 
+pub fn get_decision_json(state_path: str, id: str, now_ms: u64)
+    -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(root) = get_decision(state_path, id, now_ms)? else { return .None }
+    .Some(std.json.Value.encode(root))
+}
+
+priv fn validate_decision_option(root: std.json.Value, option_id: Option<str>) -> bool {
+    if root.get_view("options") is .Some(options) {
+        let .List { items } = options else { return false }
+        let .Some(oid) = option_id else { return false }
+        for i in 0..items.len() {
+            if items.get(i).get_view("id") is .Some(id_node) {
+                if id_node.as_str() is .Some(id) { if id == oid { return true } }
+            }
+        }
+        return false
+    }
+    option_id.is_none()
+}
+
 pub fn answer_decision(req: AnswerDecisionInput)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let state_path = req.state_path
-    let id = req.id
-    let answered_by = req.answered_by
-    let text = req.text
-    let now_ms = req.now_ms
-    let record_opt = load_decision_record(state_path, id)?
-    let .Some(record) = record_opt else { return rejected("NotFound") }
-    let d = record.decision
-    if decision_due(d, now_ms) {
-        let expired = Decision { status: "expired", ..d }
-        let json = encode_decision(expired)
-        let key = decision_key(expired.id)
-        let _ = put(state_path, key, false, record.version, json, "decision", expired.holder, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
-        return rejected("Expired")
-    }
-    if d.status != "open" {
-        return rejected(if d.status == "expired" { "Expired" } else { "Conflict" })
-    }
-    let answered = Decision {
-        status: "answered",
-        answered_by: answered_by.clone(),
-        answer_text: text.clone(),
-        answered_at: now_ms,
-        ..d
-    }
-    let json = encode_decision(answered)
-    let key = decision_key(id)
-    put(state_path, key, false, record.version, json, answered_by, answered_by, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(record) = load_decision_record(req.state_path, req.id)? else { return rejected("NotFound") }
+    let (current, ok) = expire_decision(req.state_path, req.id, record, req.now_ms)?
+    let status = json_str(current.decision, "status", "")
+    if status != "open" { return rejected(if status == "expired" { "Expired" } else { "Conflict" }) }
+    if !ok { return rejected("Conflict") }
+    if !validate_decision_option(current.decision, req.option_id) { return rejected("InvalidAnswer") }
+    let answer = decision_answer(req.answered_by, "blood-store", req.now_ms)
+    if req.option_id is .Some(oid) {
+        answer = json_object_set(answer, "optionId", json_text(oid))
+        if !req.text.is_empty() { answer = json_object_set(answer, "text", json_text(req.text)) }
+    } else { answer = json_object_set(answer, "text", json_text(req.text)) }
+    current.decision = json_object_set(current.decision, "status", json_text("answered"))
+    current.decision = json_object_set(current.decision, "answer", answer)
+    persist_decision(req.state_path, req.id, current, req.answered_by, req.now_ms)?
 }
 
 pub fn cancel_decision(state_path: str, id: str, now_ms: u64)
-    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let record_opt = load_decision_record(state_path, id)?
-    let .Some(record) = record_opt else { return rejected("NotFound") }
-    let d = record.decision
-    if decision_due(d, now_ms) {
-        let expired = Decision { status: "expired", ..d }
-        let json = encode_decision(expired)
-        let key = decision_key(expired.id)
-        let _ = put(state_path, key, false, record.version, json, "decision", expired.holder, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
-        return rejected("Expired")
-    }
-    if d.status != "open" {
-        return rejected(if d.status == "expired" { "Expired" } else { "Conflict" })
-    }
-    let cancelled = Decision { status: "cancelled", ..d }
-    let json = encode_decision(cancelled)
-    let key = decision_key(id)
-    put(state_path, key, false, record.version, json, "decision", cancelled.holder, now_ms, MESH_DEFAULT_MAX_TOMBSTONES)?
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(record) = load_decision_record(state_path, id)? else { return rejected("NotFound") }
+    let (current, ok) = expire_decision(state_path, id, record, now_ms)?
+    let status = json_str(current.decision, "status", "")
+    if status != "open" { return rejected(if status == "expired" { "Expired" } else { "Conflict" }) }
+    if !ok { return rejected("Conflict") }
+    current.decision = json_object_set(current.decision, "status", json_text("cancelled"))
+    current.decision = json_object_set(current.decision, "answer", decision_answer("decision", "blood-store", now_ms))
+    persist_decision(state_path, id, current, "decision", now_ms)?
 }
-

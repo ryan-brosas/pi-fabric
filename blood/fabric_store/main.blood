@@ -94,7 +94,7 @@ priv fn cmd_transition() needs { std.sys.Stdio } fails { std.sys.IoError, std.Ma
     if !out.is_empty() { std.sys.Stdio.write_out(out)? }
 }
 
-priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
     if args.len() < 4u64 {
         std.sys.Stdio.eprintln("fabric_store: mesh needs a state path and subcommand")
         return 1u8
@@ -134,23 +134,23 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         return 0u8
     }
     if sub == "decision-raise" {
-        if args.len() < 8u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-raise <id> <title> <holder> <now_ms> <expires_at_ms>"); return 1u8 }
+        if args.len() < 8u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-raise <id> <title> <holder> <now_ms> <deadline_ms>"); return 1u8 }
         let id = args[3].clone()
         let title = args[4].clone()
         let holder = args[5].clone()
         let now = std.num.parse_u64(args[6])?
-        let expires_at = std.num.parse_u64(args[7])?
-        let outcome = raise_decision(RaiseDecisionInput { state_path: state_path, id: id, title: title, holder: holder, now_ms: now, expires_at_ms: expires_at })?
+        let deadline = std.num.parse_u64(args[7])?
+        let outcome = raise_decision(RaiseDecisionInput { state_path: state_path, id: id, title: title, holder: holder, now_ms: now, deadline_ms: deadline })?
         emit(outcome_json(outcome))?
         return 0u8
     }
     if sub == "decision-answer" {
-        if args.len() < 7u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-answer <id> <answered_by> <text> <now_ms>"); return 1u8 }
+        if args.len() < 7u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-answer <id> <answered_by> <text> <now_ms> [option_id]"); return 1u8 }
         let id = args[3].clone()
         let answered_by = args[4].clone()
         let text = args[5].clone()
         let now = std.num.parse_u64(args[6])?
-        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: text, now_ms: now })?
+        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: text, now_ms: now, option_id: if args.len() > 7u64 { .Some(args[7].clone()) } else { .None } })?
         emit(outcome_json(outcome))?
         return 0u8
     }
@@ -166,9 +166,9 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         if args.len() < 5u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-get <id> <now_ms>"); return 1u8 }
         let id = args[3].clone()
         let now = std.num.parse_u64(args[4])?
-        let decision = get_decision(state_path, id, now)?
+        let decision = get_decision_json(state_path, id, now)?
         match decision {
-            .Some(d) => emit(encode_decision(d))?,
+            .Some(d) => emit(d)?,
             .None => emit("null")?,
         }
         return 0u8
@@ -177,7 +177,7 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     1u8
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, bsqlite.Error } {
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, bsqlite.Error } {
     let args = std.os.args()
     if args.len() == 0u64 {
         std.sys.Stdio.eprintln("fabric_store: expected transition or mesh")
