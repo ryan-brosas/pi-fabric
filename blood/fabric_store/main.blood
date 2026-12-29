@@ -100,33 +100,50 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         return 1u8
     }
     let state_path = args[1].clone()
-    let sub = args[2].clone()
+    let offset: u64 = 0u64
+    let max_state_bytes = MESH_DEFAULT_MAX_STATE_BYTES
+    if args[2] == "--max-state-bytes" {
+        if args.len() < 6u64 {
+            std.sys.Stdio.eprintln("fabric_store: --max-state-bytes needs a positive u64 and subcommand arguments")
+            return 1u8
+        }
+        max_state_bytes = try { std.num.parse_u64(args[3])? } catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("fabric_store: invalid --max-state-bytes"); return 1u8 },
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("fabric_store: invalid --max-state-bytes"); return 1u8 },
+        }
+        if max_state_bytes == 0u64 {
+            std.sys.Stdio.eprintln("fabric_store: --max-state-bytes must be positive")
+            return 1u8
+        }
+        offset = 2u64
+    }
+    let sub = args[2u64 + offset].clone()
     if sub == "put" {
-        if args.len() < 8u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> put <key> <expected|any> <value_json> <actor_id> <now_ms>"); return 1u8 }
-        let key = args[3].clone()
-        let expected_text = args[4].clone()
-        let value_json = args[5].clone()
-        let actor_id = args[6].clone()
-        let now = std.num.parse_u64(args[7])?
+        if args.len() < 8u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> put <key> <expected|any> <value_json> <actor_id> <now_ms>"); return 1u8 }
+        let key = args[3u64 + offset].clone()
+        let expected_text = args[4u64 + offset].clone()
+        let value_json = args[5u64 + offset].clone()
+        let actor_id = args[6u64 + offset].clone()
+        let now = std.num.parse_u64(args[7u64 + offset])?
         let any = expected_text == "any"
         let expected = if any { 0u64 } else { std.num.parse_u64(expected_text)? }
-        let outcome = put(state_path, key, any, expected, value_json, actor_id, actor_id, now, MESH_DEFAULT_MAX_TOMBSTONES)?
+        let outcome = if offset == 0u64 { put(state_path, key, any, expected, value_json, actor_id, actor_id, now, MESH_DEFAULT_MAX_TOMBSTONES)? } else { put_with_max_state_bytes(state_path, key, any, expected, value_json, actor_id, actor_id, now, MESH_DEFAULT_MAX_TOMBSTONES, max_state_bytes)? }
         emit(outcome_json(outcome))?
         return 0u8
     }
     if sub == "delete" {
-        if args.len() < 5u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> delete <key> <expected|any>"); return 1u8 }
-        let key = args[3].clone()
-        let expected_text = args[4].clone()
+        if args.len() < 5u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> delete <key> <expected|any>"); return 1u8 }
+        let key = args[3u64 + offset].clone()
+        let expected_text = args[4u64 + offset].clone()
         let any = expected_text == "any"
         let expected = if any { 0u64 } else { std.num.parse_u64(expected_text)? }
-        let outcome = delete(state_path, key, any, expected, MESH_DEFAULT_MAX_TOMBSTONES)?
+        let outcome = if offset == 0u64 { delete(state_path, key, any, expected, MESH_DEFAULT_MAX_TOMBSTONES)? } else { delete_with_max_state_bytes(state_path, key, any, expected, MESH_DEFAULT_MAX_TOMBSTONES, max_state_bytes)? }
         emit(outcome_json(outcome))?
         return 0u8
     }
     if sub == "get" {
-        let key = args[3].clone()
-        let entry = get(state_path, key)?
+        let key = args[3u64 + offset].clone()
+        let entry = if offset == 0u64 { get(state_path, key)? } else { get_with_max_state_bytes(state_path, key, max_state_bytes)? }
         match entry {
             .Some(e) => emit(entry_json(e))?,
             .None => emit("null")?,
@@ -134,39 +151,39 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         return 0u8
     }
     if sub == "decision-raise" {
-        if args.len() < 8u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-raise <id> <title> <holder> <now_ms> <deadline_ms>"); return 1u8 }
-        let id = args[3].clone()
-        let title = args[4].clone()
-        let holder = args[5].clone()
-        let now = std.num.parse_u64(args[6])?
-        let deadline = std.num.parse_u64(args[7])?
-        let outcome = raise_decision(RaiseDecisionInput { state_path: state_path, id: id, title: title, holder: holder, now_ms: now, deadline_ms: deadline })?
+        if args.len() < 8u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-raise <id> <title> <holder> <now_ms> <deadline_ms>"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let title = args[4u64 + offset].clone()
+        let holder = args[5u64 + offset].clone()
+        let now = std.num.parse_u64(args[6u64 + offset])?
+        let deadline = std.num.parse_u64(args[7u64 + offset])?
+        let outcome = raise_decision(RaiseDecisionInput { state_path: state_path, id: id, title: title, holder: holder, now_ms: now, deadline_ms: deadline, max_state_bytes: max_state_bytes })?
         emit(outcome_json(outcome))?
         return 0u8
     }
     if sub == "decision-answer" {
-        if args.len() < 7u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-answer <id> <answered_by> <text> <now_ms> [option_id]"); return 1u8 }
-        let id = args[3].clone()
-        let answered_by = args[4].clone()
-        let text = args[5].clone()
-        let now = std.num.parse_u64(args[6])?
-        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: .Some(text), now_ms: now, option_id: if args.len() > 7u64 { .Some(args[7].clone()) } else { .None } })?
+        if args.len() < 7u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-answer <id> <answered_by> <text> <now_ms> [option_id]"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let answered_by = args[4u64 + offset].clone()
+        let text = args[5u64 + offset].clone()
+        let now = std.num.parse_u64(args[6u64 + offset])?
+        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: .Some(text), now_ms: now, max_state_bytes: max_state_bytes, option_id: if args.len() > 7u64 + offset { .Some(args[7u64 + offset].clone()) } else { .None } })?
         emit(outcome_json(outcome))?
         return 0u8
     }
     if sub == "decision-cancel" {
-        if args.len() < 5u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-cancel <id> <now_ms>"); return 1u8 }
-        let id = args[3].clone()
-        let now = std.num.parse_u64(args[4])?
-        let outcome = cancel_decision(state_path, id, now)?
+        if args.len() < 5u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-cancel <id> <now_ms>"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let now = std.num.parse_u64(args[4u64 + offset])?
+        let outcome = if offset == 0u64 { cancel_decision(state_path, id, now)? } else { cancel_decision_with_max_state_bytes(state_path, id, now, max_state_bytes)? }
         emit(outcome_json(outcome))?
         return 0u8
     }
     if sub == "decision-get" {
-        if args.len() < 5u64 { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-get <id> <now_ms>"); return 1u8 }
-        let id = args[3].clone()
-        let now = std.num.parse_u64(args[4])?
-        let decision = get_decision_json(state_path, id, now)?
+        if args.len() < 5u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-get <id> <now_ms>"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let now = std.num.parse_u64(args[4u64 + offset])?
+        let decision = if offset == 0u64 { get_decision_json(state_path, id, now)? } else { get_decision_json_with_max_state_bytes(state_path, id, now, max_state_bytes)? }
         match decision {
             .Some(d) => emit(d)?,
             .None => emit("null")?,

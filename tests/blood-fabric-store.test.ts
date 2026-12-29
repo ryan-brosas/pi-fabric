@@ -52,12 +52,12 @@ function tempDir(prefix = "pf-blood-store-"): string {
   return dir;
 }
 
-function runStore(args: string[], input?: string): string {
+function runStore(args: string[], input?: string, timeout = 20_000): string {
   return execFileSync(storeBin, args, {
     encoding: "utf8",
     ...(input !== undefined ? { input } : {}),
     maxBuffer: 16 * 1024 * 1024,
-    timeout: 20_000,
+    timeout,
   });
 }
 
@@ -290,6 +290,115 @@ describe.skipIf(!requireBlood && !explicitBin && !canRun)("blood/fabric_store li
       identity: { id: "ts-actor", name: "ts-actor", kind: "agent" },
     });
     expect(tsPut5.version).toBe(5);
+  });
+
+  it("enforces a configured 4096-byte snapshot ceiling at the exact UTF-8 boundary without poisoning TS reads or writes", async () => {
+    const root = tempDir("pf-blood-byte-limit-");
+    const statePath = path.join(root, "state.json");
+    const meshArgs = ["mesh", statePath, "--max-state-bytes", "4096"];
+    const putArgs = (value: string): string[] => ["put", "boundary", "any", JSON.stringify(value), "a", "1"];
+    expect(JSON.parse(runStore([...meshArgs, ...putArgs("")])).ok).toBe(true);
+    const overhead = fs.statSync(statePath).size;
+    const valueBytes = 4096 - overhead;
+    const value = "é".repeat(Math.floor(valueBytes / 2)) + "x".repeat(valueBytes % 2);
+    expect(JSON.parse(runStore([...meshArgs, ...putArgs(value)]))).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
+    const before = fs.readFileSync(statePath);
+    expect(before.byteLength).toBe(4096);
+    const mesh = new MeshStore(root, 1024, 100, { maxStateBytes: 4096 });
+    expect(mesh.get("boundary")?.value).toBe(value);
+    expect(JSON.parse(runStore([...meshArgs, ...putArgs(`${value}x`)]))).toEqual({ ok: false, plan: "StateTooLarge", version: 0, highWater: 0 });
+    expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    expect(mesh.get("boundary")?.value).toBe(value);
+    // The same on-disk snapshot is too big for a smaller configured reader/mutator.
+    for (const command of [["get", "boundary"], putArgs("small"), ["delete", "boundary", "any"]]) {
+      const result = spawnSync(storeBin, ["mesh", statePath, "--max-state-bytes", "4095", ...command], { encoding: "utf8", timeout: 20_000 });
+      expect(result.status).toBe(1);
+      expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    }
+    const updated = await mesh.put({ key: "boundary", value: "TS still works", identity: { id: "ts", name: "TS", kind: "agent" } });
+    expect(updated.version).toBe(3);
+    expect(mesh.get("boundary")?.value).toBe("TS still works");
+    expect(fs.statSync(statePath).size).toBeLessThanOrEqual(4096);
+  });
+
+  it("rejects Blood growth past the default 33554432-byte ceiling and leaves a near-full mesh usable by default TS", async () => {
+    const root = tempDir("pf-blood-default-byte-limit-");
+    const statePath = path.join(root, "state.json");
+    const maxBytes = 33_554_432;
+    const targetBytes = maxBytes - 40_000;
+    const identity = { id: "a", name: "a", kind: "agent" as const };
+    const entries: Record<string, { key: string; value: string; version: number; updatedAt: number; updatedBy: typeof identity }> = {};
+    const versions: Record<string, number> = {};
+    const keys = Array.from({ length: 560 }, (_, index) => `seed/${index}`);
+    for (const [index, key] of keys.entries()) {
+      entries[key] = { key, value: "", version: index + 1, updatedAt: 1, updatedBy: identity };
+      versions[key] = index + 1;
+    }
+    const snapshot = { format: 1, revisionFormat: 2, entries, versions, tombstoneOrder: [], highWater: keys.length };
+    const emptyBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+    const perValue = Math.floor((targetBytes - emptyBytes) / keys.length);
+    for (const key of keys) entries[key]!.value = "x".repeat(perValue);
+    entries[keys[0]!]!.value += "x".repeat(targetBytes - emptyBytes - perValue * keys.length);
+    expect(perValue).toBeGreaterThan(59_000);
+    expect(perValue).toBeLessThan(60 * 1024);
+    const seeded = JSON.stringify(snapshot);
+    expect(Buffer.byteLength(seeded, "utf8")).toBe(targetBytes);
+    fs.writeFileSync(statePath, seeded);
+    const mesh = new MeshStore(root, 65_536, 100);
+    expect(mesh.get(keys[0]!)?.value).toBe(entries[keys[0]!]!.value);
+    // No flag: both Blood and TS must use the shared 32 MiB default.
+    expect(JSON.parse(runStore(["mesh", statePath, "put", "small", "any", '"ok"', "a", "1"], undefined, 60_000))).toEqual({ ok: true, plan: "PutNext", version: 561, highWater: 561 });
+    const before = fs.readFileSync(statePath);
+    expect(before.byteLength).toBeLessThanOrEqual(maxBytes);
+    expect(mesh.get("small")?.value).toBe("ok");
+    const tooLargeValue = "y".repeat(60 * 1024);
+    expect(before.byteLength + tooLargeValue.length).toBeGreaterThan(maxBytes);
+    expect(JSON.parse(runStore(["mesh", statePath, "put", "too-large", "any", JSON.stringify(tooLargeValue), "a", "1"], undefined, 60_000))).toEqual({ ok: false, plan: "StateTooLarge", version: 0, highWater: 0 });
+    expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    expect(mesh.get("small")?.value).toBe("ok");
+    expect(mesh.get(keys[0]!)?.value).toBe(entries[keys[0]!]!.value);
+    expect(mesh.get("too-large")).toBeUndefined();
+    const updated = await mesh.put({ key: "small", value: "TS still works", identity });
+    expect(updated.version).toBe(562);
+    expect(mesh.get("small")?.value).toBe("TS still works");
+    expect(fs.statSync(statePath).size).toBeLessThanOrEqual(maxBytes);
+  }, 120_000);
+
+  it("validates --max-state-bytes and applies it to every decision subcommand", () => {
+    const root = tempDir("pf-blood-decision-byte-limit-");
+    const statePath = path.join(root, "state.json");
+    for (const value of ["0", "-1", "abc", "1.5", "18446744073709551616"]) {
+      const invalid = spawnSync(storeBin, ["mesh", statePath, "--max-state-bytes", value, "get", "key"], { encoding: "utf8", timeout: 20_000 });
+      expect(invalid.status).toBe(1);
+      expect(invalid.stderr).toContain("--max-state-bytes");
+      expect(fs.existsSync(statePath)).toBe(false);
+    }
+    const id = "dec_ceiling01";
+    const command = (limit: number, args: string[]): string[] => ["mesh", statePath, "--max-state-bytes", String(limit), ...args];
+    expect(JSON.parse(runStore(command(4096, ["decision-raise", id, "Keep?", "a", "1", "0"]))).ok).toBe(true);
+    const before = fs.readFileSync(statePath);
+    for (const args of [
+      ["decision-raise", "dec_ceiling02", "Too big?", "a", "1", "0"],
+      ["decision-answer", id, "a", "yes", "2"],
+      ["decision-cancel", id, "2"],
+    ]) {
+      expect(JSON.parse(runStore(command(before.byteLength, args))).plan).toBe("StateTooLarge");
+      expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    }
+    expect(JSON.parse(runStore(command(before.byteLength, ["decision-get", id, "2"]))).status).toBe("open");
+    for (const args of [
+      ["decision-raise", "dec_ceiling02", "Too big?", "a", "1", "0"],
+      ["decision-answer", id, "a", "yes", "2"],
+      ["decision-cancel", id, "2"],
+      ["decision-get", id, "2"],
+    ]) {
+      expect(spawnSync(storeBin, command(before.byteLength - 1, args), { encoding: "utf8", timeout: 20_000 }).status).toBe(1);
+      expect(fs.readFileSync(statePath).equals(before)).toBe(true);
+    }
+    expect(JSON.parse(runStore(command(4096, ["decision-answer", id, "a", "yes", "2"]))).ok).toBe(true);
+    expect(JSON.parse(runStore(command(4096, ["decision-get", id, "2"]))).status).toBe("answered");
+    expect(JSON.parse(runStore(command(4096, ["decision-raise", "dec_ceiling02", "Cancel?", "a", "1", "0"]))).ok).toBe(true);
+    expect(JSON.parse(runStore(command(4096, ["decision-cancel", "dec_ceiling02", "2"]))).ok).toBe(true);
   });
 
   it("blocks Blood writes while TypeScript holds <mesh-root>/.lock and commits cleanly after release", async () => {

@@ -312,7 +312,7 @@ test "mesh strict snapshot validation refuses corrupt clocks and inconsistent en
         assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":1,\"version\":2,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":3},\"highWater\":3}")?
         let legacy: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":5}}"
         std.sys.Fs.write("/legacy.json", std.bytes.of_str(legacy))?
-        let seeded = load_state("/legacy.json")?
+        let seeded = load_state_with_limit("/legacy.json", MESH_DEFAULT_MAX_STATE_BYTES)?
         assert seeded.high_water == 5u64
         let result = put("/legacy.json", "new", true, 0u64, "1", "a", "A", 1u64, 2u64)?
         assert result.ok
@@ -371,7 +371,7 @@ test "mesh put and delete compact unordered legacy tombstones preserving allocat
         let p = put(put_path, "live", true, 0u64, "1", "a", "A", 1u64, 2u64)?
         assert p.ok
         assert p.version == 4u64
-        assert_tombstone_cap(load_state(put_path)?, 2u64, 4u64)
+        assert_tombstone_cap(load_state_with_limit(put_path, MESH_DEFAULT_MAX_STATE_BYTES)?, 2u64, 4u64)
 
         // Seed a live entry alongside unordered legacy tombstones for deletion.
         let delete_legacy: str = "{\"format\":1,\"entries\":{\"live\":{\"key\":\"live\",\"value\":1,\"version\":3,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"highWater\":3}"
@@ -380,15 +380,15 @@ test "mesh put and delete compact unordered legacy tombstones preserving allocat
         let d = delete(delete_path, "live", false, 3u64, 2u64)?
         assert d.ok
         assert d.version == 4u64
-        let state = load_state(delete_path)?
+        let state = load_state_with_limit(delete_path, MESH_DEFAULT_MAX_STATE_BYTES)?
         assert_tombstone_cap(state, 2u64, 4u64)
         assert state.versions.len() <= 2u64
         let revived = put(delete_path, "next", true, 0u64, "1", "a", "A", 1u64, 0u64)?
         assert revived.version == 5u64
-        assert_tombstone_cap(load_state(delete_path)?, 0u64, 5u64)
+        assert_tombstone_cap(load_state_with_limit(delete_path, MESH_DEFAULT_MAX_STATE_BYTES)?, 0u64, 5u64)
         let removed = delete(delete_path, "next", true, 0u64, 0u64)?
         assert removed.version == 6u64
-        assert_tombstone_cap(load_state(delete_path)?, 0u64, 6u64)
+        assert_tombstone_cap(load_state_with_limit(delete_path, MESH_DEFAULT_MAX_STATE_BYTES)?, 0u64, 6u64)
     }
 }
 
@@ -398,7 +398,7 @@ test "mesh tombstone normalization removes duplicate missing and live ordered ke
         std.sys.Fs.write("/normalize.json", std.bytes.of_str(raw))?
         let p = put("/normalize.json", "live", true, 0u64, "1", "a", "A", 1u64, 2u64)?
         assert p.ok
-        let state = load_state("/normalize.json")?
+        let state = load_state_with_limit("/normalize.json", MESH_DEFAULT_MAX_STATE_BYTES)?
         assert_tombstone_cap(state, 2u64, 10u64)
         assert state.tombstone_order == ["b", "c"]
         assert !state.versions.contains("a")
@@ -1122,7 +1122,7 @@ priv layer DecisionWriteRace: std.sys.Fs needs { std.sys.Fs } {
         if path == "/.lock" && !std.sys.Fs.exists("/decision-race-fired")? {
             std.sys.Fs.write("/decision-race-fired", std.bytes.of_str("yes"))?
             try {
-                let state = load_state("/state.json")?
+                let state = load_state_with_limit("/state.json", MESH_DEFAULT_MAX_STATE_BYTES)?
                 let .Some(entry) = state.entries.lookup("decisions/dec_fixture123") else { return }
                 let root = parse_decision(entry.value)?
                 entry.value = std.json.Value.encode(json_object_set(root, "status", json_text("cancelled")))
@@ -1130,7 +1130,7 @@ priv layer DecisionWriteRace: std.sys.Fs needs { std.sys.Fs } {
                 state.high_water = entry.version
                 state.versions.insert(entry.key.clone(), entry.version)
                 state.entries.insert(entry.key.clone(), entry)
-                save_state("/state.json", state)?
+                assert save_state_with_limit("/state.json", state, MESH_DEFAULT_MAX_STATE_BYTES)?
             } catch {
                 std.Malformed { .. } | std.json.Bad { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
                 _ => ?,
@@ -1267,5 +1267,136 @@ test "decision explicit empty text is preserved and absent text is optional only
                 }
             }
         }
+    }
+}
+
+// Multibyte content ensures the boundary is UTF-8 bytes, not character count.
+test "mesh snapshot exact byte ceiling accepts equal and rejects one byte over unchanged" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        assert MESH_DEFAULT_MAX_STATE_BYTES == 33_554_432u64
+        assert put("/sizing.json", "key", true, 0u64, "\"é\"", "a", "A", 1u64, 2u64)?.ok
+        let encoded_len = std.sys.Fs.stat("/sizing.json")?.len
+        assert put_with_max_state_bytes("/state.json", "key", true, 0u64, "\"é\"", "a", "A", 1u64, 2u64, encoded_len)?.ok
+        let before = std.sys.Fs.read_text("/state.json")?
+        assert before.len() == encoded_len
+        assert get_with_max_state_bytes("/state.json", "key", encoded_len)?.is_some()
+        let too_large = put_with_max_state_bytes("/state.json", "key", true, 0u64, "\"éx\"", "a", "A", 1u64, 2u64, encoded_len)?
+        assert !too_large.ok && too_large.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        assert !std.sys.Fs.exists("/.lock")?
+        assert put("/candidate.json", "key", true, 0u64, "\"éx\"", "a", "A", 1u64, 2u64)?.ok
+        assert std.sys.Fs.stat("/candidate.json")?.len == encoded_len + 1u64
+        let missing = put_with_max_state_bytes("/missing.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64, 1u64)?
+        assert !missing.ok && missing.plan == "StateTooLarge"
+        assert !std.sys.Fs.exists("/missing.json")?
+    }
+}
+
+test "mesh oversized existing snapshot rejects loads reads puts and deletes without rewriting" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        assert load_state_with_limit("/absent.json", 1u64)?.high_water == 0u64
+        assert put("/state.json", "key", true, 0u64, "1", "a", "A", 1u64, 2u64)?.ok
+        let before = std.sys.Fs.read_text("/state.json")?
+        let ceiling = before.len() - 1u64
+        let load_failed = try {
+            let _ = load_state_with_limit("/state.json", ceiling)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        let get_failed = try {
+            let _ = get_with_max_state_bytes("/state.json", "key", ceiling)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        let put_failed = try {
+            let _ = put_with_max_state_bytes("/state.json", "key", true, 0u64, "2", "a", "A", 1u64, 2u64, ceiling)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        let delete_failed = try {
+            let _ = delete_with_max_state_bytes("/state.json", "key", true, 0u64, 2u64, ceiling)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        assert load_failed && get_failed && put_failed && delete_failed
+        assert std.sys.Fs.read_text("/state.json")? == before
+        assert !std.sys.Fs.exists("/.lock")?
+    }
+}
+
+priv layer SnapshotReadRace: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let info = std.sys.Fs.stat(path)?
+        if path == "/state.json" { info.len = 0u64 }
+        info
+    }
+    ..
+}
+
+test "mesh rechecks read byte length after stat to guard snapshot growth races" {
+    provide { std.sys.MemFs, SnapshotReadRace } {
+        let original = encode_state(empty_state())
+        std.sys.Fs.write("/state.json", std.bytes.of_str(original))?
+        let failed = try {
+            let _ = load_state_with_limit("/state.json", original.len() - 1u64)?
+            false
+        } catch { std.Malformed { .. } => true, _ => ?, }
+        assert failed
+        assert std.sys.Fs.read_text("/state.json")? == original
+    }
+}
+
+priv layer NoSnapshotWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+test "mesh oversized save never calls durable write" {
+    provide { std.sys.MemFs } {
+        let original: str = "existing bytes"
+        std.sys.Fs.write("/state.json", std.bytes.of_str(original))?
+        provide { NoSnapshotWrite } {
+            assert !save_state_with_limit("/state.json", empty_state(), 1u64)?
+        }
+        assert std.sys.Fs.read_text("/state.json")? == original
+    }
+}
+
+test "decision raises answers cancellation and lazy expiry honor configured byte ceiling" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_ceiling01", title: "Keep?", holder: "a", now_ms: 1u64, deadline_ms: 10u64 })?.ok
+        let before = std.sys.Fs.read_text("/state.json")?
+        let ceiling = before.len()
+        let raised = raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_ceiling02", title: "Too large?", holder: "a", now_ms: 1u64, deadline_ms: 0u64, max_state_bytes: ceiling })?
+        assert !raised.ok && raised.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        let answered = answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_ceiling01", answered_by: "a", text: .Some("yes"), now_ms: 2u64, option_id: .None, max_state_bytes: ceiling })?
+        assert !answered.ok && answered.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        let cancelled = cancel_decision_with_max_state_bytes("/state.json", "dec_ceiling01", 2u64, ceiling)?
+        assert !cancelled.ok && cancelled.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        assert get_decision_with_max_state_bytes("/state.json", "dec_ceiling01", 2u64, ceiling)?.is_some()
+        assert get_decision_json_with_max_state_bytes("/state.json", "dec_ceiling01", 10u64, ceiling)?.is_some()
+        assert std.sys.Fs.read_text("/state.json")? == before
+        assert !std.sys.Fs.exists("/.lock")?
+        assert answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_ceiling01", answered_by: "a", text: .Some("yes"), now_ms: 2u64, option_id: .None, max_state_bytes: ceiling + 1024u64 })?.ok
+    }
+}
+
+test "mesh delete rejects byte growth from legacy tombstone normalization" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+        let state = empty_state()
+        state.high_water = 1u64
+        state.entries.insert("key", MeshEntry { key: "key", value: "null", version: 1u64, updated_at: 1u64, updated_by_id: "a", updated_by_name: "A", updated_by_kind: "agent", updated_by_session_id: .None })
+        state.versions.insert("key", 1u64)
+        for i in 0..20u64 { state.versions.insert("tombstone_$i", 1u64) }
+        let before = encode_state(state)
+        std.sys.Fs.write("/state.json", std.bytes.of_str(before))?
+        let outcome = delete_with_max_state_bytes("/state.json", "key", true, 0u64, 100u64, before.len())?
+        assert !outcome.ok && outcome.plan == "StateTooLarge"
+        assert std.sys.Fs.read_text("/state.json")? == before
+        assert !std.sys.Fs.exists("/.lock")?
+        assert delete("/state.json", "key", true, 0u64, 100u64)?.ok
+        assert std.sys.Fs.stat("/state.json")?.len > before.len()
     }
 }
