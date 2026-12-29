@@ -1,9 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { formatShortLockOwner, releaseShortLock, tryAcquireShortLock } from "../src/core/atomic-write.js";
 import { DaemonIndexDb } from "../src/daemon/index-db.js";
 import { MeshStore } from "../src/mesh/store.js";
 import { storageTransition } from "../src/verified/generated/storage.js";
@@ -276,6 +277,136 @@ describe("blood/fabric_store live differential and bidirectional store interop",
       identity: { id: "ts-actor", name: "ts-actor", kind: "agent" },
     });
     expect(tsPut5.version).toBe(5);
+  });
+
+  it("blocks Blood writes while TypeScript holds <mesh-root>/.lock and commits cleanly after release", async () => {
+    const root = tempDir("pf-blood-lock-");
+    const lockPath = path.join(root, ".lock");
+    const statePath = path.join(root, "state.json");
+    const token = "ts-hold-token-1";
+
+    expect(tryAcquireShortLock(lockPath, formatShortLockOwner(token))).toBe(true);
+    let released = false;
+    try {
+      const child = spawn(
+        storeBin,
+        ["mesh", statePath, "put", "locked-key", "any", '{"v":1}', "blood-actor", "1700000000000"],
+        { stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+
+      const done = new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code) => resolve(code));
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(child.exitCode).toBeNull();
+      expect(fs.existsSync(statePath)).toBe(false);
+
+      expect(releaseShortLock(lockPath, token)).toBe(true);
+      released = true;
+
+      const exitCode = await done;
+      expect(exitCode, stderr).toBe(0);
+      expect(JSON.parse(stdout)).toEqual({ ok: true, plan: "PutNext", version: 1, highWater: 1 });
+      expect(fs.existsSync(lockPath)).toBe(false);
+
+      const tsStore = new MeshStore(root, 65_536, 100);
+      expect(tsStore.get("locked-key")?.value).toEqual({ v: 1 });
+    } finally {
+      if (!released) releaseShortLock(lockPath, token);
+    }
+  });
+
+  it("refuses corrupt revision snapshots without rewriting, preserves updatedBy.sessionId, and normalizes legacy tombstones", async () => {
+    const root = tempDir("pf-blood-integrity-");
+    const statePath = path.join(root, "state.json");
+
+    // 1. Refuse missing highWater on revisionFormat: 2 without rewriting.
+    const missingClock = '{"format":1,"revisionFormat":2,"entries":{},"versions":{},"tombstoneOrder":[]}';
+    fs.writeFileSync(statePath, missingClock, "utf8");
+    const missingRes = spawnSync(
+      storeBin,
+      ["mesh", statePath, "put", "alpha", "any", '{"x":1}', "blood-actor", "1700000000000"],
+      { encoding: "utf8" },
+    );
+    expect(missingRes.status).not.toBe(0);
+    expect(fs.readFileSync(statePath, "utf8")).toBe(missingClock);
+
+    // 2. Refuse undersized highWater without bumping or rewriting.
+    const undersizedClock =
+      '{"format":1,"revisionFormat":2,"entries":{},"versions":{"a":5},"tombstoneOrder":["a"],"highWater":3}';
+    fs.writeFileSync(statePath, undersizedClock, "utf8");
+    const underRes = spawnSync(
+      storeBin,
+      ["mesh", statePath, "put", "alpha", "any", '{"x":1}', "blood-actor", "1700000000000"],
+      { encoding: "utf8" },
+    );
+    expect(underRes.status).not.toBe(0);
+    expect(fs.readFileSync(statePath, "utf8")).toBe(undersizedClock);
+
+    // 3. Preserve updatedBy.sessionId on untouched entries across unrelated Blood put & delete.
+    const sidRoot = tempDir("pf-blood-sid-");
+    const sidState = path.join(sidRoot, "state.json");
+    const tsStore = new MeshStore(sidRoot, 65_536, 100);
+    await tsStore.put({
+      key: "alpha",
+      value: { keep: true },
+      identity: { id: "ts-a", name: "ts-a", kind: "agent", sessionId: "sess-keep-99" },
+    });
+    const betaPut = JSON.parse(
+      runStore(["mesh", sidState, "put", "beta", "any", '{"b":2}', "blood-actor", "1700000001000"]),
+    );
+    expect(betaPut).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
+    const betaDel = JSON.parse(runStore(["mesh", sidState, "delete", "beta", "2"]));
+    expect(betaDel).toEqual({ ok: true, plan: "DeleteNext", version: 3, highWater: 3 });
+
+    expect(tsStore.get("alpha")?.updatedBy).toEqual({
+      id: "ts-a",
+      name: "ts-a",
+      kind: "agent",
+      sessionId: "sess-keep-99",
+    });
+    const bloodAlpha = JSON.parse(runStore(["mesh", sidState, "get", "alpha"]));
+    expect(bloodAlpha.updatedBy).toEqual({
+      id: "ts-a",
+      name: "ts-a",
+      kind: "agent",
+      sessionId: "sess-keep-99",
+    });
+
+    // 4. Seed legacy format:1 snapshot without highWater/tombstoneOrder and normalize absent tombstones.
+    const legacyRoot = tempDir("pf-blood-legacy-mesh-");
+    const legacyState = path.join(legacyRoot, "state.json");
+    fs.writeFileSync(
+      legacyState,
+      '{"format":1,"entries":{},"versions":{"a":1,"b":2,"c":3}}',
+      "utf8",
+    );
+    const putD = JSON.parse(
+      runStore(["mesh", legacyState, "put", "d", "any", '{"d":4}', "blood-actor", "1700000002000"]),
+    );
+    expect(putD).toEqual({ ok: true, plan: "PutNext", version: 4, highWater: 4 });
+    const saved = JSON.parse(fs.readFileSync(legacyState, "utf8")) as {
+      revisionFormat: number;
+      highWater: number;
+      tombstoneOrder: string[];
+    };
+    expect(saved.revisionFormat).toBe(2);
+    expect(saved.highWater).toBe(4);
+    expect([...saved.tombstoneOrder].sort()).toEqual(["a", "b", "c"]);
+    const legacyTs = new MeshStore(legacyRoot, 65_536, 100);
+    expect(legacyTs.get("d")?.value).toEqual({ d: 4 });
   });
 
   it("enforces DecisionCas raise, single-winner answer, conflict rejection, and lazy expiry", () => {
