@@ -1,0 +1,21 @@
+namespace native_proxy
+
+/// Match the reference multi-call dispatch. `program` is raw argv[0], not
+/// std.os.args()[0], which is already the first user argument in Blood.
+pub fn is_exec_worker_invocation(program: [u8], args: [str]) -> bool {
+    let path = std.path.OsPath.from_bytes(program)
+    if path.file_name() is .Some(name) {
+        if (try std.text.from_utf8_slice(name)) is .Ok(text) {
+            if text.starts_with("pi-fabric-exec") { return true }
+        }
+    }
+    !args.is_empty() && args[0] == "--exec-worker"
+}
+
+test "exec dispatch uses the real executable basename or first argument" {
+    assert is_exec_worker_invocation(b"/tmp/pi-fabric-exec-probe", [])
+    assert is_exec_worker_invocation(b"/tmp/other", ["--exec-worker"])
+    assert !is_exec_worker_invocation(b"/pi-fabric-exec-parent/other", [])
+    assert !is_exec_worker_invocation(b"/tmp/other", ["x", "--exec-worker"])
+    assert !is_exec_worker_invocation(b"/tmp/pi-fabric-exec\xff", [])
+}

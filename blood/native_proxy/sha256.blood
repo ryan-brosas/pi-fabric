@@ -1,0 +1,25 @@
+namespace native_proxy.sha256
+
+/// Lowercase SHA-256 hex, truncated to at most 64 characters. Used only for
+/// the non-secret runtime directory name, not for authentication.
+pub fn hex_prefix(data: [u8], hex_chars: u64) -> str {
+    let digest = std.crypto.sha256(data)
+    let digits = "0123456789abcdef"
+    let result = ""
+    let count = std.num.min(hex_chars, 64)
+    for j in 0..count {
+        let byte = digest[j / 2]
+        let nibble = if j % 2 == 0 { byte >> 4 } else { byte & 15 }
+        let offset = nibble.to_u64()
+        result.push(digits[offset..offset + 1])
+    }
+    result
+}
+
+test "SHA-256 hex matches standard vectors and clamps" {
+    assert hex_prefix(b"", 64) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex_prefix(b"abc", 16) == "ba7816bf8f01cfea"
+    assert hex_prefix(b"abc", 7) == "ba7816b"
+    assert hex_prefix(b"abc", 0) == ""
+    assert hex_prefix(b"abc", 100) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

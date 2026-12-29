@@ -1,0 +1,337 @@
+namespace native_proxy.shell_subset
+
+// Parser only: execution must preflight the entire plan before starting a process.
+pub const AND: u8 = 1
+pub const OR: u8 = 2
+pub const SEMI: u8 = 3
+priv const WORD: u8 = 0
+priv const PIPE: u8 = 4
+priv const STDERR_TO_STDOUT: u8 = 5
+priv const STDOUT_NULL: u8 = 6
+priv const STDERR_NULL: u8 = 7
+priv const ALL_NULL: u8 = 8
+
+priv struct Token {
+    priv kind: u8
+    priv text: str = ""
+    priv assignment: bool = false
+}
+
+pub struct Assignment {
+    pub name: str
+    pub value: str
+}
+pub struct Command {
+    pub assignments: Vec<Assignment>
+    pub argv: Vec<str>
+    pub stdout_null: bool
+    pub stderr_null: bool
+}
+pub struct Pipeline { pub stages: Vec<Command> }
+pub struct Plan {
+    pub pipelines: Vec<Pipeline>
+    // ops[i] describes the operator before pipelines[i + 1].
+    pub ops: Vec<u8>
+}
+
+priv fn alpha(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn valid_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(alpha(c) || c == '_' || (i > 0 && digit(c))) { return false }
+    }
+    true
+}
+
+priv fn fallback_builtin(s: str) -> bool {
+    s == "." || s == ":" || s == "[" || s == "[[" || s == "alias" || s == "bg" ||
+    s == "bind" || s == "break" || s == "builtin" || s == "caller" || s == "case" ||
+    s == "command" || s == "compgen" || s == "complete" || s == "continue" ||
+    s == "declare" || s == "dirs" || s == "disown" || s == "echo" || s == "enable" ||
+    s == "eval" || s == "exec" || s == "exit" || s == "export" || s == "fc" ||
+    s == "fg" || s == "for" || s == "function" || s == "getopts" || s == "hash" ||
+    s == "help" || s == "history" || s == "if" || s == "jobs" || s == "kill" ||
+    s == "let" || s == "local" || s == "logout" || s == "mapfile" || s == "popd" ||
+    s == "printf" || s == "pushd" || s == "read" || s == "readarray" ||
+    s == "readonly" || s == "return" || s == "select" || s == "set" || s == "shift" ||
+    s == "shopt" || s == "source" || s == "suspend" || s == "test" || s == "time" ||
+    s == "times" || s == "trap" || s == "type" || s == "typeset" || s == "ulimit" ||
+    s == "umask" || s == "unalias" || s == "unset" || s == "until" || s == "wait" ||
+    s == "while"
+}
+
+priv fn boundary(s: str, i: u64) -> bool {
+    if i == s.len() { return true }
+    let c = s.byte(i)
+    c == ' ' || c == '\t' || c == ';' || c == '|' || c == '&'
+}
+
+priv fn tokenize(input: str) -> Option<Vec<Token>> {
+    let len = input.len()
+    let i: u64 = 0
+    let tokens: Vec<Token> = []
+    while i < len {
+        while i < len && (input.byte(i) == ' ' || input.byte(i) == '\t') { i += 1 }
+        if i >= len { break }
+        let c = input.byte(i)
+        if c == '\n' || c == '\r' || c == '#' || c == '(' || c == ')' ||
+            c == '{' || c == '}' || c == '`' || c == '<' || c == '!' { return .None }
+        if c == ';' {
+            tokens.push(Token { kind: SEMI })
+            i += 1
+            continue
+        }
+        if c == '&' {
+            if i + 1 < len && input.byte(i + 1) == '&' {
+                tokens.push(Token { kind: AND })
+                i += 2
+                continue
+            }
+            if input[i..].starts_with("&>/dev/null") && boundary(input, i + 11) {
+                tokens.push(Token { kind: ALL_NULL })
+                i += 11
+                continue
+            }
+            return .None
+        }
+        if c == '|' {
+            if i + 1 < len && input.byte(i + 1) == '|' {
+                tokens.push(Token { kind: OR })
+                i += 2
+            } else {
+                tokens.push(Token { kind: PIPE })
+                i += 1
+            }
+            continue
+        }
+        if input[i..].starts_with("2>&1") {
+            if !boundary(input, i + 4) { return .None }
+            tokens.push(Token { kind: STDERR_TO_STDOUT })
+            i += 4
+            continue
+        }
+        if input[i..].starts_with("2>/dev/null") {
+            if !boundary(input, i + 11) { return .None }
+            tokens.push(Token { kind: STDERR_NULL })
+            i += 11
+            continue
+        }
+        if input[i..].starts_with("1>/dev/null") {
+            if !boundary(input, i + 11) { return .None }
+            tokens.push(Token { kind: STDOUT_NULL })
+            i += 11
+            continue
+        }
+        if input[i..].starts_with(">/dev/null") {
+            if !boundary(input, i + 10) { return .None }
+            tokens.push(Token { kind: STDOUT_NULL })
+            i += 10
+            continue
+        }
+        if c == '>' { return .None }
+
+        let start = i
+        let text = std.bytes.Bytes.new()
+        while i < len {
+            let ch = input.byte(i)
+            if ch == ' ' || ch == '\t' || ch == ';' || ch == '|' || ch == '&' { break }
+            if ch == '\'' {
+                i += 1
+                while i < len && input.byte(i) != '\'' {
+                    let q = input.byte(i)
+                    if q == '\n' || q == '\r' { return .None }
+                    text.push_byte(q)
+                    i += 1
+                }
+                if i >= len { return .None }
+                i += 1
+                continue
+            }
+            if ch == '"' {
+                i += 1
+                while i < len && input.byte(i) != '"' {
+                    let q = input.byte(i)
+                    if q == '$' || q == '`' || q == '\n' || q == '\r' { return .None }
+                    if q == '\\' {
+                        if i + 1 >= len { return .None }
+                        let next = input.byte(i + 1)
+                        if next == '"' || next == '\\' || next == '$' || next == '`' {
+                            text.push_byte(next)
+                            i += 2
+                            continue
+                        }
+                    }
+                    text.push_byte(q)
+                    i += 1
+                }
+                if i >= len { return .None }
+                i += 1
+                continue
+            }
+            if ch == '\\' {
+                if i + 1 >= len || input.byte(i + 1) == '\n' || input.byte(i + 1) == '\r' { return .None }
+                i += 1
+                text.push_byte(input.byte(i))
+                i += 1
+                continue
+            }
+            if ch == '$' || ch == '`' || ch == '*' || ch == '?' || ch == '[' || ch == ']' ||
+                ch == '~' || ch == '>' || ch == '<' || ch == '(' || ch == ')' || ch == '{' ||
+                ch == '}' || ch == '\n' || ch == '\r' { return .None }
+            text.push_byte(ch)
+            i += 1
+        }
+        let original = input[start..i]
+        let eq = original.find("=") ?? original.len()
+        let assignment = eq < original.len() && valid_name(original[0..eq])
+        let .Ok(word) = try text.to_str() else { return .None }
+        tokens.push(Token { kind: WORD, text: move word, assignment })
+    }
+    if tokens.is_empty() { .None } else { .Some(move tokens) }
+}
+
+priv fn simple(tokens: [Token], from: u64, to: u64, piped: bool) -> Option<Command> {
+    if from == to { return .None }
+    let assignments: Vec<Assignment> = []
+    let argv: Vec<str> = []
+    let stdout_null = false
+    let stderr_null = false
+    for i in from..to {
+        let token = tokens[i]
+        if token.kind == STDERR_TO_STDOUT && !piped {
+            stderr_null = stdout_null
+        } else if token.kind == STDOUT_NULL && !piped {
+            stdout_null = true
+        } else if token.kind == STDERR_NULL {
+            stderr_null = true
+        } else if token.kind == ALL_NULL && !piped {
+            stdout_null = true
+            stderr_null = true
+        } else if token.kind == WORD && token.assignment && argv.is_empty() {
+            let eq = token.text.find("=") ?? token.text.len()
+            if eq == token.text.len() { return .None }
+            let name = token.text[0..eq].clone()
+            let value = token.text[eq + 1..].clone()
+            assignments.push(Assignment { name: move name, value: move value })
+        } else if token.kind == WORD {
+            argv.push(token.text.clone())
+        } else {
+            return .None
+        }
+    }
+    if !native_proxy.exec_limits.argv(argv.len()) { return .None }
+    let bin = argv[0]
+    if bin.is_empty() || fallback_builtin(bin) { return .None }
+    if bin == "cd" && (stderr_null || !assignments.is_empty() || argv.len() != 2 || argv[1] == "-") { return .None }
+    .Some(Command { assignments: move assignments, argv: move argv, stdout_null, stderr_null })
+}
+
+priv fn pipeline(tokens: [Token], from: u64, to: u64) -> Option<Pipeline> {
+    if from == to { return .None }
+    let stages: Vec<Command> = []
+    let start = from
+    for i in from..to {
+        if tokens[i].kind == PIPE {
+            let .Some(stage) = simple(tokens, start, i, true) else { return .None }
+            stages.push(move stage)
+            start = i + 1
+        }
+    }
+    let .Some(last) = simple(tokens, start, to, false) else { return .None }
+    stages.push(move last)
+    if stages.len() > 16 { return .None }
+    if stages.len() > 1 {
+        for stage in stages { if stage.argv[0] == "cd" { return .None } }
+    }
+    .Some(Pipeline { stages: move stages })
+}
+
+pub fn parse(input: str) -> Option<Plan> {
+    if input.len() > 16384 || input.trim().is_empty() { return .None }
+    let .Some(tokens) = tokenize(input) else { return .None }
+    let pipelines: Vec<Pipeline> = []
+    let ops: Vec<u8> = []
+    let start: u64 = 0
+    let pending: u8 = 0
+    for i in 0..tokens.len() {
+        let kind = tokens[i].kind
+        if kind == AND || kind == OR || kind == SEMI {
+            if i == start { return .None }
+            let .Some(p) = pipeline(tokens, start, i) else { return .None }
+            pipelines.push(move p)
+            if pending != 0 { ops.push(pending) }
+            pending = kind
+            start = i + 1
+        }
+    }
+    if start < tokens.len() {
+        let .Some(p) = pipeline(tokens, start, tokens.len()) else { return .None }
+        pipelines.push(move p)
+        if pending != 0 { ops.push(pending) }
+    } else if pending != SEMI {
+        return .None
+    }
+    if pipelines.is_empty() || pipelines.len() > 32 { return .None }
+    .Some(Plan { pipelines: move pipelines, ops: move ops })
+}
+
+test "quoted words assignments pipes and chains" {
+    let .Some(plan) = parse("cd sub && FOO=bar rg \"hello world\" src | head -n 5 2>&1") else { assert false; return }
+    assert plan.pipelines.len() == 2 && plan.ops[0] == AND
+    assert plan.pipelines[0].stages[0].argv[0] == "cd"
+    assert plan.pipelines[1].stages.len() == 2
+    assert plan.pipelines[1].stages[0].assignments[0].name == "FOO"
+    assert plan.pipelines[1].stages[0].assignments[0].value == "bar"
+    assert plan.pipelines[1].stages[0].argv[1] == "hello world"
+    let .Some(quoted) = parse("FOO=\"two words\" B='x=y' C=one\\ two env D=\"arg\"") else { assert false; return }
+    assert quoted.pipelines[0].stages[0].assignments.len() == 3
+    assert quoted.pipelines[0].stages[0].argv[1] == "D=arg"
+    let .Some(literal) = parse("'FOO'=bar env") else { assert false; return }
+    assert literal.pipelines[0].stages[0].assignments.is_empty()
+}
+
+test "fail closed for unsupported syntax and unsafe rewiring" {
+    assert parse("ls *.ts").is_none()
+    assert parse("git status $$HOME").is_none()
+    assert parse("cat < in.txt").is_none()
+    assert parse("git log # comment").is_none()
+    assert parse("echo hello").is_none()
+    assert parse("cd -").is_none()
+    assert parse("touch marker && rg term 2>&1 | head").is_none()
+    assert parse("touch marker && rg term >/dev/null | head").is_none()
+    assert parse("touch marker && rg term &>/dev/null | head").is_none()
+    assert parse("rg term 2>/dev/null | head 2>&1").is_some()
+    assert parse("cd missing 2>/dev/null").is_none()
+    assert parse("true;").is_some()
+    assert parse("true &&").is_none()
+    assert parse("true &").is_none()
+}
+
+test "redirection ordering and Unicode words" {
+    let .Some(p) = parse("env \"hé🚀\" >/dev/null 2>&1") else { assert false; return }
+    assert p.pipelines[0].stages[0].argv[1] == "hé🚀"
+    assert p.pipelines[0].stages[0].stdout_null && p.pipelines[0].stages[0].stderr_null
+    let .Some(q) = parse("env 2>&1 >/dev/null") else { assert false; return }
+    assert q.pipelines[0].stages[0].stdout_null && !q.pipelines[0].stages[0].stderr_null
+}
+
+test "chain pipeline and input size boundaries" {
+    let chain = "true"
+    for _ in 0..31 { chain.push(";true") }
+    assert parse(chain).is_some()
+    chain.push(";true")
+    assert parse(chain).is_none()
+    let pipe = "env"
+    for _ in 0..15 { pipe.push("|env") }
+    assert parse(pipe).is_some()
+    pipe.push("|env")
+    assert parse(pipe).is_none()
+    assert parse("cd sub|env").is_none()
+    let cmd = "env "
+    for _ in 0..16380 { cmd.push("x") }
+    assert cmd.len() == 16384 && parse(cmd).is_some()
+    cmd.push("x")
+    assert parse(cmd).is_none()
+}
