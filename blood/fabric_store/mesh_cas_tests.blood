@@ -124,53 +124,53 @@ test "decision raise answer cancel and lazy expiry" {
         let path: str = "/decision-state.json"
         let t0 = now_ms()
         assert t0 == 0u64
-        let r1 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d1", title: "Ship it?", holder: "alice", now_ms: t0, deadline_ms: 0u64 })?
+        let r1 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "dec_blood0001", title: "Ship it?", holder: "alice", now_ms: t0, deadline_ms: 0u64 })?
         assert r1.ok
-        let d1 = get_decision(path, "d1", t0)?
+        let d1 = get_decision(path, "dec_blood0001", t0)?
         let .Some(open1) = d1 else { assert false; return }
         assert json_str(open1, "status", "") == "open"
 
-        let a1 = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "bob", text: "yes", now_ms: t0, option_id: .None })?
+        let a1 = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_blood0001", answered_by: "bob", text: .Some("yes"), now_ms: t0, option_id: .None })?
         assert a1.ok
         assert a1.plan == "PutNext"
-        let again = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d1", answered_by: "carol", text: "no", now_ms: t0, option_id: .None })?
+        let again = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_blood0001", answered_by: "carol", text: .Some("no"), now_ms: t0, option_id: .None })?
         assert !again.ok
         assert again.plan == "Conflict"
-        let cancelled_after_answer = cancel_decision(path, "d1", t0)?
+        let cancelled_after_answer = cancel_decision(path, "dec_blood0001", t0)?
         assert !cancelled_after_answer.ok
         assert cancelled_after_answer.plan == "Conflict"
-        let d1_after = get_decision(path, "d1", t0)?
+        let d1_after = get_decision(path, "dec_blood0001", t0)?
         let .Some(answered) = d1_after else { assert false; return }
         assert json_str(answered, "status", "") == "answered"
         assert json_str(require_field(answered, "answer")?, "answeredBy", "") == "bob"
         assert json_str(require_field(answered, "answer")?, "text", "") == "yes"
         assert json_u64(require_field(answered, "answer")?, "at", 99u64) == t0
 
-        let r2 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d2", title: "Expire me", holder: "alice", now_ms: t0, deadline_ms: 500u64 })?
+        let r2 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "dec_blood0002", title: "Expire me", holder: "alice", now_ms: t0, deadline_ms: 500u64 })?
         assert r2.ok
         std.sys.Clock.Test.advance(std.time.millis(1000i64))
         let t1 = now_ms()
         assert t1 == 1000u64
-        let d2 = get_decision(path, "d2", t1)?
+        let d2 = get_decision(path, "dec_blood0002", t1)?
         let .Some(expired) = d2 else { assert false; return }
         assert json_str(expired, "status", "") == "expired"
-        let answer_expired = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d2", answered_by: "bob", text: "late", now_ms: t1, option_id: .None })?
+        let answer_expired = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_blood0002", answered_by: "bob", text: .Some("late"), now_ms: t1, option_id: .None })?
         assert !answer_expired.ok
         assert answer_expired.plan == "Expired"
-        let cancel_expired = cancel_decision(path, "d2", t1)?
+        let cancel_expired = cancel_decision(path, "dec_blood0002", t1)?
         assert !cancel_expired.ok
         assert cancel_expired.plan == "Expired"
         let text = std.sys.Fs.read_text(path)?
         assert text.contains("\"status\":\"expired\"")
 
-        let r3 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "d3", title: "Cancel me", holder: "alice", now_ms: t1, deadline_ms: 0u64 })?
+        let r3 = raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "dec_blood0003", title: "Cancel me", holder: "alice", now_ms: t1, deadline_ms: 0u64 })?
         assert r3.ok
-        let c3 = cancel_decision(path, "d3", t1)?
+        let c3 = cancel_decision(path, "dec_blood0003", t1)?
         assert c3.ok
-        let d3 = get_decision(path, "d3", t1)?
+        let d3 = get_decision(path, "dec_blood0003", t1)?
         let .Some(cancelled) = d3 else { assert false; return }
         assert json_str(cancelled, "status", "") == "cancelled"
-        let answer_cancelled = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "d3", answered_by: "bob", text: "late", now_ms: t1, option_id: .None })?
+        let answer_cancelled = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_blood0003", answered_by: "bob", text: .Some("late"), now_ms: t1, option_id: .None })?
         assert !answer_cancelled.ok
         assert answer_cancelled.plan == "Conflict"
     }
@@ -1084,14 +1084,14 @@ test "decision answers and cancellation patch only nested answer and status" {
         let path: str = "/state.json"
         assert put(path, "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
         let before = std.sys.Fs.read_text(path)?
-        let invalid = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 500u64, option_id: .None })?
+        let invalid = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: .Some("yes"), now_ms: 500u64, option_id: .None })?
         assert invalid.plan == "InvalidAnswer"
         assert before == std.sys.Fs.read_text(path)?
-        let wrong = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 500u64, option_id: .Some("wrong") })?
+        let wrong = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: .Some("yes"), now_ms: 500u64, option_id: .Some("wrong") })?
         assert wrong.plan == "InvalidAnswer"
         assert before == std.sys.Fs.read_text(path)?
         // Deadline hands off to user but remains open, then answer CASes the NEW version.
-        let answered = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 1000u64, option_id: .Some("yes") })?
+        let answered = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_fixture123", answered_by: "bob", text: .Some("yes"), now_ms: 1000u64, option_id: .Some("yes") })?
         assert answered.ok && answered.version == 3u64
         let .Some(got) = get_decision(path, "dec_fixture123", 1000u64)? else { assert false; return }
         assert_decision_retains(root, got)?
@@ -1108,9 +1108,9 @@ test "decision answers and cancellation patch only nested answer and status" {
         assert_decision_retains(root, cancelled)?
         let expected = json_object_set(json_object_set(root, "status", json_text("cancelled")), "answer", decision_answer("decision", "blood-store", 500u64))
         assert cancelled == expected
-        assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "text", title: "Text?", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
+        assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: "dec_text0001", title: "Text?", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
         let text_before = std.sys.Fs.read_text(path)?
-        let wrong_text = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "text", answered_by: "bob", text: "yes", now_ms: 0u64, option_id: .Some("yes") })?
+        let wrong_text = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: "dec_text0001", answered_by: "bob", text: .Some("yes"), now_ms: 0u64, option_id: .Some("yes") })?
         assert wrong_text.plan == "InvalidAnswer"
         assert text_before == std.sys.Fs.read_text(path)?
     }
@@ -1162,12 +1162,109 @@ test "decision answer and cancel reject lost escalation CAS without overwriting 
             assert put("/state.json", "decisions/dec_fixture123", true, 0u64, std.json.Value.encode(root), "a", "A", 0u64, 2u64)?.ok
             provide { DecisionWriteRace } {
                 let outcome = if cancel { cancel_decision("/state.json", "dec_fixture123", 1000u64)? } else {
-                    answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_fixture123", answered_by: "bob", text: "yes", now_ms: 1000u64, option_id: .Some("yes") })?
+                    answer_decision(AnswerDecisionInput { state_path: "/state.json", id: "dec_fixture123", answered_by: "bob", text: .Some("yes"), now_ms: 1000u64, option_id: .Some("yes") })?
                 }
                 assert !outcome.ok && outcome.plan == "Conflict"
                 let .Some(entry) = get("/state.json", "decisions/dec_fixture123")? else { assert false; return }
                 assert entry.version == 2u64
                 assert parse_decision(entry.value)? == json_object_set(root, "status", json_text("cancelled"))
+            }
+        }
+    }
+}
+
+priv fn repeated_text(unit: str, count: u64) -> str {
+    let text: str = ""
+    for _i in 0u64..count { text.push(unit) }
+    text
+}
+
+test "decision IDs and titles reject invalid input without creating mesh state" {
+    let too_long = repeated_text("a", 65u64)
+    let invalid_ids: Vec<str> = ["d1", "dec_short", "dec_bad!char123", "dec_$too_long", "dec_éabcdefg"]
+    for id in invalid_ids {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+            let path: str = "/state.json"
+            assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: id.clone(), title: "Valid", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.plan == "InvalidId"
+            assert answer_decision(AnswerDecisionInput { state_path: path.clone(), id: id.clone(), answered_by: "bob", text: .Some("yes"), now_ms: 0u64, option_id: .None })?.plan == "InvalidId"
+            assert cancel_decision(path, id, 0u64)?.plan == "InvalidId"
+            let refused = try { let _ = get_decision(path, id, 0u64)?; false } catch {
+                std.Malformed { at } => at == 0u64,
+                _ => ?,
+            }
+            assert refused
+            assert !std.sys.Fs.exists(path)?
+            assert !std.sys.Fs.exists("/.lock")?
+        }
+    }
+    let invalid_titles: Vec<str> = ["", " \t\n", repeated_text("a", 201u64), repeated_text("😀", 101u64)]
+    for title in invalid_titles {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+            assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: "dec_title001", title: title.clone(), holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.plan == "InvalidTitle"
+            assert !std.sys.Fs.exists("/state.json")?
+        }
+    }
+    let longest = repeated_text("z", 64u64)
+    let valid_ids: Vec<str> = ["dec_Az09_-ab", "dec_$longest"]
+    for id in valid_ids {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+            assert raise_decision(RaiseDecisionInput { state_path: "/state.json", id: id.clone(), title: repeated_text("😀", 100u64), holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
+        }
+    }
+}
+
+test "decision answers count UTF16 units at ASCII and astral boundaries without writing invalid answers" {
+    for options in [false, true] {
+        for astral in [false, true] {
+            for oversized in [false, true] {
+                provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+                    let path: str = "/state.json"
+                    let id: str = "dec_fixture123"
+                    if options {
+                        assert put(path, decision_key(id), true, 0u64, std.json.Value.encode(fixture_decision()?), "a", "A", 0u64, 2u64)?.ok
+                    } else {
+                        assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: id.clone(), title: "Text", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
+                    }
+                    let before = std.sys.Fs.read_text(path)?
+                    let count = (if astral { 2000u64 } else { 4000u64 }) + (if oversized { 1u64 } else { 0u64 })
+                    let text = repeated_text(if astral { "😀" } else { "a" }, count)
+                    let result = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: id.clone(), answered_by: "bob", text: .Some(text.clone()), now_ms: 500u64, option_id: if options { .Some("yes") } else { .None } })?
+                    if oversized {
+                        assert result.plan == "InvalidAnswer"
+                        assert std.sys.Fs.read_text(path)? == before
+                    } else {
+                        assert result.ok && result.version == 2u64
+                        let .Some(got) = get_decision(path, id, 500u64)? else { assert false; return }
+                        assert json_str(require_field(got, "answer")?, "text", "") == text
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "decision explicit empty text is preserved and absent text is optional only for options" {
+    for options in [false, true] {
+        for present in [false, true] {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, MockProcess } {
+                let path: str = "/state.json"
+                let id: str = "dec_fixture123"
+                if options {
+                    assert put(path, decision_key(id), true, 0u64, std.json.Value.encode(fixture_decision()?), "a", "A", 0u64, 2u64)?.ok
+                } else {
+                    assert raise_decision(RaiseDecisionInput { state_path: path.clone(), id: id.clone(), title: "Text", holder: "root", now_ms: 0u64, deadline_ms: 0u64 })?.ok
+                }
+                let before = std.sys.Fs.read_text(path)?
+                let result = answer_decision(AnswerDecisionInput { state_path: path.clone(), id: id.clone(), answered_by: "bob", text: if present { .Some("") } else { .None }, now_ms: 500u64, option_id: if options { .Some("yes") } else { .None } })?
+                if !options && !present {
+                    assert result.plan == "InvalidAnswer"
+                    assert std.sys.Fs.read_text(path)? == before
+                } else {
+                    assert result.ok
+                    let .Some(got) = get_decision(path, id, 500u64)? else { assert false; return }
+                    let answer = require_field(got, "answer")?
+                    if present { assert require_field(answer, "text")? == json_text("") } else { assert answer.get_view("text").is_none() }
+                }
             }
         }
     }

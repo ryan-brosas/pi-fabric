@@ -11,6 +11,7 @@ type Step = {
   if?: string;
   shell?: string;
   with?: Record<string, unknown>;
+  env?: Record<string, string>;
 };
 
 type Job = {
@@ -186,6 +187,33 @@ describe("CI Node runtime prerequisites", () => {
 });
 
 describe("CI job split", () => {
+  it("runs required Blood toolchain, integration and native parity checks in a dedicated Linux job", () => {
+    const workflow = readWorkflow("test.yml");
+    const steps = stepsOf(workflow, "blood");
+    expect(workflow.jobs.blood!["runs-on"]).toBe("ubuntu-latest");
+    expect(workflow.jobs.blood!.if).toBeUndefined();
+    expect(workflow.jobs.blood!.strategy).toBeUndefined();
+    const install = steps.find(step => step.name === "Install Blood 0.0.26 toolchain");
+    expect(install?.if).toBeUndefined();
+    expect(install?.run).toContain("sudo apt-get update && sudo apt-get install -y clang lld");
+    expect(install?.run).toContain("https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh");
+    expect(install?.run).toContain("sh /tmp/blood-install.sh --version 0.0.26");
+    expect(install?.run).toContain('"$HOME/.blood/bin/blood" --version');
+    expect(install?.run).toContain('echo "$HOME/.blood/bin" >> "$GITHUB_PATH"');
+    const checks = steps.find(step => step.run?.includes("blood check && blood lint && blood test"));
+    expect(checks?.if).toBeUndefined();
+    expect(checks?.run).toContain("(cd blood && blood check && blood lint && blood test)");
+    expect(checks?.run).toContain("(cd blood/native_proxy && blood test --asan && blood test --ubsan && blood test --fuzz 3000)");
+    const integration = steps.find(step => step.name === "Run Blood integration and parity suites");
+    expect(integration).toBeDefined();
+    expect(integration?.if).toBeUndefined();
+    expect(integration?.env?.PI_FABRIC_REQUIRE_BLOOD_TESTS).toBe("1");
+    expect(integration?.env?.BLOOD_NATIVE_TEST_BIN).toBe("/tmp/pf-blood-native-test-bin");
+    expect(integration?.run).toContain("bunx vitest run tests/blood-fabric-core.test.ts tests/blood-native-proxy.test.ts tests/blood-fabric-store.test.ts");
+    expect(integration?.run).toContain("PI_FABRIC_NATIVE_BACKEND=blood bunx vitest run tests/native-tty-proxy.test.ts");
+    expect(runText(workflow, "windows")).not.toContain("blood check");
+  });
+
   it("gives every push run its own concurrency group so a later push never cancels a pending one", () => {
     const concurrency = readWorkflow("test.yml").concurrency;
     expect(concurrency?.group).toContain("github.run_id");

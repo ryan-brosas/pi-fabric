@@ -23,23 +23,28 @@ let storeBin = "";
 let buildDir = "";
 const cleanupDirs: string[] = [];
 
+const requireBlood = process.env.PI_FABRIC_REQUIRE_BLOOD_TESTS === "1";
+
+function hasExecutable(bin: string): boolean {
+  try { fs.accessSync(bin, fs.constants.X_OK); return fs.statSync(bin).isFile(); }
+  catch { return false; }
+}
+
 function resolveBloodBinary(): string {
-  const candidates = [
-    process.env.BLOOD_BIN,
-    path.join(os.homedir(), ".blood", "bin", "blood"),
-    "blood",
-  ].filter((value): value is string => Boolean(value && value.length > 0));
-  for (const candidate of candidates) {
-    if (candidate === "blood") return candidate;
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // Try next candidate.
-    }
+  for (const candidate of [process.env.BLOOD_BIN, path.join(os.homedir(), ".blood/bin/blood")]) {
+    if (candidate && hasExecutable(candidate)) return candidate;
   }
   return "blood";
 }
+
+function hasBloodToolchain(): boolean {
+  if (process.platform === "win32") return false;
+  const bin = resolveBloodBinary();
+  return bin !== "blood" ? hasExecutable(bin) : spawnSync("blood", ["--version"], { stdio: "ignore" }).status === 0;
+}
+
+const explicitBin = Boolean(process.env.BLOOD_STORE_TEST_BIN);
+const canRun = process.platform !== "win32" && (explicitBin || hasBloodToolchain());
 
 function tempDir(prefix = "pf-blood-store-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -56,37 +61,37 @@ function runStore(args: string[], input?: string): string {
   });
 }
 
-beforeAll(() => {
-  expect(process.platform).not.toBe("win32");
-  if (process.env.BLOOD_STORE_TEST_BIN) {
-    storeBin = process.env.BLOOD_STORE_TEST_BIN;
-  } else {
-    buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-blood-store-bin-"));
-    storeBin = path.join(buildDir, "fabric_store");
-    const bloodBin = resolveBloodBinary();
-    execFileSync(bloodBin, ["build", "fabric_store", "--release", "--opt", "1", "-o", storeBin], {
-      cwd: BLOOD_DIR,
-      timeout: 60_000,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  }
-  fs.accessSync(storeBin, fs.constants.X_OK);
-}, 60_000);
+describe.skipIf(!requireBlood && !explicitBin && !canRun)("blood/fabric_store live differential and bidirectional store interop", () => {
+  beforeAll(() => {
+    expect(process.platform).not.toBe("win32");
+    if (process.env.BLOOD_STORE_TEST_BIN) {
+      storeBin = process.env.BLOOD_STORE_TEST_BIN;
+    } else {
+      buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-blood-store-bin-"));
+      storeBin = path.join(buildDir, "fabric_store");
+      const bloodBin = resolveBloodBinary();
+      execFileSync(bloodBin, ["build", "fabric_store", "--release", "--opt", "1", "-o", storeBin], {
+        cwd: BLOOD_DIR,
+        timeout: 60_000,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    }
+    fs.accessSync(storeBin, fs.constants.X_OK);
+  }, 60_000);
 
-afterEach(() => {
-  for (const dir of cleanupDirs.splice(0).reverse()) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
+  afterEach(() => {
+    for (const dir of cleanupDirs.splice(0).reverse()) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-afterAll(() => {
-  if (buildDir) {
-    fs.rmSync(buildDir, { recursive: true, force: true });
-  }
-});
+  afterAll(() => {
+    if (buildDir) {
+      fs.rmSync(buildDir, { recursive: true, force: true });
+    }
+  });
 
-describe("blood/fabric_store live differential and bidirectional store interop", () => {
   it("matches compiled gdp-wired storageTransition bit-for-bit across 1,012 boundary and seeded cases", () => {
     interface CaseInput {
       key: number;
@@ -472,27 +477,110 @@ describe("blood/fabric_store live differential and bidirectional store interop",
     expect(legacyTs.get("d")?.value).toEqual({ d: 4 });
   });
 
+  it("rejects invalid decision IDs and titles before creating state or changing an existing snapshot", async () => {
+    const dir = tempDir();
+    const statePath = path.join(dir, "state.json");
+    const mesh = new MeshStore(dir, 65_536, 100);
+    const decisions = new DecisionStore(mesh, { id: "root", name: "Root", kind: "agent" }, () => 1000);
+    const invalidIds = ["d1", "dec_short", "dec_bad!char123", `dec_${"a".repeat(65)}`, "dec_éabcdefg"];
+    for (const seeded of [false, true]) {
+      if (seeded) runStore(["mesh", statePath, "decision-raise", "dec_existing1", "Keep", "root", "1000", "0"]);
+      const before = seeded ? fs.readFileSync(statePath, "utf8") : undefined;
+      for (const id of invalidIds) {
+        for (const args of [
+          ["decision-raise", id, "Title", "root", "1000", "0"],
+          ["decision-answer", id, "bob", "yes", "2000"],
+          ["decision-cancel", id, "2000"],
+        ]) {
+          expect(JSON.parse(runStore(["mesh", statePath, ...args]))).toEqual({ ok: false, plan: "InvalidId", version: 0, highWater: 0 });
+        }
+        const result = spawnSync(storeBin, ["mesh", statePath, "decision-get", id, "2000"], { encoding: "utf8", timeout: 20_000 });
+        expect(result.status).not.toBe(0);
+        await expect(decisions.get(id)).rejects.toThrow("Invalid decision id");
+        if (seeded) expect(fs.readFileSync(statePath, "utf8")).toBe(before);
+        else expect(fs.existsSync(statePath)).toBe(false);
+        expect(fs.existsSync(path.join(dir, ".lock"))).toBe(false);
+      }
+      for (const title of ["", " \t\n", "a".repeat(201), "😀".repeat(101)]) {
+        expect(JSON.parse(runStore(["mesh", statePath, "decision-raise", "dec_title001", title, "root", "1000", "0"])).plan).toBe("InvalidTitle");
+        if (seeded) expect(fs.readFileSync(statePath, "utf8")).toBe(before);
+        else expect(fs.existsSync(statePath)).toBe(false);
+      }
+    }
+    for (const id of ["dec_Az09_-ab", `dec_${"z".repeat(64)}`]) {
+      expect(JSON.parse(runStore(["mesh", statePath, "decision-raise", id, "😀".repeat(100), "root", "1000", "0"])).ok).toBe(true);
+      expect((await decisions.get(id))?.title).toBe("😀".repeat(100));
+    }
+  });
+
+  it("matches TS answer limits in UTF-16 units for text and option answers without invalid writes", async () => {
+    for (const options of [false, true]) {
+      for (const [text, accepted] of [
+        ["a".repeat(4000), true], ["a".repeat(4001), false],
+        ["😀".repeat(2000), true], ["😀".repeat(2001), false],
+      ] as const) {
+        const dir = tempDir();
+        const statePath = path.join(dir, "state.json");
+        const mesh = new MeshStore(dir, 65_536, 100);
+        const decisions = new DecisionStore(mesh, { id: "root", name: "Root", kind: "agent" }, () => 1000);
+        const original = await decisions.raise({ title: "Boundary", ...(options ? { options: [{ id: "approve", label: "Approve" }] } : {}) });
+        const before = fs.readFileSync(statePath, "utf8");
+        const input = { text, ...(options ? { optionId: "approve" } : {}) };
+        const meta = { answeredBy: "bob", via: "blood-store" };
+        const expected = accepted ? await decisions.answer(original.id, input, meta) : undefined;
+        if (!accepted) await expect(decisions.answer(original.id, input, meta)).rejects.toThrow("exceeds 4000");
+        fs.writeFileSync(statePath, before);
+        const result = JSON.parse(runStore(["mesh", statePath, "decision-answer", original.id, "bob", text, "1000", ...(options ? ["approve"] : [])]));
+        if (accepted) {
+          expect(result.ok).toBe(true);
+          expect(JSON.parse(runStore(["mesh", statePath, "decision-get", original.id, "1000"]))).toEqual(expected);
+          expect(await decisions.get(original.id)).toEqual(expected);
+        } else {
+          expect(result.plan).toBe("InvalidAnswer");
+          expect(fs.readFileSync(statePath, "utf8")).toBe(before);
+        }
+      }
+    }
+  });
+
+  it("preserves explicitly empty CLI option and text answers exactly like DecisionStore.answer", async () => {
+    for (const options of [false, true]) {
+      const dir = tempDir();
+      const statePath = path.join(dir, "state.json");
+      const decisions = new DecisionStore(new MeshStore(dir, 65_536, 100), { id: "root", name: "Root", kind: "agent" }, () => 1000);
+      const original = await decisions.raise({ title: "Empty text", ...(options ? { options: [{ id: "approve", label: "Approve" }] } : {}) });
+      const before = fs.readFileSync(statePath, "utf8");
+      const expected = await decisions.answer(original.id, { ...(options ? { optionId: "approve" } : {}), text: "" }, { answeredBy: "bob", via: "blood-store" });
+      fs.writeFileSync(statePath, before);
+      expect(JSON.parse(runStore(["mesh", statePath, "decision-answer", original.id, "bob", "", "1000", ...(options ? ["approve"] : [])])).ok).toBe(true);
+      const got = JSON.parse(runStore(["mesh", statePath, "decision-get", original.id, "1000"]));
+      expect(got.answer).toHaveProperty("text", "");
+      expect(got).toEqual(expected);
+      expect(await decisions.get(original.id)).toEqual(expected);
+    }
+  });
+
   it("enforces DecisionCas raise, single-winner answer, conflict rejection, and lazy expiry", () => {
     const dir = tempDir("pf-blood-decisions-");
     const statePath = path.join(dir, "state.json");
 
     const raise1 = JSON.parse(
-      runStore(["mesh", statePath, "decision-raise", "d1", "Ship?", "lead", "1000", "5000"]),
+      runStore(["mesh", statePath, "decision-raise", "dec_blood0001", "Ship?", "lead", "1000", "5000"]),
     );
     expect(raise1).toEqual({ ok: true, plan: "PutNext", version: 1, highWater: 1 });
 
     const ans1 = JSON.parse(
-      runStore(["mesh", statePath, "decision-answer", "d1", "reviewer", "yes", "2000"]),
+      runStore(["mesh", statePath, "decision-answer", "dec_blood0001", "reviewer", "yes", "2000"]),
     );
     expect(ans1).toEqual({ ok: true, plan: "PutNext", version: 2, highWater: 2 });
 
     const ans2 = JSON.parse(
-      runStore(["mesh", statePath, "decision-answer", "d1", "other", "no", "2500"]),
+      runStore(["mesh", statePath, "decision-answer", "dec_blood0001", "other", "no", "2500"]),
     );
     expect(ans2.ok).toBe(false);
     expect(ans2.plan).toBe("Conflict");
 
-    const dec1 = JSON.parse(runStore(["mesh", statePath, "decision-get", "d1", "2500"]));
+    const dec1 = JSON.parse(runStore(["mesh", statePath, "decision-get", "dec_blood0001", "2500"]));
     expect(dec1.status).toBe("answered");
     expect(dec1.deadline).toBe(5000);
     expect(dec1).not.toHaveProperty("expiresAt");
@@ -500,15 +588,15 @@ describe("blood/fabric_store live differential and bidirectional store interop",
     expect(dec1).not.toHaveProperty("answeredBy");
 
     const raise2 = JSON.parse(
-      runStore(["mesh", statePath, "decision-raise", "d2", "Timeout?", "lead", "1000", "3000"]),
+      runStore(["mesh", statePath, "decision-raise", "dec_blood0002", "Timeout?", "lead", "1000", "3000"]),
     );
     expect(raise2.ok).toBe(true);
 
-    const dec2AtExpiry = JSON.parse(runStore(["mesh", statePath, "decision-get", "d2", "3000"]));
+    const dec2AtExpiry = JSON.parse(runStore(["mesh", statePath, "decision-get", "dec_blood0002", "3000"]));
     expect(dec2AtExpiry.status).toBe("expired");
 
     const lateAns = JSON.parse(
-      runStore(["mesh", statePath, "decision-answer", "d2", "reviewer", "late", "3001"]),
+      runStore(["mesh", statePath, "decision-answer", "dec_blood0002", "reviewer", "late", "3001"]),
     );
     expect(lateAns.ok).toBe(false);
     expect(lateAns.plan).toBe("Expired");

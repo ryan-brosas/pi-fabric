@@ -1016,6 +1016,27 @@ priv fn apply_decision_deadline(initial_root: std.json.Value, now_ms: u64) -> (s
     (root, true)
 }
 
+pub const MAX_DECISION_TEXT_CHARS: u64 = 4000u64
+pub const MAX_DECISION_TITLE_CHARS: u64 = 200u64
+
+// TypeScript strings count UTF-16 code units, not UTF-8 bytes or scalars.
+priv fn utf16_len(s: str) -> u64 {
+    let total = 0u64
+    for c in s.chars() { total = total + (if c > 0xFFFFu32 { 2u64 } else { 1u64 }) }
+    total
+}
+
+priv fn valid_decision_id(id: str) -> bool {
+    if !id.starts_with("dec_") { return false }
+    let suffix_len = id.len() - 4u64
+    if suffix_len < 8u64 || suffix_len > 64u64 { return false }
+    for i in 4u64..id.len() {
+        let b = id.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8) { return false }
+    }
+    true
+}
+
 pub struct RaiseDecisionInput {
     pub state_path: str,
     pub id: str,
@@ -1028,13 +1049,15 @@ pub struct AnswerDecisionInput {
     pub state_path: str,
     pub id: str,
     pub answered_by: str,
-    pub text: str,
+    pub text: Option<str>,
     pub now_ms: u64,
     pub option_id: Option<str>,
 }
 
 pub fn raise_decision(req: RaiseDecisionInput)
     -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !valid_decision_id(req.id) { return rejected("InvalidId") }
+    if req.title.trim().is_empty() || utf16_len(req.title) > MAX_DECISION_TITLE_CHARS { return rejected("InvalidTitle") }
     let root = json_object_set(json_object(), "id", json_text(req.id))
     root = json_object_set(root, "kind", json_text("question"))
     root = json_object_set(root, "title", json_text(req.title))
@@ -1067,6 +1090,7 @@ priv fn expire_decision(state_path: str, id: str, initial_record: DecisionRecord
 
 pub fn get_decision(state_path: str, id: str, now_ms: u64)
     -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !valid_decision_id(id) { fail std.Malformed { at: 0u64 } }
     for _attempt in 0..8u64 {
         let .Some(record) = load_decision_record(state_path, id)? else { return .None }
         let (current, ok) = expire_decision(state_path, id, record, now_ms)?
@@ -1098,17 +1122,20 @@ priv fn validate_decision_option(root: std.json.Value, option_id: Option<str>) -
 
 pub fn answer_decision(req: AnswerDecisionInput)
     -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !valid_decision_id(req.id) { return rejected("InvalidId") }
+    if req.text is .Some(t) { if utf16_len(t) > MAX_DECISION_TEXT_CHARS { return rejected("InvalidAnswer") } }
     let .Some(record) = load_decision_record(req.state_path, req.id)? else { return rejected("NotFound") }
     let (current, ok) = expire_decision(req.state_path, req.id, record, req.now_ms)?
     let status = json_str(current.decision, "status", "")
     if status != "open" { return rejected(if status == "expired" { "Expired" } else { "Conflict" }) }
     if !ok { return rejected("Conflict") }
     if !validate_decision_option(current.decision, req.option_id) { return rejected("InvalidAnswer") }
+    if current.decision.get_view("options").is_none() && req.text.is_none() { return rejected("InvalidAnswer") }
     let answer = decision_answer(req.answered_by, "blood-store", req.now_ms)
     if req.option_id is .Some(oid) {
         answer = json_object_set(answer, "optionId", json_text(oid))
-        if !req.text.is_empty() { answer = json_object_set(answer, "text", json_text(req.text)) }
-    } else { answer = json_object_set(answer, "text", json_text(req.text)) }
+    }
+    if req.text is .Some(t) { answer = json_object_set(answer, "text", json_text(t)) }
     current.decision = json_object_set(current.decision, "status", json_text("answered"))
     current.decision = json_object_set(current.decision, "answer", answer)
     persist_decision(req.state_path, req.id, current, req.answered_by, req.now_ms)?
@@ -1116,6 +1143,7 @@ pub fn answer_decision(req: AnswerDecisionInput)
 
 pub fn cancel_decision(state_path: str, id: str, now_ms: u64)
     -> CasOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !valid_decision_id(id) { return rejected("InvalidId") }
     let .Some(record) = load_decision_record(state_path, id)? else { return rejected("NotFound") }
     let (current, ok) = expire_decision(state_path, id, record, now_ms)?
     let status = json_str(current.decision, "status", "")

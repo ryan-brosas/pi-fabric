@@ -150,7 +150,7 @@ priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
         let answered_by = args[4].clone()
         let text = args[5].clone()
         let now = std.num.parse_u64(args[6])?
-        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: text, now_ms: now, option_id: if args.len() > 7u64 { .Some(args[7].clone()) } else { .None } })?
+        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: .Some(text), now_ms: now, option_id: if args.len() > 7u64 { .Some(args[7].clone()) } else { .None } })?
         emit(outcome_json(outcome))?
         return 0u8
     }
