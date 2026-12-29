@@ -57,9 +57,12 @@ pub fn fc_entropy_safe_key(src: [u8]) -> u8 { if entropy_safe_key(src) { 1 } els
 @export("fc_recall_tokenize_ascii")
 pub fn fc_recall_tokenize_ascii(src: [u8], mut dst: [u8]) -> i64 { recall_tokenize_ascii(src, mut dst) }
 
+@export("fc_recall_tokenize_batch_ascii")
+pub fn fc_recall_tokenize_batch_ascii(src: [u8], mut dst: [u8]) -> i64 { recall_tokenize_batch_ascii(src, mut dst) }
+
 @export("fc_recall_bm25_term_score")
-pub fn fc_recall_bm25_term_score(tf: u64, doc_len: u64, avg_x1000: u64, df: u64, docs: u64) -> f64 {
-    recall_bm25_term_score(tf, doc_len, avg_x1000, df, docs)
+pub fn fc_recall_bm25_term_score(tf: u64, doc_len: u64, avg_doc_len: f64, df: u64, docs: u64) -> f64 {
+    recall_bm25_term_score(tf, doc_len, avg_doc_len, df, docs)
 }
 
 test "ABI version and pure policy wrappers" {
@@ -80,6 +83,10 @@ test "ABI buffer and body wrappers" {
     assert fc_entropy_normalize_form(src, mut dst) == 3
     assert fc_entropy_safe_key(src) == 1
     assert fc_recall_tokenize_ascii(src, mut dst) == 4
+    let docs: Vec<u8> = b"AB-c\x01d"
+    let batch_dst: Vec<u8> = Vec.filled(16, 0)
+    assert fc_recall_tokenize_batch_ascii(docs, mut batch_dst) == 6
+    assert batch_dst[0] == 'a' && batch_dst[2] == 0 && batch_dst[3] == 'c' && batch_dst[4] == 1 && batch_dst[5] == 'd'
     let h: u64 = 0
     let t: u64 = 0
     let o: u64 = 0
@@ -89,5 +96,5 @@ test "ABI buffer and body wrappers" {
     assert fc_fit_body_utf16(units, 5, mut h, mut t, mut o) == 1
     assert fc_safe_slice_end_utf16(units, 2) == 1
     assert fc_safe_slice_start_utf16(units, 2) == 3
-    assert fc_recall_bm25_term_score(1, 1, 1000, 1, 1) > 0.28
+    assert fc_recall_bm25_term_score(1, 1, 1.0, 1, 1) > 0.28
 }

@@ -193,6 +193,32 @@ describe.each(variants)("Blood WASM optimization %s", (opt) => {
     expect(wasm.entropyNormalizeForm("TEST_42")).toBe("test42");
   }, 30_000);
 
+  it("matches tokenizeLexical for ASCII batches and falls back for non-ASCII", async () => {
+    const wasm = await core();
+    expect(wasm.bloodRecallTokenizeBatchAscii([])).toEqual([]);
+    expect(wasm.tokenizeBatchAscii([])).toEqual([]);
+    const alphabet = "abcXYZ012_ -.!\t\n";
+    const fixtures = [
+      [""], ["", ""], ["a"], ["", "a"], ["a", ""], ["", "", "b c", ""],
+      ["Hello, WORLD_42!!", "ok? a-b", ""],
+      Array.from({ length: 300 }, (_, index) => index % 11 === 0 ? "" : sample(alphabet, random(160))),
+    ];
+    for (const docs of fixtures) {
+      const expected = docs.map(tokenizeLexical);
+      expect(wasm.bloodRecallTokenizeBatchAscii(docs)).toEqual(expected);
+      expect(wasm.tokenizeBatchAscii(docs)).toEqual(expected);
+    }
+    for (let batch = 0; batch < 80; batch++) {
+      const count = 1 + random(32);
+      const docs = Array.from({ length: count }, () => random(7) === 0 ? "" : sample(alphabet, random(120)));
+      expect(wasm.bloodRecallTokenizeBatchAscii(docs)).toEqual(docs.map(tokenizeLexical));
+    }
+    for (const docs of [["café"], ["ok", "ＡＢＣ"], ["abc", "😀"], ["x\ud800y"], ["İstanbul"], ["", "plain", "é"]]) {
+      expect(wasm.bloodRecallTokenizeBatchAscii(docs)).toBeUndefined();
+      expect(wasm.tokenizeBatchAscii(docs)).toBeUndefined();
+    }
+  });
+
   it("enforces raw ABI status codes and publishes a trap record", async () => {
     const module = await WebAssembly.compile(readFileSync(binaries.get(opt)!));
     expect(WebAssembly.Module.imports(module)).toEqual([]);
@@ -205,6 +231,7 @@ describe.each(variants)("Blood WASM optimization %s", (opt) => {
       blood_free: (ptr: number, size: number) => void;
       fc_entropy_normalize_form: (src: number, len: number, dst: number, cap: number) => number;
       fc_recall_tokenize_ascii: (src: number, len: number, dst: number, cap: number) => bigint;
+      fc_recall_tokenize_batch_ascii: (src: number, len: number, dst: number, cap: number) => bigint;
       fc_fit_body_plan: (length: bigint, budget: bigint, h: number, t: number, o: number) => number;
     };
     e.__wasm_call_ctors();
@@ -219,6 +246,12 @@ describe.each(variants)("Blood WASM optimization %s", (opt) => {
     expect(memory[ptr + 16]).toBe(77);
     expect(e.fc_entropy_normalize_form(ptr, 3, ptr + 16, 1)).toBe(-1);
     expect(e.fc_entropy_normalize_form(ptr, 2, ptr + 16, 1)).toBe(-2);
+    memory.set([65, 1, 255], ptr);
+    expect(e.fc_recall_tokenize_batch_ascii(ptr, 3, ptr + 16, 1)).toBe(-1n);
+    expect(memory[ptr + 16]).toBe(77);
+    memory.set([65, 1, 66], ptr);
+    expect(e.fc_recall_tokenize_batch_ascii(ptr, 3, ptr + 16, 1)).toBe(-2n);
+    expect(memory[ptr + 16]).toBe(77);
     e.blood_free(ptr, 64);
     const trap = e.__blood_last_trap_ptr() >>> 0;
     expect(new DataView(e.memory.buffer).getUint32(trap, true)).toBe(0);
@@ -227,15 +260,25 @@ describe.each(variants)("Blood WASM optimization %s", (opt) => {
     expect(new DataView(memory.buffer).getUint32(trap, true)).not.toBe(0);
   });
 
-  it("computes BM25 with bounded f64 error (Blood ln is not bit-identical to JS)", async () => {
+  it("computes BM25 with exact fractional averages and bounded f64 error", async () => {
     const wasm = await core();
     for (let docs = 1; docs <= 80; docs++) for (let df = 1; df <= docs; df += 7) for (const tf of [1, 2, 7]) {
       const docLength = 1 + (docs % 17), average = 1 + (docs % 13) / 4;
       const expected = Math.log((docs - df + 0.5) / (df + 0.5) + 1) * ((tf * (1.2 + 1)) / (tf + 1.2 * (1 - 0.75 + 0.75 * (docLength / average))));
-      const actual = wasm.bm25TermScore(BigInt(tf), BigInt(docLength), BigInt(average * 1000), BigInt(df), BigInt(docs));
+      const actual = wasm.bm25TermScore(BigInt(tf), BigInt(docLength), average, BigInt(df), BigInt(docs));
       expect(Math.abs(actual - expected)).toBeLessThanOrEqual(2e-15 * Math.max(1, Math.abs(expected)));
     }
-    expect(wasm.bm25TermScore(0n, 1n, 1000n, 1n, 1n)).toBe(0);
+    for (const average of [4 / 3, 17 / 7, 0.5, 1 / 3, 2.25]) {
+      for (const [tf, docLength, df, docs] of [[1, 1, 1, 1], [2, 5, 3, 10], [7, 3, 1, 2], [4, 17, 5, 9]] as const) {
+        const expected = Math.log((docs - df + 0.5) / (df + 0.5) + 1) * ((tf * (1.2 + 1)) / (tf + 1.2 * (1 - 0.75 + 0.75 * (docLength / average))));
+        const actual = wasm.bm25TermScore(BigInt(tf), BigInt(docLength), average, BigInt(df), BigInt(docs));
+        const alias = wasm.bloodRecallBm25TermScore(BigInt(tf), BigInt(docLength), average, BigInt(df), BigInt(docs));
+        expect(actual).toBe(alias);
+        expect(Math.abs(actual - expected)).toBeLessThanOrEqual(1e-14);
+      }
+    }
+    expect(wasm.bm25TermScore(0n, 1n, 1, 1n, 1n)).toBe(0);
+    expect(wasm.bm25TermScore(1n, 1n, 0, 1n, 1n)).toBe(0);
   });
 });
 
@@ -255,5 +298,14 @@ it("builds and loads lazily and reports a concise benchmark", async () => {
   const tokTs = measure(2000, () => tokenizeLexical(ascii));
   const formWasm = measure(10000, () => wasm.entropyNormalizeForm(form));
   const formTs = measure(10000, () => refForm(form));
-  console.log(`Blood WASM vs TS: tokenize 2,000x ${tokWasm.toFixed(2)}ms vs ${tokTs.toFixed(2)}ms; normalize 10,000x ${formWasm.toFixed(2)}ms vs ${formTs.toFixed(2)}ms; WASM ${readFileSync(defaultWasm).length} bytes`);
+  const docs = Array.from({ length: 2000 }, (_, i) => `Doc_${i}: Alpha_beta, file-path 1234! delta epsilon ABC_DEF and more.`);
+  for (let i = 0; i < 5; i++) {
+    wasm.bloodRecallTokenizeBatchAscii(docs);
+    for (const doc of docs) { wasm.tokenizeLexical(doc); tokenizeLexical(doc); }
+  }
+  const rounds = 5;
+  const perCallWasm = measure(rounds, () => { for (const doc of docs) wasm.tokenizeLexical(doc); }) / rounds;
+  const batchWasm = measure(rounds, () => wasm.bloodRecallTokenizeBatchAscii(docs)) / rounds;
+  const batchTs = measure(rounds, () => { for (const doc of docs) tokenizeLexical(doc); }) / rounds;
+  console.log(`Blood WASM vs TS: tokenize 2,000x ${tokWasm.toFixed(2)}ms vs ${tokTs.toFixed(2)}ms; normalize 10,000x ${formWasm.toFixed(2)}ms vs ${formTs.toFixed(2)}ms; batch tokenize 2,000 docs per-call WASM ${perCallWasm.toFixed(2)}ms vs batch WASM ${batchWasm.toFixed(2)}ms vs TS ${batchTs.toFixed(2)}ms; WASM ${readFileSync(defaultWasm).length} bytes`);
 }, 30_000);

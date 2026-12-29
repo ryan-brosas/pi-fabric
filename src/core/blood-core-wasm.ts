@@ -183,8 +183,27 @@ class Core {
     const terms = [...new Set(this.tokenizeLexical(query))];
     return mode === "phrase" ? { kind: "phrase", phrase: query.trim().normalize("NFKC").toLowerCase(), terms } : { kind: "terms", terms, match };
   }
-  bm25TermScore(tf: bigint, docLen: bigint, averageX1000: bigint, df: bigint, count: bigint): number {
-    return this.call<number>("fc_recall_bm25_term_score", u64(tf), u64(docLen), u64(averageX1000), u64(df), u64(count));
+  tokenizeBatchAscii(docs: readonly string[]): string[][] | undefined {
+    if (docs.length === 0) return [];
+    const bytes = this.encoder.encode(docs.join("\x01"));
+    return this.scratch([bytes.length, bytes.length], ([src, dst]) => {
+      new Uint8Array(this.e.memory.buffer).set(bytes, src!);
+      const result = this.call<bigint>("fc_recall_tokenize_batch_ascii", src!, bytes.length, dst!, bytes.length);
+      if (result === -1n) return undefined;
+      if (result < 0n) throw new Error(`Blood batch tokenizer failed: ${result}`);
+      if (result === 0n) return [[]];
+      const text = this.decoder.decode(new Uint8Array(this.e.memory.buffer, dst!, Number(result)));
+      return text.split("\x01").map((doc) => (doc.length === 0 ? [] : doc.split("\0")));
+    });
+  }
+  bloodRecallTokenizeBatchAscii(docs: readonly string[]): string[][] | undefined {
+    return this.tokenizeBatchAscii(docs);
+  }
+  bm25TermScore(tf: bigint, docLen: bigint, avgDocLen: number, df: bigint, count: bigint): number {
+    return this.call<number>("fc_recall_bm25_term_score", u64(tf), u64(docLen), avgDocLen, u64(df), u64(count));
+  }
+  bloodRecallBm25TermScore(tf: bigint, docLen: bigint, avgDocLen: number, df: bigint, count: bigint): number {
+    return this.bm25TermScore(tf, docLen, avgDocLen, df, count);
   }
 }
 
