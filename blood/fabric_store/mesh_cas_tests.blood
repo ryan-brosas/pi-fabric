@@ -814,7 +814,9 @@ test "mesh namespaces and boot identities never use foreign PID liveness" {
         old_boot.boot_id = .Some("previous-boot")
         let boot_owner = identity_owner(999999i64, 0i64, old_boot)
         assert !short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 1i64, 30_000i64)
-        assert short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 30_001i64, 30_000i64)
+        assert !short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), 30_001i64, 30_000i64)
+        assert !short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), SHORT_LOCK_MAX_HOLD_MS, 30_000i64)
+        assert short_lock_reapable(.Some(boot_owner.clone()), .Some(0i64), SHORT_LOCK_MAX_HOLD_MS + 1i64, 30_000i64)
         std.sys.Fs.remove("/proc/self/stat")?
         assert short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 30_001i64, 30_000i64)
         assert short_lock_reapable(.Some("other\n999999\n0\n"), .Some(0i64), 600_001i64, 30_000i64)

@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   encodeOwnerIdentityLine,
   formatShortLockOwner,
+  lockOwnerLiveness,
   lockOwnerProvablyDead,
   releaseShortLock,
   tryAcquireShortLock,
@@ -533,13 +534,26 @@ describe.skipIf(!requireBlood && !explicitBin && !canRun)("blood/fabric_store li
       });
     }
 
+    if (local.bootId !== undefined) {
+      cases.push({
+        name: "different-boot",
+        identityLine: JSON.stringify({
+          ...local, bootId: local.bootId === "previous-boot" ? "earlier-boot" : "previous-boot",
+        }),
+      });
+    }
+
     for (const { name, identityLine } of cases) {
+      const createdAt = Date.now() - 60_000;
+      expect(lockOwnerLiveness(deadPid, createdAt, identityLine), name).toBe("alive");
       expect(lockOwnerProvablyDead(deadPid, identityLine), name).toBe(false);
       const root = tempDir("pf-blood-parity-lock-");
       const lockPath = path.join(root, ".lock");
       const statePath = path.join(root, "state.json");
-      const owner = `crashed-ts\n${deadPid}\n${Date.now()}\n${identityLine}\n`;
+      const owner = `crashed-ts\n${deadPid}\n${createdAt}\n${identityLine}\n`;
       expect(tryAcquireShortLock(lockPath, owner)).toBe(true);
+      const staleDate = new Date(createdAt);
+      fs.utimesSync(lockPath, staleDate, staleDate);
       const child = spawn(
         storeBin,
         ["mesh", statePath, "put", "parity", "any", "1", "blood-actor", "1700000000000"],

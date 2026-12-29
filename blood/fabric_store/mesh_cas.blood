@@ -621,14 +621,9 @@ priv fn short_lock_reapable(owner_text: Option<str>, lock_modified_ms: Option<i6
     }
     let ceiling = std.num.max(SHORT_LOCK_MAX_HOLD_MS, stale_ms)
     if age > ceiling { return true }
-    if owner.identity is .Some(identity) {
+    if owner.identity is .Some(_) {
         if same { return proc_liveness(pid, owner.identity) is .Dead }
-        if self_identity is .Some(local) {
-            if identity.hostname == local.hostname && identity.boot_id.is_some() && local.boot_id.is_some() && identity.boot_id != local.boot_id {
-                return true
-            }
-        }
-        // Remote namespaces/hosts cannot be signalled: creation is the heartbeat.
+        // Another namespace, host, or boot cannot be signalled: creation is the heartbeat until ceiling.
         return false
     }
     proc_liveness(pid, .None) is .Dead
