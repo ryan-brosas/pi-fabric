@@ -1,0 +1,202 @@
+namespace native_proxy.exec_worker
+
+pub const MSG_EXEC: u8 = 1
+pub const MSG_CANCEL: u8 = 2
+pub const FLAG_SHELL_SUBSET: u8 = 1
+pub const TAG_PID: u8 = 1
+pub const TAG_DATA: u8 = 2
+pub const TAG_EXIT: u8 = 3
+pub const OUTCOME_NORMAL: u8 = 0
+pub const OUTCOME_TIMED_OUT: u8 = 1
+pub const OUTCOME_CANCELLED: u8 = 2
+pub const OUTCOME_FALLBACK: u8 = 3
+pub const STREAM_CHUNK: u64 = 32768
+
+pub struct EnvSet {
+    pub name: str
+    pub value: str
+}
+
+pub struct ExecRequest {
+    pub job_id: u32
+    pub flags: u8
+    pub timeout_ms: u32
+    pub max_output_bytes: u32
+    pub cwd: str
+    pub argv: Vec<str>
+    pub env_set: Vec<EnvSet>
+    pub env_unset: Vec<str>
+}
+
+priv fn read_u16(data: [u8], mut off: u64) -> Option<u16> {
+    if off > data.len() || data.len() - off < 2 { return .None }
+    let value = data[off].to_u16() | (data[off + 1].to_u16() << 8)
+    off += 2
+    .Some(value)
+}
+
+priv fn read_u32(data: [u8], mut off: u64) -> Option<u32> {
+    if off > data.len() || data.len() - off < 4 { return .None }
+    let value = data[off].to_u32() | (data[off + 1].to_u32() << 8) |
+        (data[off + 2].to_u32() << 16) | (data[off + 3].to_u32() << 24)
+    off += 4
+    .Some(value)
+}
+
+priv fn read_len_str(data: [u8], mut off: u64) -> Option<str> {
+    let .Some(n) = read_u16(data, mut off) else { return .None }
+    let len = n.to_u64()
+    if off > data.len() || len > data.len() - off { return .None }
+    let part = data[off..off + len]
+    for c in part { if c == 0 { return .None } }
+    let .Ok(value) = try std.text.from_utf8_slice(part) else { return .None }
+    off += len
+    .Some(move value)
+}
+
+/// Decode an EXEC body. The outer frame must be checked before allocation.
+pub fn parse_request(data: [u8]) -> Option<ExecRequest> {
+    if !native_proxy.exec_limits.payload(data.len()) { return .None }
+    let off: u64 = 0
+    let .Some(job_id) = read_u32(data, mut off) else { return .None }
+    if off >= data.len() { return .None }
+    let flags = data[off]
+    off += 1
+    let .Some(timeout_ms) = read_u32(data, mut off) else { return .None }
+    let .Some(max_output_bytes) = read_u32(data, mut off) else { return .None }
+    let .Some(cwd) = read_len_str(data, mut off) else { return .None }
+    if cwd.is_empty() { return .None }
+    let .Some(arg_count) = read_u16(data, mut off) else { return .None }
+    if !native_proxy.exec_limits.argv(arg_count.to_u64()) { return .None }
+    let argv: Vec<str> = []
+    for i in 0..arg_count.to_u64() {
+        let .Some(arg) = read_len_str(data, mut off) else { return .None }
+        if i == 0 && arg.is_empty() { return .None }
+        argv.push(move arg)
+    }
+    let .Some(set_count) = read_u16(data, mut off) else { return .None }
+    if !native_proxy.exec_limits.env(set_count.to_u64()) { return .None }
+    let env_set: Vec<EnvSet> = []
+    for _ in 0..set_count.to_u64() {
+        let .Some(entry) = read_len_str(data, mut off) else { return .None }
+        let eq = entry.find("=") ?? entry.len()
+        if eq == 0 || eq == entry.len() { return .None }
+        let name = entry[0..eq].clone()
+        let value = entry[eq + 1..].clone()
+        env_set.push(EnvSet { name: move name, value: move value })
+    }
+    let .Some(unset_count) = read_u16(data, mut off) else { return .None }
+    if !native_proxy.exec_limits.env(unset_count.to_u64()) { return .None }
+    let env_unset: Vec<str> = []
+    for _ in 0..unset_count.to_u64() {
+        let .Some(key) = read_len_str(data, mut off) else { return .None }
+        if key.is_empty() { return .None }
+        env_unset.push(move key)
+    }
+    if off != data.len() { return .None }
+    .Some(ExecRequest { job_id, flags, timeout_ms, max_output_bytes, cwd: move cwd, argv: move argv, env_set: move env_set, env_unset: move env_unset })
+}
+
+/// Complete atomic reply frame, to be serialized with the worker's output lock.
+pub fn pid_frame(job_id: u32, pid: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TAG_PID)
+    out.push_u32_le(job_id)
+    out.push_u32_le(pid)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn data_frame(job_id: u32, data: [u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > STREAM_CHUNK { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TAG_DATA)
+    out.push_u32_le(job_id)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn exit_frame(job_id: u32, exit_code: i32, outcome: u8, dropped: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TAG_EXIT)
+    out.push_u32_le(job_id)
+    out.push_u32_le(exit_code.to_u32())
+    out.push_byte(outcome)
+    out.push_u32_le(dropped)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Output accounting is per job; zero max means unlimited.
+pub struct OutputBudget {
+    pub max_bytes: u64
+    pub sent: u64
+    pub dropped: u32
+}
+
+pub fn OutputBudget.take(mut b: OutputBudget, size: u64) -> u64 {
+    if b.max_bytes == 0 { return size }
+    let remaining = if b.sent < b.max_bytes { b.max_bytes - b.sent } else { 0 }
+    let allowed = std.num.min(size, remaining)
+    b.sent += allowed
+    let dropped = size - allowed
+    let space = (std.u32.MAX - b.dropped).to_u64()
+    b.dropped += std.num.min(space, dropped).to_u32()
+    allowed
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn fixture(argc: u16, sets: u16, unsets: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(42)
+    out.push_byte(0)
+    out.push_u32_le(500)
+    out.push_u32_le(1024)
+    put_string(mut out, "/")
+    out.push_u16_le(argc)
+    for _ in 0..argc.to_u64() { put_string(mut out, "echo") }
+    out.push_u16_le(sets)
+    for _ in 0..sets.to_u64() { put_string(mut out, "KEY=") }
+    out.push_u16_le(unsets)
+    for _ in 0..unsets.to_u64() { put_string(mut out, "OLD") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "request counts match PFX2 limits independently" {
+    let .Some(request) = parse_request(fixture(1, 0, 0)) else { assert false; return }
+    assert request.job_id == 42 && request.timeout_ms == 500 && request.max_output_bytes == 1024
+    assert request.cwd == "/" && request.argv[0] == "echo"
+    assert parse_request(fixture(256, 64, 64)).is_some()
+    assert parse_request(fixture(0, 0, 0)).is_none()
+    assert parse_request(fixture(257, 0, 0)).is_none()
+    assert parse_request(fixture(1, 65, 0)).is_none()
+    assert parse_request(fixture(1, 0, 65)).is_none()
+}
+
+test "request parser rejects trailing and malformed data" {
+    let data = fixture(1, 0, 0)
+    data.push(0)
+    assert parse_request(data).is_none()
+    assert parse_request(b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\xff\x00").is_none()
+}
+
+test "reply frames and output cap are exact" {
+    let pid = pid_frame(0x01020304, 0x11223344)
+    let expected_pid: Vec<u8> = b"\x01\x04\x03\x02\x01\x44\x33\x22\x11"
+    assert pid.len() == expected_pid.len()
+    for i in 0..pid.len() { assert pid[i] == expected_pid[i] }
+    let exit = exit_frame(1, -1, OUTCOME_FALLBACK, 0)
+    assert exit.len() == 14 && exit[0] == 3 && exit[5] == 255 && exit[8] == 255 && exit[9] == 3
+    assert data_frame(1, b"").is_none()
+    let .Some(frame) = data_frame(1, b"xy") else { assert false; return }
+    assert frame.len() == 11 && frame[5] == 2 && frame[9] == 'x'
+    let budget = OutputBudget { max_bytes: 4, sent: 0, dropped: 0 }
+    assert budget.take(3) == 3
+    assert budget.take(5) == 1 && budget.dropped == 4
+    assert budget.take(std.u32.MAX.to_u64()) == 0 && budget.dropped == std.u32.MAX
+    let unlimited = OutputBudget { max_bytes: 0, sent: 0, dropped: 0 }
+    assert unlimited.take(500) == 500 && unlimited.dropped == 0
+}

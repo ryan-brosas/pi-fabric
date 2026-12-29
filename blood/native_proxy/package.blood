@@ -1,0 +1,5 @@
+Package {
+    name: "native_proxy"
+    entry: "native_proxy.main"
+    ffi: Ffi {}
+}
