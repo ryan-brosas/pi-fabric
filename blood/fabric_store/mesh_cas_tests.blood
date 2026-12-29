@@ -24,6 +24,8 @@ test "mesh put get reload and json structure" {
         assert entry.updated_by_id == "blood"
         assert entry.updated_by_name == "blood"
         assert entry.updated_by_kind == "agent"
+        assert entry.updated_by_session_id.is_none()
+        assert !entry_json(entry).contains("sessionId")
 
         let text = std.sys.Fs.read_text(path)?
         assert text.contains("\"format\":1")
@@ -230,4 +232,282 @@ test "concurrent decision raise answer cancel linearizable at most one terminal 
         decision_call(3u16, 4u64, 9u64, 2u64, 2u64, 1u64, true),
     ]
     verify.spec<DecisionModel, DecisionModelState, DecisionModelCall>(DecisionModel {}).try_linearizable(bad_cancel, .{}).assert_violated()
+}
+
+
+test "mesh directory lock contention times out without touching another owner then releases cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path: str = "/state.json"
+        let owner: str = "another-owner\n123\n0\n"
+        std.sys.Fs.create_dir_mode("/.lock", 448u32)?
+        std.sys.Fs.write("/.lock/owner", std.bytes.of_str(owner))?
+        let timed_out = try {
+            let _ = put(path, "k", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path: lock_path } => lock_path == "/.lock",
+            _ => ?,
+        }
+        assert timed_out
+        assert std.sys.Fs.exists("/.lock")?
+        assert std.sys.Fs.read_text("/.lock/owner")? == owner
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.list("/.lock")?.len() == 1u64
+        std.sys.Fs.remove("/.lock/owner")?
+        std.sys.Fs.remove("/.lock")?
+        let result = put(path, "k", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+        assert result.ok
+        assert !std.sys.Fs.exists("/.lock")?
+        assert std.sys.Fs.list("/")?.len() == 1u64
+    }
+}
+
+priv fn assert_corrupt_snapshot(raw: str) needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path: str = "/corrupt.json"
+    std.sys.Fs.write(path, std.bytes.of_str(raw))?
+    let refused = try {
+        let _ = put(path, "new", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+        false
+    } catch {
+        std.Malformed { at } => at == 0u64,
+        _ => ?,
+    }
+    assert refused
+    let delete_refused = try {
+        let _ = delete(path, "a", true, 0u64, 2u64)?
+        false
+    } catch {
+        std.Malformed { at } => at == 0u64,
+        _ => ?,
+    }
+    assert delete_refused
+    let get_refused = try {
+        let _ = get(path, "a")?
+        false
+    } catch {
+        std.Malformed { at } => at == 0u64,
+        _ => ?,
+    }
+    assert get_refused
+    assert std.sys.Fs.read_text(path)? == raw
+    assert !std.sys.Fs.exists("/.lock")?
+}
+
+test "mesh strict snapshot validation refuses corrupt clocks and inconsistent entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert_corrupt_snapshot("{\"format\":1,\"revisionFormat\":2,\"entries\":{},\"versions\":{},\"tombstoneOrder\":[]}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{},\"versions\":{\"a\":5},\"highWater\":3}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":1,\"version\":2,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":3},\"highWater\":3}")?
+        let legacy: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":5}}"
+        std.sys.Fs.write("/legacy.json", std.bytes.of_str(legacy))?
+        let seeded = load_state("/legacy.json")?
+        assert seeded.high_water == 5u64
+        let result = put("/legacy.json", "new", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+        assert result.ok
+        assert result.version == 6u64
+        assert result.high_water == 6u64
+    }
+}
+
+test "mesh preserves untouched identity sessionId across unrelated put delete and CLI encoding" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let raw: str = "{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"value\":{\"v\":1},\"version\":1,\"updatedAt\":7,\"updatedBy\":{\"id\":\"alice\",\"name\":\"Alice\",\"kind\":\"agent\",\"sessionId\":\"session-42\"}}}}"
+        let path: str = "/sessions.json"
+        std.sys.Fs.write(path, std.bytes.of_str(raw))?
+        let p = put(path, "b", true, 0u64, "2", "b", "Bob", 8u64, 2u64)?
+        assert p.ok
+        let .Some(after_put) = get(path, "a")? else { assert false; return }
+        assert after_put.updated_by_session_id == .Some("session-42")
+        assert std.sys.Fs.read_text(path)?.contains("\"sessionId\":\"session-42\"")
+        let d = delete(path, "b", false, p.version, 2u64)?
+        assert d.ok
+        let .Some(after_delete) = get(path, "a")? else { assert false; return }
+        assert after_delete.updated_by_session_id == .Some("session-42")
+        assert after_delete.updated_by_id == "alice"
+        assert after_delete.updated_at == 7u64
+        assert entry_json(after_delete).contains("\"sessionId\":\"session-42\"")
+        assert std.sys.Fs.read_text(path)?.contains("\"sessionId\":\"session-42\"")
+    }
+}
+
+priv fn assert_tombstone_cap(state: MeshState, cap: u64, high_water: u64) {
+    assert state.tombstone_order.len() <= cap
+    assert state.high_water == high_water
+    let absent = 0u64
+    let seen = Set.new<str>()
+    for k in state.tombstone_order {
+        assert !state.entries.contains(k)
+        assert state.versions.contains(k)
+        assert !seen.contains(k)
+        seen.insert(k.clone())
+    }
+    for pair in state.versions.entries() {
+        if !state.entries.contains(pair.0) {
+            absent = absent + 1u64
+            assert seen.contains(pair.0)
+        }
+    }
+    assert absent <= cap
+    assert absent == state.tombstone_order.len()
+}
+
+test "mesh put and delete compact unordered legacy tombstones preserving allocation clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let legacy: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"highWater\":3}"
+        let put_path: str = "/compact-put.json"
+        std.sys.Fs.write(put_path, std.bytes.of_str(legacy))?
+        let p = put(put_path, "live", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+        assert p.ok
+        assert p.version == 4u64
+        assert_tombstone_cap(load_state(put_path)?, 2u64, 4u64)
+
+        // Seed a live entry alongside unordered legacy tombstones for deletion.
+        let delete_legacy: str = "{\"format\":1,\"entries\":{\"live\":{\"key\":\"live\",\"value\":1,\"version\":3,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"highWater\":3}"
+        let delete_path: str = "/compact-delete.json"
+        std.sys.Fs.write(delete_path, std.bytes.of_str(delete_legacy))?
+        let d = delete(delete_path, "live", false, 3u64, 2u64)?
+        assert d.ok
+        assert d.version == 4u64
+        let state = load_state(delete_path)?
+        assert_tombstone_cap(state, 2u64, 4u64)
+        assert state.versions.len() <= 2u64
+        let revived = put(delete_path, "next", true, 0u64, "1", "a", "A", 1u64, 0u64)?
+        assert revived.version == 5u64
+        assert_tombstone_cap(load_state(delete_path)?, 0u64, 5u64)
+        let removed = delete(delete_path, "next", true, 0u64, 0u64)?
+        assert removed.version == 6u64
+        assert_tombstone_cap(load_state(delete_path)?, 0u64, 6u64)
+    }
+}
+
+test "mesh tombstone normalization removes duplicate missing and live ordered keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let raw: str = "{\"format\":1,\"entries\":{},\"versions\":{\"a\":1,\"b\":2,\"c\":3},\"tombstoneOrder\":[\"a\",\"a\",\"missing\",\"b\",\"live\"],\"highWater\":9}"
+        std.sys.Fs.write("/normalize.json", std.bytes.of_str(raw))?
+        let p = put("/normalize.json", "live", true, 0u64, "1", "a", "A", 1u64, 2u64)?
+        assert p.ok
+        let state = load_state("/normalize.json")?
+        assert_tombstone_cap(state, 2u64, 10u64)
+        assert state.tombstone_order == ["b", "c"]
+        assert !state.versions.contains("a")
+    }
+}
+
+test "mesh short lock owner text pathname parent creation and error cleanup" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert lock_path_for("state.json") == ".lock"
+        assert lock_path_for("./state.json") == ".lock"
+        assert lock_path_for("/state.json") == "/.lock"
+        assert lock_path_for("/nested/mesh/state.json") == "/nested/mesh/.lock"
+        let checked = with_short_lock("/nested/mesh/state.json") { =>
+            let owner = std.sys.Fs.read_text("/nested/mesh/.lock/owner")?
+            let lines = owner.lines()
+            assert lines.len() >= 3u64
+            assert lines[0].starts_with("blood-")
+            assert std.num.parse_u64(lines[1])? > 0u64
+            assert std.num.parse_u64(lines[2])? == 0u64
+            true
+        }?
+        assert checked
+        assert !std.sys.Fs.exists("/nested/mesh/.lock")?
+        let refused = try {
+            with_short_lock("/nested/mesh/state.json") { =>
+                fail std.Malformed { at: 0u64 }
+            }?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert !std.sys.Fs.exists("/nested/mesh/.lock")?
+    }
+}
+
+test "mesh short lock claim barrier and displaced owner release" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let ctx = LockCtx { lock_path: "/.lock", parent_dir: "/", token: "mine", suffix: "1-2-3", temporary_name: "owner.1.2.0.tmp" }
+        std.sys.Fs.create_dir_mode("/.lock.reap-other", 448u32)?
+        std.sys.Fs.write("/.lock.reap-other/owner", std.bytes.of_str("other\n2\n0\n"))?
+        assert !try_acquire_short_lock(ctx, "mine\n1\n0\n")?
+        assert !std.sys.Fs.exists("/.lock")?
+        assert std.sys.Fs.read_text("/.lock.reap-other/owner")? == "other\n2\n0\n"
+        std.sys.Fs.remove("/.lock.reap-other/owner")?
+        std.sys.Fs.remove("/.lock.reap-other")?
+        assert try_acquire_short_lock(ctx, "mine\n1\n0\n")?
+        std.sys.Fs.rename("/.lock", "/.lock.reap-displaced")?
+        release_short_lock(ctx)
+        assert !std.sys.Fs.exists("/.lock.reap-displaced")?
+        assert !std.sys.Fs.exists("/.lock")?
+    }
+}
+
+test "mesh rejects malformed snapshot field types without rewriting bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert_corrupt_snapshot("")?
+        assert_corrupt_snapshot("   ")?
+        assert_corrupt_snapshot("{")?
+        assert_corrupt_snapshot("null")?
+        assert_corrupt_snapshot("[]")?
+        assert_corrupt_snapshot("1")?
+        assert_corrupt_snapshot("{\"entries\":{}}")?
+        assert_corrupt_snapshot("{\"format\":1.0,\"entries\":{}}")?
+        assert_corrupt_snapshot("{\"format\":1,\"revisionFormat\":2.0,\"highWater\":0,\"entries\":{}}")?
+        assert_corrupt_snapshot("{\"format\":null,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":0,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":3,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":-1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1.5,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":\"1\",\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":true,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":null,\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":[],\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":1,\"versions\":{\"a\":1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"revisionFormat\":null}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"revisionFormat\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"revisionFormat\":2.5}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"revisionFormat\":\"2\"}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":null,\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":[],\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":-1},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1.5},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":9007199254740992},\"highWater\":1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"tombstoneOrder\":null}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"tombstoneOrder\":{}}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"tombstoneOrder\":[1]}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1,\"tombstoneOrder\":[null]}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":null}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":-1}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":0}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":1.5}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":\"1\"}")?
+        assert_corrupt_snapshot("{\"format\":1,\"entries\":{\"a\":{\"key\":\"a\",\"version\":1,\"value\":null,\"updatedAt\":0,\"updatedBy\":{\"id\":\"a\",\"name\":\"A\",\"kind\":\"agent\"}}},\"versions\":{\"a\":1},\"highWater\":9007199254740992}")?
+        assert_corrupt_snapshot("{\"format\": 2, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"b\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": 1, \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 0, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": -1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1.5, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": \"1\", \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 9007199254740992, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": -1, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0.5, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": \"0\", \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": null}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": []}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": \"agent\", \"sessionId\": 1}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": 1, \"name\": \"A\", \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": 1, \"kind\": \"agent\"}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": {\"key\": \"a\", \"version\": 1, \"value\": null, \"updatedAt\": 0, \"updatedBy\": {\"id\": \"a\", \"name\": \"A\", \"kind\": 1}}}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": null}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": []}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+        assert_corrupt_snapshot("{\"format\": 1, \"entries\": {\"a\": 1}, \"versions\": {\"a\": 1}, \"highWater\": 1}")?
+    }
 }

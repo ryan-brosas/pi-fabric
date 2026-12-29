@@ -10,6 +10,7 @@ pub struct MeshEntry {
     pub updated_by_id: str,
     pub updated_by_name: str,
     pub updated_by_kind: str,
+    pub updated_by_session_id: Option<str>,
 }
 
 pub struct CasOutcome {
@@ -111,6 +112,10 @@ priv fn encode_entry(e: MeshEntry) -> str {
     out.push(json_string(e.updated_by_name))
     out.push(",\"kind\":")
     out.push(json_string(e.updated_by_kind))
+    if e.updated_by_session_id is .Some(sid) {
+        out.push(",\"sessionId\":")
+        out.push(json_string(sid))
+    }
     out.push("}}")
     out
 }
@@ -150,94 +155,104 @@ priv fn encode_state(state: MeshState) -> str {
     out
 }
 
-priv fn parse_entry(object_key: str, node: std.json.Value) -> MeshEntry {
-    let value_raw = match node.get_view("value") {
-        .Some(v) => std.json.Value.encode(v),
-        .None => "null",
-    }
-    let actor_id = match node.get_view("updatedBy") {
-        .Some(actor) => json_str(actor, "id", "unknown"),
-        .None => "unknown",
-    }
-    let actor_name = match node.get_view("updatedBy") {
-        .Some(actor) => json_str(actor, "name", "unknown"),
-        .None => "unknown",
-    }
-    let actor_kind = match node.get_view("updatedBy") {
-        .Some(actor) => json_str(actor, "kind", "agent"),
-        .None => "agent",
+// Snapshot fields are never defaulted: corrupt clocks must not reissue revisions.
+priv fn require_field(node: std.json.Value, key: str) -> std.json.Value fails { std.Malformed } {
+    let .Some(value) = node.get_view(key) else { fail std.Malformed { at: 0u64 } }
+    value.to_owned()
+}
+
+priv fn require_str(node: std.json.Value) -> str fails { std.Malformed } {
+    let .Some(value) = node.as_str() else { fail std.Malformed { at: 0u64 } }
+    value
+}
+
+priv fn require_u64(node: std.json.Value) -> u64 fails { std.Malformed } {
+    let .Some(value) = node.as_u64() else { fail std.Malformed { at: 0u64 } }
+    value
+}
+
+priv fn parse_entry(object_key: str, node: std.json.Value) -> MeshEntry fails { std.Malformed } {
+    if !(node is .Object { .. }) { fail std.Malformed { at: 0u64 } }
+    let key = require_str(require_field(node, "key")?)?
+    if key != object_key { fail std.Malformed { at: 0u64 } }
+    let version = require_u64(require_field(node, "version")?)?
+    if version < 1u64 || !validate_revision(version) { fail std.Malformed { at: 0u64 } }
+    let actor = require_field(node, "updatedBy")?
+    if !(actor is .Object { .. }) { fail std.Malformed { at: 0u64 } }
+    let session_id: Option<str> = match actor.get_view("sessionId") {
+        .Some(sid) => .Some(require_str(sid)?),
+        .None => .None,
     }
     MeshEntry {
-        key: json_str(node, "key", object_key),
-        value: value_raw,
-        version: json_u64(node, "version", 0u64),
-        updated_at: json_u64(node, "updatedAt", 0u64),
-        updated_by_id: actor_id,
-        updated_by_name: actor_name,
-        updated_by_kind: actor_kind,
+        key: key,
+        value: std.json.Value.encode(require_field(node, "value")?),
+        version: version,
+        updated_at: require_u64(require_field(node, "updatedAt")?)?,
+        updated_by_id: require_str(require_field(actor, "id")?)?,
+        updated_by_name: require_str(require_field(actor, "name")?)?,
+        updated_by_kind: require_str(require_field(actor, "kind")?)?,
+        updated_by_session_id: session_id,
     }
 }
 
-priv fn parse_state(text: str) -> MeshState fails { std.json.Bad } {
+priv fn parse_state(text: str) -> MeshState fails { std.Malformed } {
+    if text.trim().is_empty() { fail std.Malformed { at: 0u64 } }
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0u64 },
+    }
+    if !(root is .Object { .. }) { fail std.Malformed { at: 0u64 } }
+    let format = require_u64(require_field(root, "format")?)?
+    if format != 1u64 && format != 2u64 { fail std.Malformed { at: 0u64 } }
+    let has_revision_format_2 = root.get_view("revisionFormat") is .Some(_)
+    if root.get_view("revisionFormat") is .Some(rf) {
+        if require_u64(rf)? != 2u64 { fail std.Malformed { at: 0u64 } }
+    }
     let state = empty_state()
-    if text.trim().is_empty() { return state }
-    let root = std.json.Value.parse(text)?
     let retained_max: u64 = 0u64
     if root.get_view("versions") is .Some(vs) {
-        match vs {
-            .Object { keys, values } => {
-                let n = std.num.min<u64>(keys.len(), values.len())
-                for i in 0..n {
-                    let k: str = keys.get(i).clone()
-                    if values.get(i).as_u64() is .Some(nv) {
-                        if nv > retained_max { retained_max = nv }
-                        state.versions.insert(k, nv)
-                    }
-                }
-            },
-            _ => {},
+        let .Object { keys, values } = vs else { fail std.Malformed { at: 0u64 } }
+        for i in 0..keys.len() {
+            let k: str = keys.get(i).clone()
+            let v = require_u64(values.get(i))?
+            if !validate_revision(v) { fail std.Malformed { at: 0u64 } }
+            if v > retained_max { retained_max = v }
+            state.versions.insert(k, v)
         }
     }
-    if root.get_view("tombstoneOrder") is .Some(to) {
-        match to {
-            .List { items } => {
-                for i in 0..items.len() {
-                    if items.get(i).as_str() is .Some(k) {
-                        state.tombstone_order.push(k)
-                    }
-                }
-            },
-            _ => {},
+    if root.get_view("tombstoneOrder") is .Some(order) {
+        let .List { items } = order else { fail std.Malformed { at: 0u64 } }
+        for i in 0..items.len() {
+            state.tombstone_order.push(require_str(items.get(i))?)
         }
     }
-    if root.get_view("entries") is .Some(es) {
-        match es {
-            .Object { keys, values } => {
-                let n = std.num.min<u64>(keys.len(), values.len())
-                for i in 0..n {
-                    let k: str = keys.get(i).clone()
-                    let node: std.json.Value = values.get(i).clone()
-                    let entry = parse_entry(k, node)
-                    let entry_version = entry.version
-                    if entry_version > retained_max { retained_max = entry_version }
-                    let entry_key = entry.key.clone()
-                    state.entries.insert(entry_key, entry)
-                }
-            },
-            _ => {},
+    let entries = require_field(root, "entries")?
+    let .Object { keys, values } = entries else { fail std.Malformed { at: 0u64 } }
+    for i in 0..keys.len() {
+        let k: str = keys.get(i).clone()
+        let entry = parse_entry(k, values.get(i))?
+        if state.versions.lookup(k) is .Some(v) {
+            if v != entry.version { fail std.Malformed { at: 0u64 } }
         }
+        if entry.version > retained_max { retained_max = entry.version }
+        state.entries.insert(k, entry)
     }
-    let parsed_high_water = json_u64(root, "highWater", 0u64)
-    let has_high_water = root.get_view("highWater") is .Some(_)
-    state.high_water = if has_high_water { parsed_high_water } else { retained_max }
-    if state.high_water < retained_max { state.high_water = retained_max }
+    if root.get_view("highWater") is .Some(hw) {
+        let high_water = require_u64(hw)?
+        if !validate_revision(high_water) || high_water < retained_max { fail std.Malformed { at: 0u64 } }
+        state.high_water = high_water
+    } else {
+        if format == 2u64 || has_revision_format_2 { fail std.Malformed { at: 0u64 } }
+        state.high_water = retained_max
+    }
     state
 }
 
-priv fn load_state(path: str) -> MeshState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return empty_state() }
-    let text = std.sys.Fs.read_text(path)?
-    if text.trim().is_empty() { return empty_state() }
+priv fn load_state(path: str) -> MeshState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return empty_state(),
+        std.Malformed { .. } => fail std.Malformed { at: 0u64 },
+        _ => ?,
+    }
     parse_state(text)?
 }
 
@@ -247,10 +262,200 @@ priv fn save_state(path: str, state: MeshState) needs { std.sys.Fs } fails { std
     std.sys.Fs.write_durable(path, bytes, std.os.SyncMode.Stable)?
 }
 
-priv fn lock_path_for(path: str) -> str {
-    let lock_path = path.clone()
-    lock_path.push(".lock")
-    lock_path
+priv const MESH_LOCK_TIMEOUT_MS: u64 = 5000u64
+
+priv struct LockCtx {
+    lock_path: str,
+    parent_dir: str,
+    token: str,
+    suffix: str,
+    temporary_name: str,
+}
+
+priv fn lock_path_for(state_path: str) -> str {
+    let parent_dir = lock_parent_for(state_path)
+    if parent_dir == "." { ".lock" } else { std.path.join(parent_dir, ".lock") }
+}
+
+priv fn lock_parent_for(state_path: str) -> str {
+    let parent = try { std.path.parent(state_path)? } catch { std.NotFound { .. } => "." }
+    if parent.is_empty() { "." } else { parent }
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rename_quiet(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_owner_text(directory: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(std.path.join(directory, "owner"))?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn owns_lock(ctx: LockCtx, source: str) -> bool needs { std.sys.Fs } {
+    let .Some(text) = read_owner_text(source) else { return false }
+    let lines = text.lines()
+    lines.len() > 0u64 && lines[0] == ctx.token
+}
+
+// Rename before deleting, then recheck: a replaced canonical path is never ours.
+priv fn take_own_lock(ctx: LockCtx, source: str) -> bool needs { std.sys.Fs } {
+    if !owns_lock(ctx, source) { return false }
+    let trash = ctx.lock_path.clone()
+    trash.push(".reap-rel-")
+    trash.push(ctx.suffix)
+    if !rename_quiet(source, trash) { return false }
+    if !owns_lock(ctx, trash) {
+        let _ = rename_quiet(trash, source)
+        return false
+    }
+    try {
+        let children = std.sys.Fs.list(trash)?
+        for child in children { std.sys.Fs.remove(std.path.join(trash, child.name))? }
+        std.sys.Fs.remove(trash)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn release_short_lock(ctx: LockCtx) needs { std.sys.Fs, std.sys.Clock } {
+    for _attempt in 0..25u64 {
+        if take_own_lock(ctx, ctx.lock_path) { return }
+        let released = try {
+            let claims = std.sys.Fs.list(ctx.parent_dir)?
+            for claim in claims {
+                if claim.name.starts_with(".lock.reap-") && take_own_lock(ctx, std.path.join(ctx.parent_dir, claim.name)) {
+                    break true
+                }
+            } else { false }
+        } catch { std.sys.IoError { .. } => false }
+        if released { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+    }
+}
+
+// Hard-link publication cannot overwrite a reaper-restored owner's file.
+priv fn publish_owner(tmp: str, owner_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(owner_path))?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        std.sys.IoError { kind: .NotPermitted, .. } | std.sys.IoError { kind: .Denied, .. } |
+        std.sys.IoError { kind: .Invalid, .. } | std.sys.IoError { kind: .Other, .. } => {
+            if std.sys.Fs.exists(owner_path)? { return false }
+            std.sys.Fs.rename(tmp, owner_path)?
+            true
+        },
+        _ => ?,
+    }
+}
+
+priv fn try_acquire_short_lock(ctx: LockCtx, owner_text: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let created_dir = try { std.sys.Fs.create_dir_mode(ctx.lock_path, 448u32)?; true } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        _ => ?,
+    }
+    if !created_dir { return false }
+    let created = std.sys.Fs.stat(ctx.lock_path)?
+    let tmp = std.path.join(ctx.lock_path, ctx.temporary_name)
+    let published = try {
+        std.sys.Fs.write(tmp, std.bytes.of_str(owner_text))?
+        publish_owner(tmp, std.path.join(ctx.lock_path, "owner"))?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        _ => ?,
+    }
+    let _ = remove_quiet(tmp)
+    // Publication lost to another owner: never touch the canonical directory.
+    if !published { return false }
+    // A displaced holder's claim is an acquisition barrier. Scan errors fail closed.
+    let verified = try {
+        let claims = std.sys.Fs.list(ctx.parent_dir)?
+        let has_claim = false
+        for claim in claims {
+            if claim.name.starts_with(".lock.reap-") { has_claim = true }
+        }
+        if has_claim { false } else {
+            let canonical = std.sys.Fs.stat(ctx.lock_path)?
+            created.dev == canonical.dev && created.inode == canonical.inode &&
+                created.inode_hi == canonical.inode_hi && read_owner_text(ctx.lock_path) == .Some(owner_text.clone())
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if verified { return true }
+    release_short_lock(ctx)
+    false
+}
+
+priv fn with_short_lock<R>(state_path: str, f: () -> R from { f } fails E) -> R
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    let parent_dir = lock_parent_for(state_path)
+    let lock_path = lock_path_for(state_path)
+    if parent_dir != "." && parent_dir != "/" { std.sys.Fs.make_dir_all(parent_dir)? }
+    let start_ns = std.sys.Clock.now()
+    let attempts = 0u64
+    loop {
+        let (pid, nonce) = std.sys.Fs.temp_seed(".lock")
+        let mono = std.sys.Clock.now()
+        let suffix: str = "$pid-$nonce-$mono"
+        let token: str = "blood-$suffix-$attempts"
+        let ctx = LockCtx {
+            lock_path: lock_path.clone(), parent_dir: parent_dir.clone(), token: token.clone(),
+            suffix: suffix, temporary_name: "owner.$pid.$nonce.$attempts.tmp",
+        }
+        let wall = std.sys.Clock.wall()
+        let wall_ms = if wall.ns > 0i64 { wall.ns / 1_000_000i64 } else { 0i64 }
+        let pid_val = if pid > 0i32 { pid } else { 1i32 }
+        let owner_text: str = "$token\n$pid_val\n$wall_ms\n"
+        if try_acquire_short_lock(ctx, owner_text)? {
+            defer release_short_lock(ctx)
+            return f()?
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+        if elapsed_ms >= MESH_LOCK_TIMEOUT_MS || (elapsed_ms == 0u64 && attempts >= 200u64) {
+            fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: lock_path.clone() }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+        attempts = attempts + 1u64
+    }
+}
+
+priv fn compact_tombstones(mut state: MeshState, max_tombstones: u64) {
+    let ordered = Vec.new<str>()
+    let seen = Set.new<str>()
+    for k in state.tombstone_order {
+        if !state.entries.contains(k) && state.versions.contains(k) && !seen.contains(k) {
+            seen.insert(k.clone())
+            ordered.push(k.clone())
+        }
+    }
+    let ver_keys = Vec.new<str>()
+    for pair in state.versions.entries() {
+        let k: str = pair.0.clone()
+        ver_keys.push(k)
+    }
+    for k in ver_keys {
+        if !state.entries.contains(k) && !seen.contains(k) {
+            seen.insert(k.clone())
+            ordered.push(k.clone())
+        }
+    }
+    let retained = Vec.new<str>()
+    let start = if ordered.len() > max_tombstones { ordered.len() - max_tombstones } else { 0u64 }
+    let retained_set = Set.new<str>()
+    for i in start..ordered.len() {
+        let k: str = ordered[i].clone()
+        retained_set.insert(k.clone())
+        retained.push(k)
+    }
+    for k in ver_keys {
+        if !state.entries.contains(k) && !retained_set.contains(k) { let _ = state.versions.remove(k) }
+    }
+    state.tombstone_order = retained
 }
 
 priv fn without(order: Vec<str>, key: str) -> Vec<str> {
@@ -269,7 +474,7 @@ priv fn compute_version(state: MeshState, key: str) -> u64 {
 }
 
 priv fn put_locked(state_path: str, key: str, any: bool, expected: u64, canonical: str, actor_id: str, actor_name: str, now_ms: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let state = load_state(state_path)?
     let present = state.entries.contains(key)
     let version = compute_version(state, key)
@@ -299,11 +504,13 @@ priv fn put_locked(state_path: str, key: str, any: bool, expected: u64, canonica
                 updated_by_id: actor_id.clone(),
                 updated_by_name: actor_name.clone(),
                 updated_by_kind: "agent",
+                updated_by_session_id: .None,
             }
             state.entries.insert(key.clone(), entry)
             state.versions.insert(key.clone(), output.version)
             state.tombstone_order = without(state.tombstone_order, key)
             state.high_water = output.high_water
+            compact_tombstones(mut state, max_tombstones)
             save_state(state_path, state)?
             CasOutcome { ok: true, plan: "PutNext", version: output.version, high_water: output.high_water }
         },
@@ -315,14 +522,14 @@ priv fn put_locked(state_path: str, key: str, any: bool, expected: u64, canonica
 }
 
 pub fn put(state_path: str, key: str, any: bool, expected: u64, value_json: str, actor_id: str, actor_name: str, now_ms: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let parsed = std.json.Value.parse(value_json)?
     let canonical = std.json.Value.encode(parsed)
-    std.sys.Fs.with_lock(lock_path_for(state_path), std.os.FlockMode.Exclusive) { => put_locked(state_path, key, any, expected, canonical, actor_id, actor_name, now_ms, max_tombstones)? }?
+    with_short_lock(state_path) { => put_locked(state_path, key, any, expected, canonical, actor_id, actor_name, now_ms, max_tombstones)? }?
 }
 
 priv fn delete_locked(state_path: str, key: str, any: bool, expected: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let state = load_state(state_path)?
     let present = state.entries.contains(key)
     let version = compute_version(state, key)
@@ -348,15 +555,8 @@ priv fn delete_locked(state_path: str, key: str, any: bool, expected: u64, max_t
             state.versions.insert(key.clone(), output.version)
             state.tombstone_order = without(state.tombstone_order, key)
             state.tombstone_order.push(key.clone())
-            while state.tombstone_order.len() > max_tombstones {
-                if state.tombstone_order.get_cloned(0u64) is .Some(evicted) {
-                    state.tombstone_order.drop_front(1u64)
-                    let _ = state.versions.remove(evicted)
-                } else {
-                    break
-                }
-            }
             state.high_water = output.high_water
+            compact_tombstones(mut state, max_tombstones)
             save_state(state_path, state)?
             CasOutcome { ok: true, plan: "DeleteNext", version: output.version, high_water: output.high_water }
         },
@@ -368,11 +568,11 @@ priv fn delete_locked(state_path: str, key: str, any: bool, expected: u64, max_t
 }
 
 pub fn delete(state_path: str, key: str, any: bool, expected: u64, max_tombstones: u64)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    std.sys.Fs.with_lock(lock_path_for(state_path), std.os.FlockMode.Exclusive) { => delete_locked(state_path, key, any, expected, max_tombstones)? }?
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    with_short_lock(state_path) { => delete_locked(state_path, key, any, expected, max_tombstones)? }?
 }
 
-pub fn get(state_path: str, key: str) -> Option<MeshEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn get(state_path: str, key: str) -> Option<MeshEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let state = load_state(state_path)?
     state.entries.lookup(key)
 }
@@ -453,7 +653,7 @@ pub struct AnswerDecisionInput {
 }
 
 pub fn raise_decision(req: RaiseDecisionInput)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state_path = req.state_path
     let id = req.id
     let title = req.title
@@ -477,7 +677,7 @@ pub fn raise_decision(req: RaiseDecisionInput)
 }
 
 pub fn get_decision(state_path: str, id: str, now_ms: u64)
-    -> Option<Decision> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> Option<Decision> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let record_opt = load_decision_record(state_path, id)?
     let .Some(record) = record_opt else { return .None }
     let d = record.decision
@@ -493,7 +693,7 @@ pub fn get_decision(state_path: str, id: str, now_ms: u64)
 }
 
 pub fn answer_decision(req: AnswerDecisionInput)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let state_path = req.state_path
     let id = req.id
     let answered_by = req.answered_by
@@ -525,7 +725,7 @@ pub fn answer_decision(req: AnswerDecisionInput)
 }
 
 pub fn cancel_decision(state_path: str, id: str, now_ms: u64)
-    -> CasOutcome needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    -> CasOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let record_opt = load_decision_record(state_path, id)?
     let .Some(record) = record_opt else { return rejected("NotFound") }
     let d = record.decision
