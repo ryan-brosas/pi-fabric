@@ -238,6 +238,18 @@ export class MontyRuntime implements FabricKernelRuntime {
         scheduleDeadline();
       },
     });
+    const raiseDeadline = (floorMs: number): void => {
+      if (stopped || !Number.isFinite(floorMs)) return;
+      if (humanWait.paused) {
+        humanWait.raise(floorMs);
+        return;
+      }
+      const nextDeadlineAt = Date.now() + Math.max(1, Math.floor(floorMs));
+      if (nextDeadlineAt <= deadlineAt) return;
+      deadlineAt = nextDeadlineAt;
+      scheduleDeadline();
+    };
+    options.onDeadlineRaise?.(raiseDeadline);
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
     let result: FabricSandboxResult;
@@ -305,13 +317,7 @@ export class MontyRuntime implements FabricKernelRuntime {
         const settle = isPiShellRef(ref) && args.settle === true;
         if (isPiShellRef(ref)) delete args.settle;
         const floor = options.minimumTimeoutMsForHostCall?.(ref, args);
-        if (typeof floor === "number" && Number.isFinite(floor)) {
-          if (humanWait.paused) humanWait.raise(floor);
-          else if (Date.now() + floor > deadlineAt) {
-            deadlineAt = Date.now() + Math.max(1, Math.floor(floor));
-            scheduleDeadline();
-          }
-        }
+        if (typeof floor === "number") raiseDeadline(floor);
         const waitsForHuman = options.isHumanWaitHostCall?.(ref, args) === true;
         if (waitsForHuman) humanWait.enter();
         const task = runAbortable(hostAbort.signal, () => hostCall(ref, args, hostAbort.signal, (wait) => humanWait.run(wait)));

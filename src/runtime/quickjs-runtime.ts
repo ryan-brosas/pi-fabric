@@ -1504,18 +1504,9 @@ export class QuickJsRuntime {
       if (!Number.isFinite(executionDeadlineAt)) return;
       timeout = setTimeout(expireDeadline, Math.min(2_147_483_647, Math.max(0, executionDeadlineAt - Date.now())));
     };
-    const extendExecutionTimeout = (
-      ref: string,
-      args: Record<string, unknown>,
-    ): void => {
-      const requestedTimeoutMs = options.minimumTimeoutMsForHostCall?.(ref, args);
-      if (
-        typeof requestedTimeoutMs !== "number" ||
-        !Number.isFinite(requestedTimeoutMs)
-      ) {
-        return;
-      }
-      const requestedDurationMs = Math.max(1, Math.floor(requestedTimeoutMs));
+    const raiseDeadline = (floorMs: number): void => {
+      if (closing || cancelled || timedOut || !Number.isFinite(floorMs)) return;
+      const requestedDurationMs = Math.max(1, Math.floor(floorMs));
       if (humanWait.paused) {
         humanWait.raise(requestedDurationMs);
         return;
@@ -1526,6 +1517,14 @@ export class QuickJsRuntime {
       effectiveTimeoutMs = nextTimeoutMs;
       executionDeadlineAt = nextDeadlineAt;
       scheduleDeadline();
+    };
+    const extendExecutionTimeout = (
+      ref: string,
+      args: Record<string, unknown>,
+    ): void => {
+      const requestedTimeoutMs = options.minimumTimeoutMsForHostCall?.(ref, args);
+      if (typeof requestedTimeoutMs !== "number") return;
+      raiseDeadline(requestedTimeoutMs);
     };
 
     const humanWait = new HumanWaitDeadlinePause({
@@ -1540,6 +1539,7 @@ export class QuickJsRuntime {
         scheduleDeadline();
       },
     });
+    options.onDeadlineRaise?.(raiseDeadline);
 
     // Journal mode (see exec-journal.ts). Each host call gets an issue number,
     // each result is recorded before the guest sees it, and results reach the

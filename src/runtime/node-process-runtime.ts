@@ -341,18 +341,22 @@ export class NodeProcessRuntime {
         }, deadlineDelay(deadlineAt - Date.now()));
         deadline.unref?.();
       };
-      const extendDeadline = (ref: string, args: Record<string, unknown>): void => {
-        const requested = options.minimumTimeoutMsForHostCall?.(ref, args);
-        if (typeof requested !== "number" || !Number.isFinite(requested)) return;
+      const raiseDeadline = (floorMs: number): void => {
+        if (settled || finishing || !Number.isFinite(floorMs)) return;
         if (humanWait.paused) {
-          humanWait.raise(requested);
+          humanWait.raise(floorMs);
           return;
         }
-        const nextDeadlineAt = Date.now() + Math.max(1, Math.floor(requested));
+        const nextDeadlineAt = Date.now() + Math.max(1, Math.floor(floorMs));
         if (nextDeadlineAt <= deadlineAt) return;
         deadlineAt = nextDeadlineAt;
         effectiveTimeoutMs = deadlineAt - startedAt;
         scheduleDeadline();
+      };
+      const extendDeadline = (ref: string, args: Record<string, unknown>): void => {
+        const requested = options.minimumTimeoutMsForHostCall?.(ref, args);
+        if (typeof requested !== "number") return;
+        raiseDeadline(requested);
       };
 
       const humanWait = new HumanWaitDeadlinePause({
@@ -367,6 +371,7 @@ export class NodeProcessRuntime {
           scheduleDeadline();
         },
       });
+      options.onDeadlineRaise?.(raiseDeadline);
 
       abortHandler = () => {
         finish({
