@@ -1,0 +1,40 @@
+namespace fabric_store
+
+pub const REVISION_MAX: u64 = 9007199254740991u64
+
+@derive(Eq, Copy)
+pub enum Plan { Conflict, Exhausted, Unchanged, PutNext, DeleteNext }
+
+@derive(Copy)
+pub struct Input {
+    pub key: u64, pub any: bool, pub expected: u64, pub put: bool,
+    pub value: u64, pub identity: u64, pub present: bool,
+    pub version: u64, pub high_water: u64,
+}
+
+@derive(Copy)
+pub struct Output {
+    pub plan: Plan, pub key: u64, pub value: u64, pub identity: u64,
+    pub version: u64, pub high_water: u64,
+}
+
+pub fn storage_transition(i: Input) -> Output {
+    let matches = i.any || i.expected == i.version
+    let base = if i.present { i.version } else { i.high_water }
+    let before = if i.put { base } else { i.version }
+    let unchanged = !i.put && !i.present
+    let room = before < REVISION_MAX && i.high_water < REVISION_MAX
+    let plan = if !matches { Plan.Conflict } else if unchanged { Plan.Unchanged } else if !room { Plan.Exhausted } else if i.put { Plan.PutNext } else { Plan.DeleteNext }
+    let moved = matches && !unchanged && room
+    Output {
+        plan: plan,
+        key: if moved { i.key } else { 0u64 },
+        value: if moved && i.put { i.value } else { 0u64 },
+        identity: if moved && i.put { i.identity } else { 0u64 },
+        version: if moved { before + 1u64 } else { 0u64 },
+        high_water: if moved { i.high_water + 1u64 } else { 0u64 },
+    }
+}
+
+
+pub fn validate_revision(n: u64) -> bool { n <= REVISION_MAX }

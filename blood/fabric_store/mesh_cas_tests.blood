@@ -1,0 +1,233 @@
+namespace fabric_store
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1000000u64 }
+}
+
+test "mesh put get reload and json structure" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path: str = "/mesh-state.json"
+        let t = now_ms()
+        let first = put(path, "alpha", false, 0u64, "{\"x\":1}", "blood", "blood", 1700000000000u64, 1000u64)?
+        assert first.ok
+        assert first.plan == "PutNext"
+        assert first.version == 1u64
+        assert first.high_water == 1u64
+
+        let got = get(path, "alpha")?
+        let .Some(entry) = got else { assert false; return }
+        assert entry.key == "alpha"
+        assert entry.value == "{\"x\":1}"
+        assert entry.version == 1u64
+        assert entry.updated_at == 1700000000000u64
+        assert entry.updated_by_id == "blood"
+        assert entry.updated_by_name == "blood"
+        assert entry.updated_by_kind == "agent"
+
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"format\":1")
+        assert text.contains("\"revisionFormat\":2")
+        assert text.contains("\"key\":\"alpha\"")
+        assert text.contains("\"highWater\":1")
+        assert t == 0u64
+
+        let second = put(path, "alpha", false, 1u64, "[1,2,3]", "blood", "blood", 1700000000001u64, 1000u64)?
+        assert second.ok
+        assert second.plan == "PutNext"
+        assert second.version == 2u64
+        assert second.high_water == 2u64
+
+        let got2 = get(path, "alpha")?
+        let .Some(entry2) = got2 else { assert false; return }
+        assert entry2.value == "[1,2,3]"
+        assert entry2.version == 2u64
+    }
+}
+
+test "mesh stale expected conflicts without changing state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path: str = "/conflict-state.json"
+        let ok = put(path, "k", false, 0u64, "\"one\"", "a", "A", 10u64, 100u64)?
+        assert ok.ok
+        let before = std.sys.Fs.read_text(path)?
+        let stale = put(path, "k", false, 0u64, "\"two\"", "b", "B", 11u64, 100u64)?
+        assert !stale.ok
+        assert stale.plan == "Conflict"
+        let after = std.sys.Fs.read_text(path)?
+        assert before == after
+        let got = get(path, "k")?
+        let .Some(entry) = got else { assert false; return }
+        assert entry.value == "\"one\""
+        assert entry.version == 1u64
+    }
+}
+
+test "mesh delete unchanged and tombstone cap keeps monotonic high water" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path: str = "/tombstone-state.json"
+        let p1 = put(path, "k1", false, 0u64, "1", "a", "A", 1u64, 2u64)?
+        let p2 = put(path, "k2", false, 0u64, "2", "a", "A", 2u64, 2u64)?
+        let p3 = put(path, "k3", false, 0u64, "3", "a", "A", 3u64, 2u64)?
+        let p4 = put(path, "k4", false, 0u64, "4", "a", "A", 4u64, 2u64)?
+        assert p1.ok && p2.ok && p3.ok && p4.ok
+        assert p4.high_water == 4u64
+
+        let d1 = delete(path, "k1", false, 1u64, 2u64)?
+        assert d1.ok
+        assert d1.plan == "DeleteNext"
+        assert d1.high_water == 5u64
+        let missing = get(path, "k1")?
+        assert missing.is_none()
+        let unchanged = delete(path, "k1", true, 0u64, 2u64)?
+        assert !unchanged.ok
+        assert unchanged.plan == "Unchanged"
+
+        let d2 = delete(path, "k2", false, 2u64, 2u64)?
+        let d3 = delete(path, "k3", false, 3u64, 2u64)?
+        let d4 = delete(path, "k4", false, 4u64, 2u64)?
+        assert d2.ok && d3.ok && d4.ok
+        assert d3.high_water == 7u64
+        assert d4.high_water == 8u64
+
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"tombstoneOrder\":[\"k3\",\"k4\"]")
+        assert text.contains("\"highWater\":8")
+
+        let revived = put(path, "k1", false, 0u64, "9", "a", "A", 9u64, 2u64)?
+        assert revived.ok
+        assert revived.plan == "PutNext"
+        assert revived.version == 9u64
+        assert revived.high_water == 9u64
+        let got = get(path, "k1")?
+        let .Some(entry) = got else { assert false; return }
+        assert entry.value == "9"
+        assert entry.version == 9u64
+    }
+}
+
+test "decision raise answer cancel and lazy expiry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path: str = "/decision-state.json"
+        let t0 = now_ms()
+        assert t0 == 0u64
+        let r1 = raise_decision(path, "d1", "Ship it?", "alice", t0, 0u64)?
+        assert r1.ok
+        let d1 = get_decision(path, "d1", t0)?
+        let .Some(open1) = d1 else { assert false; return }
+        assert open1.status == "open"
+
+        let a1 = answer_decision(path, "d1", "bob", "yes", t0)?
+        assert a1.ok
+        assert a1.plan == "PutNext"
+        let again = answer_decision(path, "d1", "carol", "no", t0)?
+        assert !again.ok
+        assert again.plan == "Conflict"
+        let cancelled_after_answer = cancel_decision(path, "d1", t0)?
+        assert !cancelled_after_answer.ok
+        assert cancelled_after_answer.plan == "Conflict"
+        let d1_after = get_decision(path, "d1", t0)?
+        let .Some(answered) = d1_after else { assert false; return }
+        assert answered.status == "answered"
+        assert answered.answered_by == "bob"
+        assert answered.answer_text == "yes"
+        assert answered.answered_at == t0
+
+        let r2 = raise_decision(path, "d2", "Expire me", "alice", t0, 500u64)?
+        assert r2.ok
+        std.sys.Clock.Test.advance(std.time.millis(1000i64))
+        let t1 = now_ms()
+        assert t1 == 1000u64
+        let d2 = get_decision(path, "d2", t1)?
+        let .Some(expired) = d2 else { assert false; return }
+        assert expired.status == "expired"
+        let answer_expired = answer_decision(path, "d2", "bob", "late", t1)?
+        assert !answer_expired.ok
+        assert answer_expired.plan == "Expired"
+        let cancel_expired = cancel_decision(path, "d2", t1)?
+        assert !cancel_expired.ok
+        assert cancel_expired.plan == "Expired"
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("\"status\":\"expired\"")
+
+        let r3 = raise_decision(path, "d3", "Cancel me", "alice", t1, 0u64)?
+        assert r3.ok
+        let c3 = cancel_decision(path, "d3", t1)?
+        assert c3.ok
+        let d3 = get_decision(path, "d3", t1)?
+        let .Some(cancelled) = d3 else { assert false; return }
+        assert cancelled.status == "cancelled"
+        let answer_cancelled = answer_decision(path, "d3", "bob", "late", t1)?
+        assert !answer_cancelled.ok
+        assert answer_cancelled.plan == "Conflict"
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv struct DecisionModelState { status: u64, version: u64 }
+
+@derive(Copy)
+priv struct DecisionModelCall { op: u64, expected: u64, ok: bool }
+
+@derive(Copy)
+priv struct DecisionModel {}
+
+impl verify.Model<DecisionModelState, DecisionModelCall> for DecisionModel {
+    fn init(_m: Self, mut out: Vec<DecisionModelState>) {
+        out.push(DecisionModelState { status: 0u64, version: 0u64 })
+    }
+    fn actions(_m: Self, _s: DecisionModelState, mut _out: Vec<DecisionModelCall>) {}
+    fn step(_m: Self, s: DecisionModelState, a: DecisionModelCall) -> Option<DecisionModelState> {
+        if a.op == 0u64 {
+            if s.version == 0u64 {
+                if a.ok { return .Some(DecisionModelState { status: 0u64, version: 1u64 }) } else { return .None }
+            }
+            if !a.ok { return .Some(s) }
+            return .None
+        }
+        if a.ok {
+            if s.version > 0u64 && s.status == 0u64 && s.version == a.expected {
+                return .Some(DecisionModelState { status: a.op, version: s.version + 1u64 })
+            }
+            return .None
+        }
+        if s.version > 0u64 && s.status == 0u64 && s.version == a.expected {
+            return .None
+        }
+        .Some(s)
+    }
+    fn check(_m: Self, _s: DecisionModelState, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<DecisionModelCall> for DecisionModel {
+    fn action_name(_m: Self, _a: DecisionModelCall) -> str { "decision-cas" }
+}
+
+priv fn decision_call(id: u16, start: u64, end: u64, client: u64, op: u64, expected: u64, ok: bool) -> verify.Call<DecisionModelCall> {
+    verify.Call.completed(id, start, end, client, DecisionModelCall { op: op, expected: expected, ok: ok })
+}
+
+test "concurrent decision raise answer cancel linearizable at most one terminal wins" {
+    let calls: Vec<verify.Call<DecisionModelCall>> = [
+        decision_call(1u16, 1u64, 2u64, 1u64, 0u64, 0u64, true),
+        decision_call(2u16, 3u64, 8u64, 1u64, 1u64, 1u64, true),
+        decision_call(3u16, 4u64, 9u64, 2u64, 1u64, 1u64, false),
+        decision_call(4u16, 5u64, 10u64, 3u64, 2u64, 1u64, false),
+        decision_call(5u16, 11u64, 12u64, 4u64, 2u64, 2u64, false),
+    ]
+    verify.spec<DecisionModel, DecisionModelState, DecisionModelCall>(DecisionModel {}).try_linearizable(calls, .{}).assert_proved()
+
+    let bad_answers: Vec<verify.Call<DecisionModelCall>> = [
+        decision_call(1u16, 1u64, 2u64, 1u64, 0u64, 0u64, true),
+        decision_call(2u16, 3u64, 8u64, 1u64, 1u64, 1u64, true),
+        decision_call(3u16, 4u64, 9u64, 2u64, 1u64, 1u64, true),
+    ]
+    verify.spec<DecisionModel, DecisionModelState, DecisionModelCall>(DecisionModel {}).try_linearizable(bad_answers, .{}).assert_violated()
+
+    let bad_cancel: Vec<verify.Call<DecisionModelCall>> = [
+        decision_call(1u16, 1u64, 2u64, 1u64, 0u64, 0u64, true),
+        decision_call(2u16, 3u64, 8u64, 1u64, 1u64, 1u64, true),
+        decision_call(3u16, 4u64, 9u64, 2u64, 2u64, 1u64, true),
+    ]
+    verify.spec<DecisionModel, DecisionModelState, DecisionModelCall>(DecisionModel {}).try_linearizable(bad_cancel, .{}).assert_violated()
+}
