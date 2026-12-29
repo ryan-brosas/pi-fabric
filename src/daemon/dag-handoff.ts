@@ -128,21 +128,25 @@ const nonEmptyString = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() ? value.trim() : undefined;
 
 const upstreamGitRoot = (entry: DaemonDagUpstreamEntry): string | undefined => {
-  const fromResult = nonEmptyString(asRecord(asRecord(entry.job?.result)?.worktree)?.gitRoot);
-  return fromResult ?? nonEmptyString(entry.fallbackWorktree?.gitRoot);
+  const result = asRecord(entry.job?.result);
+  return (
+    nonEmptyString(asRecord(result?.worktree)?.gitRoot) ??
+    nonEmptyString(asRecord(asRecord(result?.pipeline)?.merge)?.gitRoot) ??
+    nonEmptyString(entry.fallbackWorktree?.gitRoot)
+  );
 };
 
 const upstreamStartPoint = (entry: DaemonDagUpstreamEntry, targetGitRoot: string): string | undefined => {
   const result = asRecord(entry.job?.result);
-  const wt = asWorktreeMeta(result?.worktree) ?? entry.fallbackWorktree;
-  if (!wt?.branch) return undefined;
   const gitRoot = upstreamGitRoot(entry);
   if (gitRoot && gitRoot !== targetGitRoot) return undefined;
+  const wt = asWorktreeMeta(result?.worktree) ?? entry.fallbackWorktree;
   const merge = asRecord(asRecord(result?.pipeline)?.merge);
   if (merge?.merged === true) {
     const sha = nonEmptyString(merge.targetHead) ?? nonEmptyString(merge.commitSha);
-    if (sha) return sha;
+    if (sha && (gitRoot === targetGitRoot || (!gitRoot && Boolean(wt?.branch)))) return sha;
   }
+  if (!wt?.branch) return undefined;
   return `refs/heads/${wt.branch}`;
 };
 

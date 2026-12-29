@@ -686,6 +686,71 @@ describe("Wave 5 daemon integration", () => {
     expect(fs.existsSync(path.join(childWt.path, "gone.txt"))).toBe(false);
   }, 60_000);
 
+  it("chains downstream baseJobId and single dependsOn from an autoMerge-cleaned upstream targetHead", async () => {
+    const h = await startHarness(
+      createModelsFixture({
+        fast: (ctx) => {
+          const prompt = lastMessageText(ctx.messages);
+          if (prompt.includes("AUTO_MERGE_UPSTREAM")) {
+            return fauxAssistantMessage(
+              [
+                fauxToolCall("fabric_exec", {
+                  code: 'await pi.write({ path: "up-merged.txt", content: "from-auto-merge\\n" }); return "wrote";',
+                }),
+              ],
+              { stopReason: "toolUse" },
+            );
+          }
+          return fauxAssistantMessage("ok");
+        },
+      }),
+    );
+    const upstream = await h.client.factoryEnqueueJob({
+      prompt: "AUTO_MERGE_UPSTREAM",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: true,
+    });
+    const upDone = await settled(h, upstream.id);
+    expect((upDone.result as { worktree?: unknown }).worktree).toBeUndefined();
+    const merge = (
+      upDone.result as {
+        pipeline?: {
+          merge?: { merged?: boolean; cleanedUp?: boolean; targetHead?: string; gitRoot?: string };
+        };
+      }
+    ).pipeline?.merge;
+    expect(merge?.merged).toBe(true);
+    expect(merge?.cleanedUp).toBe(true);
+    expect(merge?.targetHead).toMatch(/^[0-9a-f]{40}$/);
+    expect(merge?.gitRoot).toBe(fs.realpathSync(h.repoDir));
+    expect(fs.readFileSync(path.join(h.repoDir, "up-merged.txt"), "utf8")).toBe("from-auto-merge\n");
+
+    const laterHead = commitFile(h.repoDir, "after-upstream.txt", "later\n");
+    expect(laterHead).not.toBe(merge!.targetHead);
+
+    const byBaseJob = await h.client.factoryEnqueueJob({
+      prompt: "CHAIN_BY_BASE_JOB",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      baseJobId: upstream.id,
+    });
+    const byDependsOn = await h.client.factoryEnqueueJob({
+      prompt: "CHAIN_BY_DEPENDS_ON",
+      cwd: h.repoDir,
+      worktree: true,
+      autoMerge: false,
+      dependsOn: [upstream.id],
+    });
+    for (const job of [byBaseJob, byDependsOn]) {
+      const wt = worktreeOf(await settled(h, job.id));
+      expect(wt.baseRef).toBe(merge!.targetHead);
+      expect(fs.readFileSync(path.join(wt.path, "up-merged.txt"), "utf8")).toBe("from-auto-merge\n");
+      expect(fs.existsSync(path.join(wt.path, "after-upstream.txt"))).toBe(false);
+    }
+  }, 90_000);
+
   it.skipIf(!bwrapAvailable)("applies the shard-default bashSandbox to execBash without a conversationId", async () => {
     const h = await startHarness(createModelsFixture({ fast: () => fauxAssistantMessage("ok") }), {
       config: { agents: { sharedDaemon: { bashSandbox: "bwrap" } } },

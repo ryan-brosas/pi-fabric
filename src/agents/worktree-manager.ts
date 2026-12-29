@@ -84,6 +84,7 @@ export interface AgentWorktreeMergeVerifyOptions {
 export interface AgentWorktreeMergeResult {
   merged: boolean;
   strategy: AgentWorktreeMergeStrategy;
+  gitRoot?: string;
   branch: string;
   targetBranch: string;
   targetHead?: string;
@@ -1041,6 +1042,7 @@ export class WorktreeManager {
           strategy,
           branch: lease.branch,
           targetBranch,
+          gitRoot: lease.gitRoot,
           dryRun: true,
           ...(postMergeVerifyAttempt ? { postMergeVerify: postMergeVerifyAttempt } : {}),
         };
@@ -1088,6 +1090,7 @@ export class WorktreeManager {
         strategy,
         branch: lease.branch,
         targetBranch,
+        gitRoot: lease.gitRoot,
         targetHead,
         ...(cleanedUp ? { cleanedUp: true } : {}),
         ...(committed ? { committed: true as const, ...(commitSha ? { commitSha } : {}) } : {}),

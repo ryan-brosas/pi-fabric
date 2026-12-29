@@ -344,4 +344,66 @@ describe("resolveUpstreamWorktreeStartPoint", () => {
       }),
     ).toBe("refs/heads/fabric/fallback");
   });
+
+  it("chains cleaned-up merged upstreams via merge.gitRoot while failing closed across repos or without provenance", () => {
+    const cleanedMerge = {
+      pipeline: {
+        merge: {
+          merged: true,
+          gitRoot: target,
+          targetHead: "m".repeat(40),
+          cleanedUp: true,
+        },
+      },
+    };
+    expect(
+      resolveUpstreamWorktreeStartPoint({
+        job: makeJob({ dependsOn: ["up-a"] }),
+        upstreams: [upstream("up-a", cleanedMerge)],
+        targetGitRoot: target,
+      }),
+    ).toBe("m".repeat(40));
+    expect(
+      resolveUpstreamWorktreeStartPoint({
+        job: makeJob({ dependsOn: ["up-a"], payload: { baseJobId: "up-a" } }),
+        upstreams: [upstream("up-a", cleanedMerge)],
+        targetGitRoot: target,
+      }),
+    ).toBe("m".repeat(40));
+
+    const otherRepoMerge = {
+      pipeline: {
+        merge: {
+          merged: true,
+          gitRoot: "/other-repo",
+          targetHead: "o".repeat(40),
+          cleanedUp: true,
+        },
+      },
+    };
+    expect(
+      resolveUpstreamWorktreeStartPoint({
+        job: makeJob({ dependsOn: ["up-a"] }),
+        upstreams: [upstream("up-a", otherRepoMerge)],
+        targetGitRoot: target,
+      }),
+    ).toBeUndefined();
+
+    const noGitRootMerge = {
+      pipeline: {
+        merge: {
+          merged: true,
+          targetHead: "n".repeat(40),
+          cleanedUp: true,
+        },
+      },
+    };
+    expect(
+      resolveUpstreamWorktreeStartPoint({
+        job: makeJob({ dependsOn: ["up-a"] }),
+        upstreams: [upstream("up-a", noGitRootMerge)],
+        targetGitRoot: target,
+      }),
+    ).toBeUndefined();
+  });
 });
