@@ -1,0 +1,610 @@
+namespace native_proxy.tty_unix
+
+priv fn string_env(name: str) -> str needs { std.sys.Env } { std.os.env(name) ?? "" }
+
+priv fn raw_write(fd: i32, text: str) needs { native_proxy.Posix } {
+    let _ = native_proxy.Posix.write(fd, std.bytes.of_str(text))
+}
+
+priv fn fallback(dist: str, args: [str]) -> u8 needs { native_proxy.Posix, std.sys.Env } {
+    let node = string_env("PI_FABRIC_NODE")
+    if node.is_empty() { node = "node" }
+    let cli = std.path.join(dist, "cli/index.js")
+    let packed = std.bytes.Bytes.new()
+    packed.push_str(node)
+    packed.push_byte(0)
+    packed.push_str(cli)
+    packed.push_byte(0)
+    for arg in args { packed.push_str(arg); packed.push_byte(0) }
+    let _ = native_proxy.Posix.exec(packed, b"", 0)
+    raw_write(2, "pi-fabric: failed to execute node fallback\n")
+    127
+}
+
+priv fn cwd() -> str needs { native_proxy.Posix } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = native_proxy.Posix.cwd(mut buf.items.slice_mut(0, buf.len()))
+    if n < 0 { return "/" }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? "/"
+}
+
+priv fn resolve_path(path: str, here: str) -> str needs { std.sys.Env } {
+    let value = path.clone()
+    let home = string_env("HOME")
+    if home.is_empty() { home = "/" }
+    if value == "~" { value = home }
+    else if value.starts_with("~/") {
+        let rest = value[2..].clone()
+        value = std.path.join(home, rest)
+    }
+    if value.starts_with("/") { std.path.normalize(value) }
+    else { std.path.normalize(std.path.join(here, value)) }
+}
+
+priv fn number(s: str, default: u64) -> u64 { std.num.parse_u64(s.trim()) ?? default }
+priv fn env_number(name: str, default: u64, min: u64, max: u64) -> u64 needs { std.sys.Env } {
+    let n = number(string_env(name), default)
+    if n < min { default } else { std.num.min(n, max) }
+}
+
+priv struct Owner {
+    priv pid: u32 = 0
+    priv version: u64 = 0
+    priv windows: u64 = 0
+    priv max_windows: u64 = 256
+    priv token: str = ""
+    priv socket: str = ""
+}
+
+priv fn shard_dir(base: str, shard: u64) -> str {
+    if shard == 0 { base.clone() } else { "${base}-s${shard}" }
+}
+
+priv fn owner(base: str, shard: u64) -> Option<Owner> needs { native_proxy.Posix, std.sys.Fs } {
+    let data = std.sys.Fs.read_text(std.path.join(shard_dir(base, shard), "owner.env")) ?? ""
+    let info = Owner {}
+    for line in data.lines() {
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let key = line[0..eq]
+        let value = line[eq + 1..].trim()
+        if key == "v" { info.version = number(value, 0) }
+        else if key == "pid" {
+            let n = number(value, 0)
+            if n <= std.u32.MAX.to_u64() { info.pid = n.to_u32() }
+        }
+        else if key == "windows" { info.windows = number(value, 0) }
+        else if key == "max_windows" { info.max_windows = number(value, 256) }
+        else if key == "token" { info.token = value.clone() }
+        else if key == "socket" { info.socket = value.clone() }
+    }
+    if info.version != 1 || info.pid == 0 || info.token.is_empty() || info.socket.is_empty() { return .None }
+    if native_proxy.Posix.alive(info.pid, std.bytes.of_str(info.socket)) == 0 { return .None }
+    .Some(move info)
+}
+
+priv fn select_shard(base: str, max_shards: u64, max_windows: u64) -> u64 needs { native_proxy.Posix, std.sys.Fs } {
+    for i in 0..max_shards {
+        let .Some(o) = owner(base, i) else { return i }
+        let cap = if o.max_windows > 0 { o.max_windows } else { max_windows }
+        if o.windows < cap || i + 1 == max_shards { return i }
+    }
+    0
+}
+
+priv fn frame(fd: i32, tag: u8, body: [u8]) -> bool needs { native_proxy.Posix } {
+    let hdr = native_proxy.tty_proto.header(tag, body.len().to_u32())
+    native_proxy.Posix.write(fd, hdr) == 0 && native_proxy.Posix.write(fd, body) == 0
+}
+
+priv struct Settings {
+    priv dist: str
+    priv agent: str
+    priv base: str
+    priv hash: str
+    priv max_shards: u64
+    priv max_windows: u64
+}
+
+priv fn connect(base: str, shard: u64) -> i32 needs { native_proxy.Posix, std.sys.Fs } {
+    let .Some(o) = owner(base, shard) else { return -1 }
+    let fd = native_proxy.Posix.connect(std.bytes.of_str(o.socket))
+    if fd < 0 { return -1 }
+    let _ = native_proxy.Posix.socket_timeout(fd, 1)
+    let .Some(auth) = native_proxy.tty_proto.auth_payload(o.token) else {
+        let _ = native_proxy.Posix.close(fd)
+        return -1
+    }
+    if native_proxy.Posix.write(fd, b"PFU2") != 0 || !frame(fd, native_proxy.tty_proto.C_AUTH, auth) {
+        let _ = native_proxy.Posix.close(fd)
+        return -1
+    }
+    let hdr = Vec.filled<u8>(5, 0)
+    if native_proxy.Posix.read_full(fd, mut hdr.items.slice_mut(0, 5)) != 5 {
+        let _ = native_proxy.Posix.close(fd)
+        return -1
+    }
+    let .Some(h) = native_proxy.tty_proto.parse_header(hdr) else {
+        let _ = native_proxy.Posix.close(fd)
+        return -1
+    }
+    if h.tag != native_proxy.tty_proto.H_AUTH_OK || h.len != 4 {
+        let _ = native_proxy.Posix.close(fd)
+        return -1
+    }
+    let pid = Vec.filled<u8>(4, 0)
+    if native_proxy.Posix.read_full(fd, mut pid.items.slice_mut(0, 4)) != 4 {
+        let _ = native_proxy.Posix.close(fd)
+        return -1
+    }
+    let _ = native_proxy.Posix.socket_timeout(fd, 0)
+    fd
+}
+
+priv fn append_arg(mut out: std.bytes.Bytes, value: str) { out.push_str(value); out.push_byte(0) }
+
+priv fn start_host(cfg: Settings, shard: u64, log: str) -> i32 needs { native_proxy.Posix, std.sys.Env } {
+    let node = string_env("PI_FABRIC_NODE")
+    if node.is_empty() { node = "node" }
+    let args = std.bytes.Bytes.new()
+    append_arg(mut args, node)
+    append_arg(mut args, std.path.join(cfg.dist, "cli/host/bootstrap.js"))
+    append_arg(mut args, "--agent-dir")
+    append_arg(mut args, cfg.agent)
+    append_arg(mut args, "--runtime-dir")
+    append_arg(mut args, cfg.base)
+    append_arg(mut args, "--build-hash")
+    append_arg(mut args, cfg.hash)
+    append_arg(mut args, "--shard-index")
+    append_arg(mut args, "${shard}")
+    append_arg(mut args, "--max-shards")
+    append_arg(mut args, "${cfg.max_shards}")
+    append_arg(mut args, "--max-windows")
+    append_arg(mut args, "${cfg.max_windows}")
+    native_proxy.Posix.spawn_host(args, std.bytes.of_str(log))
+}
+
+priv fn ensure_connected(cfg: Settings, shard: u64) -> i32 needs { native_proxy.Posix, std.sys.Env, std.sys.Fs } {
+    let existing = connect(cfg.base, shard)
+    if existing >= 0 { return existing }
+    let dir = shard_dir(cfg.base, shard)
+    let _ = native_proxy.Posix.mkdir_private(std.bytes.of_str(dir))
+    let lock = std.path.join(dir, "start.lock")
+    let log = std.path.join(dir, "host.log")
+    let deadline = native_proxy.Posix.now_ms() + 20000
+    while native_proxy.Posix.now_ms() < deadline {
+        let current = connect(cfg.base, shard)
+        if current >= 0 { return current }
+        native_proxy.Posix.stale_lock(std.bytes.of_str(lock), 15)
+        if native_proxy.Posix.lock(std.bytes.of_str(lock)) == 0 {
+            let current = connect(cfg.base, shard)
+            if current >= 0 {
+                let _ = native_proxy.Posix.unlink(std.bytes.of_str(lock))
+                return current
+            }
+            let child = start_host(cfg, shard, log)
+            if child < 0 {
+                let _ = native_proxy.Posix.unlink(std.bytes.of_str(lock))
+                return -1
+            }
+            while native_proxy.Posix.now_ms() < deadline {
+                let ready = connect(cfg.base, shard)
+                if ready >= 0 {
+                    let _ = native_proxy.Posix.unlink(std.bytes.of_str(lock))
+                    return ready
+                }
+                if native_proxy.Posix.worker_reap(child, 0) != 0 { break }
+                let _ = native_proxy.Posix.job_poll(-1, 30)
+            }
+            let _ = native_proxy.Posix.unlink(std.bytes.of_str(lock))
+            return connect(cfg.base, shard)
+        }
+        let _ = native_proxy.Posix.job_poll(-1, 30)
+    }
+    connect(cfg.base, shard)
+}
+
+priv fn dims() -> u32 needs { native_proxy.Posix, std.sys.Env } {
+    let size = native_proxy.Posix.size()
+    if size != 0 { return size }
+    let cols = env_number("COLUMNS", 80, 1, 65535).to_u32()
+    let rows = env_number("LINES", 24, 1, 65535).to_u32()
+    (cols << 16) | rows
+}
+
+priv fn dimensions_frame(fd: i32, tag: u8) needs { native_proxy.Posix, std.sys.Env } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(dims())
+    let _ = frame(fd, tag, out)
+}
+
+priv fn env_pairs() -> Vec<native_proxy.window_env.EnvPair> needs { native_proxy.Posix } {
+    let result: Vec<native_proxy.window_env.EnvPair> = []
+    let index: u64 = 0
+    let buf = Vec.filled<u8>(131072, 0)
+    loop {
+        let n = native_proxy.Posix.env_at(index, mut buf.items.slice_mut(0, buf.len()))
+        if n < 0 { break }
+        index += 1
+        if n.to_u64() > buf.len() { continue }
+        let end = n.to_u64()
+        let eq: u64 = 0
+        while eq < end && buf[eq] != '=' { eq += 1 }
+        if eq == end { continue }
+        let .Ok(name) = try std.text.from_utf8_slice(buf[0..eq]) else { continue }
+        result.push(native_proxy.window_env.EnvPair { name: move name, value: buf.slice(eq + 1, end) })
+    }
+    result
+}
+
+priv fn attach(args: [str], window: str, resume: str) -> Vec<u8> needs { native_proxy.Posix, std.sys.Env } {
+    let argv: Vec<str> = []
+    for arg in args { argv.push(arg.clone()) }
+    let size = dims()
+    let flags: u8 = 0
+    if !string_env("SSH_CONNECTION").is_empty() || !string_env("SSH_TTY").is_empty() { flags |= 1 }
+    if native_proxy.Posix.is_macos() != 0 && string_env("TERM_PROGRAM") == "Apple_Terminal" { flags |= 2 }
+    if std.sys.Env.var("PI_PROGRAM_STATUS").is_some() { flags |= 4 }
+    let timeout = number(string_env("PI_TUI_ESC_TIMEOUT"), 0)
+    let t = if timeout > 0 && timeout < 60000 { timeout.to_u32() } else { 0 }
+    let a = native_proxy.tty_proto.Attach {
+        columns: (size >> 16).to_u16(), rows: size.to_u16(), cwd: cwd(), args: move argv,
+        window_id: window.clone(), resume_token: resume.clone(), env_flags: flags, escape_timeout_ms: t,
+        term: string_env("TERM"), term_program: string_env("TERM_PROGRAM"), color_term: string_env("COLORTERM"),
+        program_status: string_env("PI_PROGRAM_STATUS"), window_env_spec: string_env("PI_FABRIC_WINDOW_ENV"),
+        env_pairs: env_pairs(),
+    }
+    native_proxy.tty_proto.attach_payload(a)
+}
+
+priv fn be16(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 8) | data[at + 1].to_u64()
+}
+priv fn be32(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) |
+    (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+priv fn lossy_text(data: [u8]) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data)
+    let value = std.bytes.Bytes.into_vec(move bytes)
+    std.Vec.into_str_lossy(move value)
+}
+
+// Editor commands follow shlex-style quoting; expansion and shell evaluation
+// are deliberately not performed.
+priv fn editor_args(command: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let index: u64 = 0
+    while index < command.len() {
+        while index < command.len() && (command.byte(index) == ' ' || command.byte(index) == '\t' || command.byte(index) == '\n') { index += 1 }
+        if index == command.len() { break }
+        let word = std.bytes.Bytes.new()
+        let quote: u8 = 0
+        while index < command.len() {
+            let c = command.byte(index)
+            if c == 0 { return .None }
+            if quote == 0 && (c == ' ' || c == '\t' || c == '\n') { break }
+            if quote == 0 && (c == '\'' || c == '"') { quote = c; index += 1; continue }
+            if quote != 0 && c == quote { quote = 0; index += 1; continue }
+            if c == '\\' && quote != '\'' {
+                index += 1
+                if index == command.len() { return .None }
+                let next = command.byte(index)
+                if next == 0 { return .None }
+                if quote == '"' && next != '"' && next != '\\' && next != '$' && next != '`' && next != '\n' { word.push_byte('\\') }
+                if next != '\n' { word.push_byte(next) }
+                index += 1
+                continue
+            }
+            word.push_byte(c)
+            index += 1
+        }
+        if quote != 0 { return .None }
+        let .Ok(text) = try word.to_str() else { return .None }
+        words.push(move text)
+    }
+    if words.is_empty() || words[0].is_empty() { .None } else { .Some(move words) }
+}
+
+priv fn editor_result(fd: i32, id: u32, status: u8, message: str, content: [u8], has_content: bool) -> bool needs { native_proxy.Posix } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_be(id)
+    payload.push_byte(status)
+    let msg_len = std.num.min(message.len(), 256)
+    payload.push_u32_be(msg_len.to_u32())
+    payload.push_bytes(std.bytes.of_str(message)[0..msg_len])
+    payload.push_byte(if has_content { 1 } else { 0 })
+    payload.push_bytes(content)
+    frame(fd, native_proxy.tty_proto.C_EDITOR_RESULT, payload)
+}
+
+priv fn handle_editor(fd: i32, data: [u8]) -> bool needs { native_proxy.Posix, std.sys.Env } {
+    if data.len() < 10 { return false }
+    let id = be32(data, 0).to_u32()
+    let cmd_len = be16(data, 4)
+    if cmd_len > data.len() - 6 { return false }
+    let offset = 6 + cmd_len
+    if data.len() - offset < 4 { return false }
+    let cwd_len = be32(data, offset)
+    offset += 4
+    if cwd_len > data.len() - offset { return false }
+    let command = lossy_text(data[6..6 + std.num.min(cmd_len, 1023)])
+    let dir = lossy_text(data[offset..offset + std.num.min(cwd_len, 4095)])
+    offset += cwd_len
+    if command.is_empty() { command = string_env("VISUAL") }
+    if command.is_empty() { command = string_env("EDITOR") }
+    if command.is_empty() {
+        return editor_result(fd, id, 2, "No external editor configured ($$VISUAL, $$EDITOR, or settings.externalEditor)", b"", false)
+    }
+    let .Some(args) = editor_args(command) else { return editor_result(fd, id, 2, "Invalid external editor command", b"", false) }
+    let packed = std.bytes.Bytes.new()
+    for arg in args { packed.push_str(arg); packed.push_byte(0) }
+    let result = native_proxy.Posix.editor(packed, std.bytes.of_str(dir), data[offset..])
+    if result < 0 {
+        if result <= -1000 {
+            let code = -1000 - result
+            return editor_result(fd, id, 1, "External editor exited with status ${code}", b"", false)
+        }
+        if result == -2 { return editor_result(fd, id, 1, "External editor terminated by signal", b"", false) }
+        return editor_result(fd, id, 2, "Failed to launch external editor", b"", false)
+    }
+    let size = native_proxy.Posix.file_size(result)
+    if size < 0 || size.to_u64() > native_proxy.tty_proto.MAX_FRAME - 16 {
+        let _ = native_proxy.Posix.close(result)
+        return editor_result(fd, id, 2, "Failed to read edited prompt file", b"", false)
+    }
+    let content = Vec.filled<u8>(size.to_u64(), 0)
+    let n = native_proxy.Posix.read_full(result, mut content.items.slice_mut(0, content.len()))
+    let _ = native_proxy.Posix.close(result)
+    if n != size { return editor_result(fd, id, 2, "Failed to read edited prompt file", b"", false) }
+    editor_result(fd, id, 0, "", content, true)
+}
+
+priv fn handle_reexec(data: [u8]) -> u8 needs { native_proxy.Posix, std.sys.Env } {
+    let .Some(r) = native_proxy.tty_proto.decode_reexec(data) else {
+        raw_write(2, "pi-fabric: malformed reexec frame from interactive host\n")
+        return 1
+    }
+    let bin = string_env("PI_FABRIC_REEXEC_BIN")
+    if bin.is_empty() { bin = "pi-fabric" }
+    let packed = std.bytes.Bytes.new()
+    packed.push_str(bin)
+    packed.push_byte(0)
+    for arg in r.args { packed.push_str(arg); packed.push_byte(0) }
+    let _ = native_proxy.Posix.exec(packed, std.bytes.of_str(r.cwd), 1)
+    let diagnostic = "pi-fabric: could not reopen the session on the new build. Resume with:\npi-fabric"
+    for arg in r.args { diagnostic.push(" "); diagnostic.push(native_proxy.tty_proto.shell_quote(arg)) }
+    diagnostic.push("\n")
+    raw_write(2, diagnostic)
+    1
+}
+
+priv fn close_fd(fd: i32) needs { native_proxy.Posix } { let _ = native_proxy.Posix.close(fd) }
+
+@derive(Copy)
+priv enum SessionResult {
+    Exit(u8)
+    Redirect(u64)
+    Fallback
+}
+
+priv fn session_inner(fd: i32, cfg: Settings, args: [str], window: str, resume: str, redirects: u64) -> SessionResult needs { native_proxy.Posix, std.sys.Env } {
+    if !frame(fd, native_proxy.tty_proto.C_ATTACH, attach(args, window, resume)) { return .Fallback }
+    let input_active = false
+    let suspended = false
+    loop {
+        let events = native_proxy.Posix.poll(fd, if input_active && !suspended { 1 } else { 0 })
+        if events < 0 { return .Exit(0) }
+        if (events & 4) != 0 {
+            let signals = Vec.filled<u8>(64, 0)
+            let n = native_proxy.Posix.signals(mut signals.items.slice_mut(0, 64))
+            if n > 0 {
+                for i in 0..n.to_u64() {
+                    let ch = signals[i]
+                    if ch == 'T' { let _ = frame(fd, native_proxy.tty_proto.C_SIGNAL, b"\x01") }
+                    else if ch == 'H' { let _ = frame(fd, native_proxy.tty_proto.C_SIGNAL, b"\x02") }
+                    else if ch == 'W' && !suspended { dimensions_frame(fd, native_proxy.tty_proto.C_RESIZE) }
+                    else if ch == 'C' && suspended {
+                        suspended = false
+                        native_proxy.Posix.resume()
+                        dimensions_frame(fd, native_proxy.tty_proto.C_RESUMED)
+                    }
+                }
+            }
+        }
+        if (events & 2) != 0 {
+            let buf = Vec.filled<u8>(4096, 0)
+            let n = native_proxy.Posix.read(0, mut buf.items.slice_mut(0, 4096))
+            if n > 0 {
+                if !frame(fd, native_proxy.tty_proto.C_INPUT, buf[0..n.to_u64()]) { return .Exit(0) }
+            } else { input_active = false }
+        }
+        if (events & 1) == 0 { continue }
+        let hdr = Vec.filled<u8>(5, 0)
+        if native_proxy.Posix.read_full(fd, mut hdr.items.slice_mut(0, 5)) != 5 {
+            native_proxy.Posix.raw(0)
+            let _ = native_proxy.Posix.write(1, b"\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h")
+            return .Exit(0)
+        }
+        let .Some(h) = native_proxy.tty_proto.parse_header(hdr) else {
+            raw_write(2, "pi-fabric: oversized frame from interactive host\n")
+            return .Exit(1)
+        }
+        let len = h.len.to_u64()
+        if h.tag == native_proxy.tty_proto.H_OUTPUT {
+            let buf = Vec.filled<u8>(native_proxy.tty_proto.CHUNK_CAP, 0)
+            let remaining = len
+            while remaining > 0 {
+                let count = std.num.min(remaining, buf.len())
+                if native_proxy.Posix.read_full(fd, mut buf.items.slice_mut(0, count)) != count.to_i64() { return .Exit(0) }
+                if native_proxy.Posix.write(1, buf[0..count]) != 0 { return .Exit(0) }
+                remaining -= count
+            }
+            continue
+        }
+        let data = Vec.filled<u8>(len, 0)
+        if native_proxy.Posix.read_full(fd, mut data.items.slice_mut(0, len)) != len.to_i64() { return .Exit(0) }
+        if h.tag == native_proxy.tty_proto.H_RAW_MODE {
+            if len != 1 { return .Exit(0) }
+            input_active = data[0] != 0
+            native_proxy.Posix.raw(if input_active { 1 } else { 0 })
+        } else if h.tag == native_proxy.tty_proto.H_SUSPEND {
+            native_proxy.Posix.raw(0)
+            input_active = false
+            suspended = true
+            if native_proxy.Posix.suspend() != 0 {
+                suspended = false
+                native_proxy.Posix.resume()
+                dimensions_frame(fd, native_proxy.tty_proto.C_RESUMED)
+            }
+        } else if h.tag == native_proxy.tty_proto.H_OPEN_EDITOR {
+            native_proxy.Posix.raw(0)
+            input_active = false
+            if !handle_editor(fd, data) { return .Exit(0) }
+        } else if h.tag == native_proxy.tty_proto.H_REDIRECT {
+            if len != 2 { return .Exit(1) }
+            let next = be16(data, 0)
+            if redirects >= cfg.max_shards || next >= cfg.max_shards {
+                raw_write(2, "pi-fabric: interactive host redirect limit exceeded\n")
+                return .Exit(1)
+            }
+            return .Redirect(next)
+        } else if h.tag == native_proxy.tty_proto.H_REEXEC {
+            let _ = native_proxy.Posix.write(1, b"\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h")
+            native_proxy.Posix.raw(0)
+            return .Exit(handle_reexec(data))
+        } else if h.tag == native_proxy.tty_proto.H_EXIT {
+            if len < 12 { return .Exit(1) }
+            let code = be32(data, 0).to_u8()
+            let stderr_len = be32(data, 4)
+            if stderr_len > len - 8 { return .Exit(code) }
+            if stderr_len > 0 {
+                let _ = native_proxy.Posix.write(2, data[8..8 + stderr_len])
+                if data[8 + stderr_len - 1] != '\n' { raw_write(2, "\n") }
+            }
+            let offset = 8 + stderr_len
+            if len - offset >= 4 {
+                let resume_len = be32(data, offset)
+                offset += 4
+                if resume_len > 0 && resume_len <= len - offset {
+                    raw_write(1, "\x1b[2mTo resume this session:\x1b[0m\n")
+                    let _ = native_proxy.Posix.write(1, data[offset..offset + resume_len])
+                    raw_write(1, "\n")
+                }
+            }
+            return .Exit(code)
+        } else if h.tag == native_proxy.tty_proto.H_ERROR {
+            raw_write(2, "pi-fabric: ")
+            let _ = native_proxy.Posix.write(2, data)
+            raw_write(2, "\n")
+            return .Exit(1)
+        } else if h.tag == native_proxy.tty_proto.H_DETACHED {
+            if len >= 2 {
+                let win_len = be16(data, 0)
+                if win_len <= len - 2 && len - 2 - win_len >= 2 {
+                    let pos = 2 + win_len
+                    let sess_len = be16(data, pos)
+                    if sess_len <= len - pos - 2 {
+                        let win = std.text.from_utf8_slice(data[2..pos]) ?? ""
+                        let sess = std.text.from_utf8_slice(data[pos + 2..pos + 2 + sess_len]) ?? ""
+                        raw_write(1, "\x1b[2mDetached interactive window ${win} (session ${sess}). Reattach with:\x1b[0m\npi-fabric --attach-ui ${win}\n")
+                    }
+                }
+            }
+            return .Exit(0)
+        }
+    }
+}
+
+priv fn session(fd: i32, cfg: Settings, args: [str], window: str, resume: str) -> Option<u8> needs { native_proxy.Posix, std.sys.Env, std.sys.Fs } {
+    defer native_proxy.Posix.raw(0)
+    let current = fd
+    let redirects: u64 = 0
+    loop {
+        let result = session_inner(current, cfg, args, window, resume, redirects)
+        close_fd(current)
+        match result {
+            .Exit(code) => { return .Some(code) }
+            .Fallback => { return .None }
+            .Redirect(next) => {
+                redirects += 1
+                current = ensure_connected(cfg, next)
+                if current < 0 { return .None }
+            }
+        }
+    }
+}
+
+pub fn run(args: [str]) -> u8 needs { native_proxy.Posix, std.sys.Env, std.sys.Fs } {
+    native_proxy.Posix.ignore_sigpipe()
+    let here = cwd()
+    let dist = string_env("PI_FABRIC_DIST_DIR")
+    if dist.is_empty() {
+        let buf = Vec.filled<u8>(4096, 0)
+        let n = native_proxy.Posix.executable(mut buf.items.slice_mut(0, buf.len()))
+        if n < 0 { return 1 }
+        let text = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+        let parent = std.path.parent(text) ?? ""
+        dist = std.path.parent(parent) ?? ""
+    } else { dist = resolve_path(dist, here) }
+    if native_proxy.tty_proto.node_fallback(args, string_env("PI_FABRIC_SHARED_HOST"), string_env("PI_FABRIC_NATIVE_ALLOW_NON_TTY"), native_proxy.Posix.is_stdio_tty() != 0) {
+        return fallback(dist, args)
+    }
+    let hash = std.sys.Fs.read_text(std.path.join(dist, "cli/host/build-hash.txt")) ?? ""
+    if !native_proxy.tty_proto.valid_build_hash(hash) { return fallback(dist, args) }
+    hash = hash.trim()
+    let agent = string_env("PI_CODING_AGENT_DIR")
+    if agent.is_empty() { agent = string_env("PI_FABRIC_AGENT_DIR") }
+    if agent.is_empty() { agent = "~/.pi/agent" }
+    let window = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" { break }
+        if arg == "--agent-dir" && i + 1 < args.len() { i += 1; agent = args[i].clone() }
+        else if arg.starts_with("--agent-dir=") { agent = arg[12..].clone() }
+        else if arg == "--attach-ui" && i + 1 < args.len() { i += 1; window = args[i].clone() }
+        else if arg.starts_with("--attach-ui=") { window = arg[12..].clone() }
+        i += 1
+    }
+    agent = resolve_path(agent, here)
+    let base = string_env("PI_FABRIC_UI_HOST_DIR")
+    if base.is_empty() {
+        let tmp = string_env("TMPDIR")
+        if tmp.is_empty() { tmp = "/tmp" }
+        let digest = native_proxy.sha256.hex_prefix(std.bytes.of_str(agent), 8)
+        let uid = native_proxy.Posix.uid()
+        let leaf = "pf-ui-${uid}-${digest}-${hash[0..8]}"
+        base = std.path.join(tmp, leaf)
+        if std.path.join("${base}-s63", "h.sock").len() >= 100 { base = std.path.join("/tmp", leaf) }
+    } else { base = resolve_path(base, here) }
+    let max_shards = env_number("PI_FABRIC_UI_HOST_SHARDS", 8, 1, 64)
+    let max_windows = env_number("PI_FABRIC_UI_HOST_MAX_WINDOWS", 256, 1, 100000)
+    let shard = select_shard(base, max_shards, max_windows)
+    if window.starts_with("s") {
+        let dash = window.find("-") ?? window.len()
+        if dash > 1 && dash < window.len() {
+            let pinned = number(window[1..dash], 64)
+            if pinned < 64 { shard = pinned }
+        }
+    }
+    let cfg = Settings { dist: dist.clone(), agent: agent.clone(), base: base.clone(), hash: hash.clone(), max_shards, max_windows }
+    let fd = ensure_connected(cfg, shard)
+    if fd < 0 { return fallback(dist, args) }
+    if native_proxy.Posix.setup_signals() != 0 { close_fd(fd); return fallback(dist, args) }
+    let resume = string_env("PI_PROGRAM_RESUME_TOKEN")
+    if !resume.is_empty() { let _ = native_proxy.Posix.unset(b"PI_PROGRAM_RESUME_TOKEN") }
+    let .Some(code) = session(fd, cfg, args, window, resume) else { return fallback(dist, args) }
+    code
+}
+
+test "editor command tokenization does not invoke a shell" {
+    let .Some(args) = editor_args("\"/a b\" 'c d' \"x\\yz\" one\\ two ''") else { assert false; return }
+    assert args.len() == 5
+    assert args[0] == "/a b" && args[1] == "c d" && args[2] == "x\\yz"
+    assert args[3] == "one two" && args[4] == ""
+    assert editor_args("'unfinished").is_none()
+    assert editor_args("bad\x00name").is_none()
+}
