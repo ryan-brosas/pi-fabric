@@ -7,7 +7,10 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
+  getCurrentSystemPrompt,
+  getCurrentTools,
 } from "@earendil-works/pi-ai";
+import type { ExtensionFactory, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   clearExtensionClassifierCache,
@@ -318,6 +321,76 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(responseCount).toBeGreaterThanOrEqual(2);
   });
 
+  it("advertises only the conversation's model tools while retaining program tools", async () => {
+    const root = makeTempDir("pf-tool-visibility-");
+    const options = {
+      agentDir: path.join(root, "agent"),
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "toolvis1",
+    };
+    const models = createModels();
+    const faux = fauxProvider({ provider: "offline", models: [{ id: "test", reasoning: false }], tokensPerSecond: 100_000 });
+    models.setProvider(faux.provider);
+    let toolInfos: ToolInfo[] = [];
+    const requests: { model: string[]; prompt: string }[] = [];
+    faux.setResponses(Array.from({ length: 5 }, () => ({ messages }) => {
+      requests.push({
+        model: getCurrentTools(messages).map((tool) => tool.name).sort(),
+        prompt: getCurrentSystemPrompt(messages),
+      });
+      return fauxAssistantMessage("delivered");
+    }));
+    const server = await FabricDaemonServer.start({
+      ...options, models, inProcessShards: true, maxShards: 1, idleExitMs: 0,
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+      piExtensionFactories: [{
+        name: "visibility-probe",
+        factory: (pi) => {
+          pi.registerTool({
+            name: "custom_ping", label: "Ping", description: "Offline probe", parameters: Type.Object({}),
+            execute: async () => ({ content: [{ type: "text", text: "pong" }], details: {} }),
+          });
+          pi.on("before_agent_start", () => {
+            const active = pi.getActiveTools().sort();
+            toolInfos = pi.getAllTools();
+            const all = toolInfos.map((tool) => tool.name).sort();
+            return { systemPrompt: `Hook tools: ${JSON.stringify({ active, all })}` };
+          });
+        },
+      }],
+    });
+    cleanups.push(() => server.close());
+    const client = await FabricDaemonClient.connectExisting(options);
+    if (!client) throw new Error("Daemon client did not connect");
+    cleanups.push(() => client.close());
+
+    const turn = async (conversationId: string, active: string[], all = active) => {
+      await client.submit({ conversationId, content: "hello" });
+      expect(await client.wait(conversationId, 15_000)).toMatchObject({ status: "done", text: "delivered" });
+      const request = requests.shift();
+      expect(request?.model).toEqual(active);
+      expect(request?.prompt).toContain(`Hook tools: ${JSON.stringify({ active, all })}`);
+    };
+    const direct = await client.createConversation({ cwd: root, tools: ["read", "custom_ping"], fullCodeMode: false });
+    const limited = await client.createConversation({ cwd: root, tools: ["read"], fullCodeMode: false });
+    const full = await client.createConversation({ cwd: root, tools: ["read"], fullCodeMode: true });
+    await turn(direct.id, ["custom_ping", "read"]);
+    await turn(limited.id, ["read"]);
+    expect(toolInfos).toMatchObject([{ name: "read", exposure: "direct" }]);
+    await turn(full.id, ["fabric_exec"], ["fabric_exec", "read"]);
+    expect(toolInfos.find((tool) => tool.name === "fabric_exec")).toMatchObject({
+      exposure: "model-only",
+      parameters: { properties: { code: { type: "string" } } },
+    });
+    expect(toolInfos.find((tool) => tool.name === "read")?.exposure).toBe("codemode");
+    await client.configure({ conversationId: limited.id, tools: ["read", "custom_ping"] });
+    await turn(limited.id, ["custom_ping", "read"]);
+    await client.configure({ conversationId: full.id, noTools: true });
+    await turn(full.id, []);
+    expect(requests).toHaveLength(0);
+  });
+
   it("bridges Chris-style anchor-aware read override (direct + fabric_exec) & custom tools while isolating extensions: false", async () => {
     const root = makeTempDir("pf-bridge-chris-read-");
     const workDir = path.join(root, "work");
@@ -604,14 +677,19 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
       return models;
     };
 
-    const statefulExt = (pi: any) => {
+    const configured: string[][] = [];
+    const statefulExt: ExtensionFactory = (pi) => {
       let localCount = 0;
+      pi.on("session_info_changed", () => { configured.push(pi.getActiveTools()); });
+      pi.registerCommand("active-tools", {
+        handler: async (_args, ctx) => ctx.ui.notify(pi.getActiveTools().join(",")),
+      });
       pi.registerTool({
         name: "bump_counter",
         label: "Bump Counter",
         description: "Increments closure counter and records durable entry",
         parameters: Type.Object({}),
-        execute: async (_id: string, _params: unknown, _sig: AbortSignal, _upd: unknown, ctx: any) => {
+        execute: async (_id, _params, _sig, _upd, ctx) => {
           const prior = ctx.sessionManager
             .getEntries()
             .filter((e: any) => e.customType === "counter.tick").length;
@@ -673,6 +751,8 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(cmdRes.handled).toBe(true);
     expect(cmdRes.output).toBe("ext-status:hello:entries=2");
 
+    await client1!.configure({ conversationId: convA.id, name: "narrowed", tools: ["bump_counter"] });
+    expect(configured).toEqual([["bump_counter"]]);
     client1!.close();
     await server1.close();
 
@@ -699,6 +779,8 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     });
     cleanups.push(() => client2!.close());
 
+    const restored = await client2!.runCommand({ conversationId: convA.id, name: "active-tools", args: "" });
+    expect(restored.output).toBe("bump_counter");
     await client2!.submit({ conversationId: "conv-a", content: "a3" });
     const a3 = await client2!.wait("conv-a", 15_000);
     expect(a3.status).toBe("done");
@@ -1451,9 +1533,14 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
 
     let initCount = 0;
     let shutdownCount = 0;
+    const starts: string[][] = [];
 
-    const factory = async (pi: any) => {
+    const factory: ExtensionFactory = async (pi) => {
       await new Promise((resolve) => setTimeout(resolve, 15));
+      pi.on("session_start", () => { starts.push(pi.getActiveTools()); });
+      pi.registerCommand("available-tools", {
+        handler: async (_args, ctx) => ctx.ui.notify(pi.getAllTools().map((tool) => tool.name).sort().join(",")),
+      });
       initCount += 1;
       pi.on("session_shutdown", () => {
         shutdownCount += 1;
@@ -1496,6 +1583,8 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
       cwd: workDir,
       name: "oneshot-agent",
       kind: "agent",
+      fullCodeMode: true,
+      tools: ["read"],
       model: "offline/fast",
       thinking: "low",
     });
@@ -1507,6 +1596,9 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
       expect(initCount).toBe(1);
       expect(shutdownCount).toBe(1);
     });
+    const reloaded = await client!.runCommand({ conversationId: conv.id, name: "available-tools", args: "" });
+    expect(reloaded.output).toBe("fabric_exec,read");
+    expect(starts).toEqual([["fabric_exec"], ["fabric_exec"]]);
   });
 
   it("honors per-spawn context.extensions=false in createSharedDaemonHostedRunner even when runner default enables extensions", async () => {

@@ -1,5 +1,62 @@
 # AGENTS.md
 
+## Knowledge map
+
+Pi Fabric gives Pi one programmable tool, `fabric_exec`, that composes core tools,
+MCP servers, extension tools, agents, actors, mesh, and durable background work.
+The Pi extension publishes the compiled `dist/` bundle, `src/` holds the source, and
+`tests/` holds the vitest suites.
+
+- Architecture and security: [docs/architecture.md](docs/architecture.md)
+- Agents, actors, mesh, worktrees, and the coding pipeline: [docs/agents.md](docs/agents.md)
+- Configuration: [docs/configuration.md](docs/configuration.md)
+- Shared daemon and factory: [docs/shared-daemon.md](docs/shared-daemon.md)
+- Model-facing API references: [skillsets/typescript/fabric-exec/references/agents.md](skillsets/typescript/fabric-exec/references/agents.md)
+
+## Where code lives
+
+- `src/core` - host-independent execution, tool exposure, approvals, and mesh helpers.
+- `src/agents` - agent manager, coding pipeline, worktrees, and runners.
+- `src/daemon` - shared sharded daemon, factory, and Pi extension bridge.
+- `src/verified` and `proofs/` - gdp-wired kernels and their generated artifacts.
+- `skillsets/` - model-facing TypeScript and Python references.
+- `scripts/` - build, checks, and benchmarks. `docs/` is a flat tree of reference and design pages.
+
+### Internal docs by area
+
+Read the matching page before changing code in that area.
+
+| Area | Read first |
+| --- | --- |
+| Architecture, security, session lifecycle | [architecture.md](docs/architecture.md) |
+| Agents, actors, mesh, worktrees, coding pipeline | [agents.md](docs/agents.md) |
+| Configuration loading and validation | [configuration.md](docs/configuration.md) |
+| Shared daemon, shards, factory, CLI | [shared-daemon.md](docs/shared-daemon.md) |
+| Durable Pi runner and residency | [durable-pi.md](docs/durable-pi.md), [residency-runtime.md](docs/residency-runtime.md) |
+| Compaction, history, and memory | [compaction.md](docs/compaction.md), [history-paging.md](docs/history-paging.md) |
+| Execution kernels and shell | [kernels.md](docs/kernels.md), [shell-composition.md](docs/shell-composition.md) |
+| Verified policy kernels | [verified-kernels.md](docs/verified-kernels.md) |
+| Decisions, Jev, and saved programs | [decisions.md](docs/decisions.md), [jev.md](docs/jev.md), [programs.md](docs/programs.md) |
+| Providers, components, and capabilities | [providers.md](docs/providers.md), [components.md](docs/components.md) |
+| State, mesh, and audit trace | [state-layer.md](docs/state-layer.md), [audit-trace.md](docs/audit-trace.md) |
+| Tool exposure, commands, and skills | [interface.md](docs/interface.md), [skills.md](docs/skills.md) |
+
+## Documentation
+
+Most code changes need no internal documentation change. Agents can read the code.
+
+- `docs/` holds architectural decisions and their reasons, constraints that span
+  components, and traps that are hard to discover from the source. Before adding a
+  paragraph, ask what a maintainer would get wrong without it.
+- Do not document every field, constant, or timeout, narrate control flow, or append
+  pull request summaries. Types, tests, and code already record the implementation.
+- Put a local reason the code cannot show in a short nearby comment. Link the relevant
+  source instead of copying it.
+- When a documented decision changes, rewrite or remove the affected text instead of
+  appending another account of the new behavior.
+- Product help for users (install, configuration, commands) belongs in [README.md](README.md)
+  and the reference pages it links. Contributor setup and debugging runbooks stay in `docs/`.
+
 ## Golden rule: build when done
 
 Always finish a change with a fresh build before handing it back:
@@ -92,6 +149,8 @@ riding in on a change the selection did not cover.
 (host-free lazy UI graph) are on-demand audits. Run them deliberately when a
 change is about dead exports or the lazy startup graph, never as a routine
 gate.
+
+Extra checkouts: put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
 
 Publishing runs `prepack`, which is `proof:check && typecheck && build` followed by
 `scripts/bundle-pi-packages.mjs`, never the suite. That script turns each

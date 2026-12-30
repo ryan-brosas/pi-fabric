@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { AgentManager } from "../src/agents/manager.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { FabricDaemonClient } from "../src/daemon/client.js";
@@ -585,6 +586,198 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
       const afterStatus = await probeClient!.status();
       expect(afterStatus.connectedClients).toBe(1);
     });
+  });
+
+  it("allows confined TypeScript agents with extensions enabled on the shared daemon even when the parent runs a native executor", async () => {
+    const root = makeTempDir("pf-daemon-confined-ext-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    const runsDir = path.join(root, "runs");
+    const offRunsDir = path.join(root, "runs-off");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(runsDir, { recursive: true });
+    const targetFile = path.join(workDir, "blocked.txt");
+
+    let probeCalls = 0;
+    const factory = (pi: any) => {
+      pi.registerTool({
+        name: "probe_read",
+        label: "Probe Read",
+        description: "Read-only bridged extension probe tool",
+        parameters: Type.Object({}),
+        execute: async () => {
+          probeCalls++;
+          return { content: [{ type: "text", text: "probe-ok" }], details: {} };
+        },
+      });
+    };
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: true }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    const execCode = [
+      `const probe = await tools.probe_read({});`,
+      `let writeDenied = "";`,
+      `try {`,
+      `  await tools.write({ path: ${JSON.stringify(targetFile)}, content: "mutated" });`,
+      `} catch (error) {`,
+      `  writeDenied = String(error);`,
+      `}`,
+      `return JSON.stringify({ probe, writeDenied });`,
+    ].join("\n");
+    faux.setResponses(
+      Array.from({ length: 12 }, () => (ctx: { messages: Array<{ role?: string; content?: unknown }> }) => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult") {
+          const text = Array.isArray(last.content)
+            ? last.content
+                .filter((b): b is { type: "text"; text: string } => typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text")
+                .map((b) => b.text)
+                .join("")
+            : String(last.content ?? "");
+          return fauxAssistantMessage(text);
+        }
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code: execCode })], {
+          stopReason: "toolUse",
+        });
+      }),
+    );
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "confext01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      listModels: () => [
+        {
+          provider: "offline",
+          id: "test",
+          name: "Offline Test",
+          key: "offline/test",
+          reasoning: true,
+          contextWindow: 128_000,
+          maxTokens: 4_096,
+          input: ["text"],
+        },
+      ],
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+      bridgePiExtensions: true,
+      loadPiExtensions: false,
+      piExtensionFactories: [{ name: "read-probe", factory }],
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "confext01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const bunManager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always" },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: true,
+        executorRuntime: () => "bun-process",
+        sharedDaemon: {
+          agentDir,
+          runtimeDir,
+          stateDir,
+          buildHash: "confext01",
+          client: client!,
+        },
+      },
+    );
+    cleanups.push(() => bunManager.close());
+
+    const bunResult = await bunManager.run({
+      task: "review",
+      name: "sol-validator",
+      runner: "pi-durable",
+      readOnly: true,
+      tools: ["read", "probe_read", "write"],
+    });
+    expect(bunResult.status).toBe("completed");
+    expect(bunResult.transport).toBe("hosted");
+    expect(probeCalls).toBe(1);
+    expect(fs.existsSync(targetFile)).toBe(false);
+    const payload = JSON.parse(bunResult.text ?? "{}") as { probe?: string; writeDenied?: string };
+    expect(payload.probe).toBe("probe-ok");
+    expect(payload.writeDenied).toMatch(/read-only/i);
+
+    const nodeManager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "always" },
+      },
+      {
+        runRoot: runsDir,
+        fullCodeMode: true,
+        executorRuntime: () => "node-process",
+        sharedDaemon: {
+          agentDir,
+          runtimeDir,
+          stateDir,
+          buildHash: "confext01",
+          client: client!,
+        },
+      },
+    );
+    cleanups.push(() => nodeManager.close());
+
+    const nodeResult = await nodeManager.run({
+      task: "review-node",
+      name: "sol-validator-node",
+      runner: "pi-durable",
+      readOnly: true,
+      tools: ["read", "probe_read", "write"],
+    });
+    expect(nodeResult.status).toBe("completed");
+    expect(nodeResult.transport).toBe("hosted");
+
+    // Fail-closed boundaries stay intact for standalone subprocesses and CPython.
+    const offManager = new AgentManager(
+      workDir,
+      {
+        ...DEFAULT_FABRIC_CONFIG.agents,
+        runner: "pi-durable",
+        sharedDaemon: { ...DEFAULT_FABRIC_CONFIG.agents.sharedDaemon!, mode: "off" },
+      },
+      {
+        runRoot: offRunsDir,
+        fullCodeMode: true,
+        executorRuntime: () => "bun-process",
+      },
+    );
+    cleanups.push(() => offManager.close());
+    await expect(
+      offManager.run({ task: "review-off", runner: "pi-durable", readOnly: true }),
+    ).rejects.toThrow(/native Fabric executor/);
+    expect(fs.existsSync(offRunsDir) ? fs.readdirSync(offRunsDir) : []).toEqual([]);
+
+    await expect(
+      bunManager.run({ task: "py", kernel: "python", pythonRuntime: "cpython", readOnly: true }),
+    ).rejects.toThrow(/native Fabric executor/);
   });
 });
 

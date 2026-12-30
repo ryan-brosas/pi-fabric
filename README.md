@@ -214,11 +214,13 @@ See the [interface & commands reference](docs/interface.md) for every view, keyb
 
 ## Development
 
+Build before running the smoke tests. The worker installation tests copy `dist/` into temporary directories.
+
 ```bash
-bun install
+bun install --frozen-lockfile
 bun run check:fast
-bun run test:smoke
 bun run build
+bun run test:smoke
 ```
 
 Use Cargo for the native binary. With cargo-portable installed, builds target all six platforms by default. Set `PI_FABRIC_NATIVE_HOST_ONLY=1` for a host build.
