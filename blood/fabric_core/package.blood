@@ -1,0 +1,5 @@
+Package {
+    name: "fabric_core"
+    caps: []
+    ffi: Ffi { symbols: ["fc_*"] }
+}

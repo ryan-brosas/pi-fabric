@@ -1,0 +1,86 @@
+namespace native_proxy
+
+/// Match the reference multi-call dispatch. `program` is raw argv[0], not
+/// std.os.args()[0], which is already the first user argument in Blood.
+pub fn is_exec_worker_invocation(program: [u8], args: [str]) -> bool {
+    let path = std.path.OsPath.from_bytes(program)
+    if path.file_name() is .Some(name) {
+        if (try std.text.from_utf8_slice(name)) is .Ok(text) {
+            if text.starts_with("pi-fabric-exec") { return true }
+        }
+    }
+    !args.is_empty() && args[0] == "--exec-worker"
+}
+
+test "exec dispatch uses the real executable basename or first argument" {
+    assert is_exec_worker_invocation(b"/tmp/pi-fabric-exec-probe", [])
+    assert is_exec_worker_invocation(b"/tmp/other", ["--exec-worker"])
+    assert !is_exec_worker_invocation(b"/pi-fabric-exec-parent/other", [])
+    assert !is_exec_worker_invocation(b"/tmp/other", ["x", "--exec-worker"])
+    assert !is_exec_worker_invocation(b"/tmp/pi-fabric-exec\xff", [])
+}
+
+extern service Posix {
+    fn argv0(mut out: [u8]) -> i64 = "pf_posix_argv0"
+    fn executable(mut out: [u8]) -> i64 = "pf_posix_executable"
+    fn cwd(mut out: [u8]) -> i64 = "pf_posix_cwd"
+    fn is_stdio_tty() -> i32 = "pf_posix_is_stdio_tty"
+    fn uid() -> u32 = "pf_posix_uid"
+    fn env_at(index: u64, mut out: [u8]) -> i64 = "pf_posix_env_at"
+    fn unset(name: [u8]) -> i32 = "pf_posix_unset"
+    fn exec(argv: [u8], cwd: [u8], unset_dist: i32) -> i32 = "pf_posix_exec"
+    fn read(fd: i32, mut out: [u8]) -> i64 = "pf_posix_read"
+    fn read_full(fd: i32, mut out: [u8]) -> i64 = "pf_posix_read_full"
+    fn write(fd: i32, data: [u8]) -> i32 = "pf_posix_write"
+    fn close(fd: i32) -> i32 = "pf_posix_close"
+    fn connect(path: [u8]) -> i32 = "pf_posix_connect"
+    fn alive(pid: u32, path: [u8]) -> i32 = "pf_posix_alive"
+    fn setup_signals() -> i32 = "pf_posix_setup_signals"
+    fn ignore_sigpipe() = "pf_posix_ignore_sigpipe"
+    fn raw(enable: i32) = "pf_posix_raw"
+    fn size() -> u32 = "pf_posix_size"
+    fn poll(fd: i32, input_active: i32) -> i32 = "pf_posix_poll"
+    fn signals(mut out: [u8]) -> i64 = "pf_posix_signals"
+    fn suspend() -> i32 = "pf_posix_suspend"
+    fn resume() = "pf_posix_resume"
+    fn editor(argv: [u8], cwd: [u8], content: [u8]) -> i32 = "pf_posix_editor"
+    fn file_size(fd: i32) -> i64 = "pf_posix_file_size"
+    fn worker_init() -> i32 = "pf_posix_worker_init"
+    fn worker_wait_readable() -> i32 = "pf_posix_worker_wait_readable"
+    fn frame(data: [u8]) -> i32 = "pf_posix_frame"
+    fn worker_fork() -> i32 = "pf_posix_worker_fork"
+    fn child_exit(code: i32) = "pf_posix_child_exit"
+    fn worker_cancel(pid: i32) = "pf_posix_worker_cancel"
+    fn worker_force(pid: i32) = "pf_posix_worker_force"
+    fn cancelled() -> i32 = "pf_posix_cancelled"
+    fn worker_reap(pid: i32, blocking: i32) -> i32 = "pf_posix_worker_reap"
+    fn now_ms() -> u64 = "pf_posix_now_ms"
+    fn job_poll(fd: i32, ms: i32) -> i32 = "pf_posix_job_poll"
+    fn kill_tree(pid: i32) = "pf_posix_kill_tree"
+    fn wait_child(pid: i32) -> i32 = "pf_posix_wait_child"
+    fn pipe(mut read: i32, mut write: i32) -> i32 = "pf_posix_pipe"
+    fn resolve(program: [u8], cwd: [u8], path: [u8], mut out: [u8]) -> i64 = "pf_posix_resolve"
+    fn is_dir(path: [u8]) -> i32 = "pf_posix_is_dir"
+    fn real_dir(path: [u8], mut out: [u8]) -> i64 = "pf_posix_real_dir"
+    fn spawn(argv: [u8], cwd: [u8], sets: [u8], unsets: [u8], input: i32, output: i32, error: i32) -> i32 = "pf_posix_spawn"
+    fn is_macos() -> i32 = "pf_posix_is_macos"
+    fn socket_timeout(fd: i32, enabled: i32) -> i32 = "pf_posix_socket_timeout"
+    fn mkdir_private(path: [u8]) -> i32 = "pf_posix_mkdir_private"
+    fn stale_lock(path: [u8], seconds: u64) = "pf_posix_stale_lock"
+    fn lock(path: [u8]) -> i32 = "pf_posix_lock"
+    fn unlink(path: [u8]) -> i32 = "pf_posix_unlink"
+    fn spawn_host(argv: [u8], log: [u8]) -> i32 = "pf_posix_spawn_host"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Posix } {
+        let args = std.os.args()
+        let buf = Vec.filled<u8>(4096, 0)
+        let n = Posix.argv0(mut buf.items.slice_mut(0, buf.len()))
+        if n >= 0 && is_exec_worker_invocation(buf[0..n.to_u64()], args) {
+            native_proxy.exec_worker.run()
+        } else {
+            native_proxy.tty_unix.run(args)
+        }
+    }
+}

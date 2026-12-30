@@ -1,0 +1,279 @@
+namespace fabric_store
+
+test "index db upsert get update list delete checkpoint" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("pf-idx-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.path()
+        db_path.push("/index.db")
+
+        let db = IndexDb.open(db_path)?
+        defer IndexDb.close(move db)
+
+        db.upsert(ConversationRow {
+            id: "conv-1",
+            shard_id: 3i64,
+            durable_id: "durable-1",
+            kind: "main",
+            name: "First",
+            cwd: "/work/one",
+            project_root: .Some("/work"),
+            mesh_root: .None,
+            parent_id: .None,
+            root_id: .None,
+            status: "idle",
+            model: .Some("model-a"),
+            thinking: .None,
+            full_code_mode: true,
+            turns: 1i64,
+            tool_calls: 2i64,
+            usage_json: "{}",
+            last_error: .None,
+            worktree_json: .Some("{\"branch\":\"main\"}"),
+            created_at: 1000i64,
+            updated_at: 1000i64,
+        })?
+        db.upsert(ConversationRow {
+            id: "conv-2",
+            shard_id: 4i64,
+            durable_id: "durable-2",
+            kind: "worker",
+            name: "Second",
+            cwd: "/work/two",
+            project_root: .None,
+            mesh_root: .Some("/mesh"),
+            parent_id: .Some("conv-1"),
+            root_id: .Some("conv-1"),
+            status: "queued",
+            model: .None,
+            thinking: .Some("high"),
+            full_code_mode: false,
+            turns: 7i64,
+            tool_calls: 8i64,
+            usage_json: "{\"in\":1}",
+            last_error: .Some("none yet"),
+            worktree_json: .None,
+            created_at: 1100i64,
+            updated_at: 2000i64,
+        })?
+
+        let got = db.get("conv-1")?
+        let .Some(one) = got else { assert false; return }
+        assert one.id == "conv-1"
+        assert one.shard_id == 3i64
+        assert one.durable_id == "durable-1"
+        assert one.kind == "main"
+        assert one.name == "First"
+        assert one.cwd == "/work/one"
+        assert one.project_root == .Some("/work")
+        assert one.mesh_root == .None
+        assert one.parent_id == .None
+        assert one.root_id == .None
+        assert one.status == "idle"
+        assert one.model == .Some("model-a")
+        assert one.thinking == .None
+        assert one.full_code_mode
+        assert one.turns == 1i64
+        assert one.tool_calls == 2i64
+        assert one.usage_json == "{}"
+        assert one.last_error == .None
+        assert one.worktree_json == .Some("{\"branch\":\"main\"}")
+        assert one.created_at == 1000i64
+        assert one.updated_at == 1000i64
+
+        // Update on conflict: mutable fields change, created_at stays, absent
+        // worktree_json preserves the previously stored value via COALESCE.
+        db.upsert(ConversationRow {
+            id: "conv-1",
+            shard_id: 9i64,
+            durable_id: "durable-1b",
+            kind: "main",
+            name: "First updated",
+            cwd: "/work/one-new",
+            project_root: .Some("/work-new"),
+            mesh_root: .Some("/mesh-new"),
+            parent_id: .Some("root"),
+            root_id: .Some("root"),
+            status: "running",
+            model: .Some("model-b"),
+            thinking: .Some("low"),
+            full_code_mode: false,
+            turns: 5i64,
+            tool_calls: 6i64,
+            usage_json: "{\"out\":2}",
+            last_error: .Some("boom"),
+            worktree_json: .None,
+            created_at: 9999i64,
+            updated_at: 3000i64,
+        })?
+
+        let updated = db.get("conv-1")?
+        let .Some(up) = updated else { assert false; return }
+        assert up.shard_id == 9i64
+        assert up.durable_id == "durable-1b"
+        assert up.name == "First updated"
+        assert up.cwd == "/work/one-new"
+        assert up.project_root == .Some("/work-new")
+        assert up.mesh_root == .Some("/mesh-new")
+        assert up.parent_id == .Some("root")
+        assert up.root_id == .Some("root")
+        assert up.status == "running"
+        assert up.model == .Some("model-b")
+        assert up.thinking == .Some("low")
+        assert !up.full_code_mode
+        assert up.turns == 5i64
+        assert up.tool_calls == 6i64
+        assert up.usage_json == "{\"out\":2}"
+        assert up.last_error == .Some("boom")
+        assert up.worktree_json == .Some("{\"branch\":\"main\"}")
+        assert up.created_at == 1000i64
+        assert up.updated_at == 3000i64
+
+        // list_recent orders by updated_at DESC and honors the limit.
+        let recent = db.list_recent(10i64)?
+        assert recent.len() == 2u64
+        assert recent[0].id == "conv-1"
+        assert recent[1].id == "conv-2"
+        let limited = db.list_recent(1i64)?
+        assert limited.len() == 1u64
+        assert limited[0].id == "conv-1"
+
+        // delete returns affected row count and removes the row.
+        let deleted = db.delete("conv-2")?
+        assert deleted == 1i64
+        assert db.delete("conv-2")? == 0i64
+        assert db.get("conv-2")?.is_none()
+        let remaining = db.list_recent(10i64)?
+        assert remaining.len() == 1u64
+        assert remaining[0].id == "conv-1"
+
+        assert db.checkpoint_truncate()?
+    }
+}
+
+test "index db migrates legacy conversations table without worktree_json" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("pf-idx-legacy-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.path()
+        db_path.push("/index.db")
+
+        {
+            let raw = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("""
+                CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY,
+                    shard_id INTEGER NOT NULL,
+                    durable_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    project_root TEXT,
+                    mesh_root TEXT,
+                    parent_id TEXT,
+                    root_id TEXT,
+                    status TEXT NOT NULL,
+                    model TEXT,
+                    thinking TEXT,
+                    full_code_mode INTEGER NOT NULL DEFAULT 1,
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    tool_calls INTEGER NOT NULL DEFAULT 0,
+                    usage_json TEXT NOT NULL DEFAULT '{}',
+                    last_error TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """)?
+        }
+
+        let db = IndexDb.open(db_path)?
+        defer IndexDb.close(move db)
+
+        let info = db.db.query("PRAGMA table_info(conversations)")?
+        let has_worktree = false
+        for i in 0..info.len() {
+            if info.cell(i, 1u64) is .Some(v) {
+                if v.as_str() == .Some("worktree_json") {
+                    has_worktree = true
+                }
+            }
+        }
+        assert has_worktree
+
+        db.upsert(ConversationRow {
+            id: "legacy-1",
+            shard_id: 1i64,
+            durable_id: "durable-legacy",
+            kind: "main",
+            name: "Legacy",
+            cwd: "/legacy",
+            project_root: .None,
+            mesh_root: .None,
+            parent_id: .None,
+            root_id: .None,
+            status: "idle",
+            model: .None,
+            thinking: .None,
+            full_code_mode: true,
+            turns: 0i64,
+            tool_calls: 0i64,
+            usage_json: "{}",
+            last_error: .None,
+            worktree_json: .Some("{\"branch\":\"feat\"}"),
+            created_at: 10i64,
+            updated_at: 20i64,
+        })?
+
+        let got = db.get("legacy-1")?
+        let .Some(row) = got else { assert false; return }
+        assert row.id == "legacy-1"
+        assert row.worktree_json == .Some("{\"branch\":\"feat\"}")
+        assert row.created_at == 10i64
+        assert row.updated_at == 20i64
+    }
+}
+
+test "index db cli subcommands emit tsv and status" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("pf-idx-cli-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.path()
+        db_path.push("/index.db")
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "init"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli([
+            "index-db", db_path.clone(), "upsert", "conv-cli", "7", "dur", "main",
+            "Name", "/cwd", "idle", "3", "4", "100", "200", "{\"branch\":\"x\"}",
+        ])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "get", "conv-cli"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "conv-cli\t7\tdur\tmain\tName\t/cwd\tidle\t3\t4\t100\t200\t{\"branch\":\"x\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "get", "missing"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "NOT_FOUND\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "list", "10"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "conv-cli\t7\tdur\tmain\tName\t/cwd\tidle\t3\t4\t100\t200\t{\"branch\":\"x\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "checkpoint"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "delete", "conv-cli"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_index_db_cli(["index-db", db_path.clone(), "delete", "conv-cli"])? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+}

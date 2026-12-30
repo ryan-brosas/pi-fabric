@@ -1,0 +1,100 @@
+namespace fabric_core
+
+@export("fc_abi_version")
+pub fn fc_abi_version() -> u32 { 1 }
+
+@export("fc_exec_limits_ok")
+pub fn fc_exec_limits_ok(payload: u64, argv: u64, set_count: u64, unset_count: u64) -> u8 {
+    if exec_limits_ok(payload, argv, set_count, unset_count) { 1 } else { 0 }
+}
+
+@export("fc_output_ceiling")
+pub fn fc_output_ceiling(present: u8, valid: u8, requested: u64, fallback: u64) -> u64 {
+    output_ceiling(present, valid, requested, fallback)
+}
+
+@export("fc_human_wait_allowed")
+pub fn fc_human_wait_allowed(available: u8, hard_deadline: u8) -> u8 {
+    if human_wait_allowed(available, hard_deadline) { 1 } else { 0 }
+}
+
+@export("fc_use_normalized")
+pub fn fc_use_normalized(canonical: u8, proven: u8, changed: u8, valid_after: u8) -> u8 {
+    if use_normalized(canonical, proven, changed, valid_after) { 1 } else { 0 }
+}
+
+@export("fc_actor_name_decision")
+pub fn fc_actor_name_decision(active: u8, stopped: u8) -> u8 { actor_name_decision(active, stopped) }
+
+@export("fc_model_output_budget")
+pub fn fc_model_output_budget(configured: i64, success: u8) -> i64 { model_output_budget(configured, success) }
+
+@export("fc_output_format_budget")
+pub fn fc_output_format_budget(max_chars: i64, reserved_chars: i64) -> i64 { output_format_budget(max_chars, reserved_chars) }
+
+@export("fc_fit_body_plan")
+pub fn fc_fit_body_plan(visible_len: u64, body_budget: i64, mut head: u64, mut tail: u64, mut omitted: u64) -> u8 {
+    if fit_body_plan(visible_len, body_budget, mut head, mut tail, mut omitted) { 1 } else { 0 }
+}
+
+@export("fc_fit_body_utf16")
+pub fn fc_fit_body_utf16(src: [u16], body_budget: i64, mut head: u64, mut tail: u64, mut omitted: u64) -> u8 {
+    if fit_body_utf16(src, body_budget, mut head, mut tail, mut omitted) { 1 } else { 0 }
+}
+
+@export("fc_safe_slice_end_utf16")
+pub fn fc_safe_slice_end_utf16(src: [u16], index: u64) -> u64 { safe_end(src, index) }
+
+@export("fc_safe_slice_start_utf16")
+pub fn fc_safe_slice_start_utf16(src: [u16], index: u64) -> u64 { safe_start(src, index) }
+
+@export("fc_entropy_normalize_form")
+pub fn fc_entropy_normalize_form(src: [u8], mut dst: [u8]) -> i32 { entropy_normalize_form(src, mut dst) }
+
+@export("fc_entropy_safe_key")
+pub fn fc_entropy_safe_key(src: [u8]) -> u8 { if entropy_safe_key(src) { 1 } else { 0 } }
+
+@export("fc_recall_tokenize_ascii")
+pub fn fc_recall_tokenize_ascii(src: [u8], mut dst: [u8]) -> i64 { recall_tokenize_ascii(src, mut dst) }
+
+@export("fc_recall_tokenize_batch_ascii")
+pub fn fc_recall_tokenize_batch_ascii(src: [u8], mut dst: [u8]) -> i64 { recall_tokenize_batch_ascii(src, mut dst) }
+
+@export("fc_recall_bm25_term_score")
+pub fn fc_recall_bm25_term_score(tf: u64, doc_len: u64, avg_doc_len: f64, df: u64, docs: u64) -> f64 {
+    recall_bm25_term_score(tf, doc_len, avg_doc_len, df, docs)
+}
+
+test "ABI version and pure policy wrappers" {
+    assert fc_abi_version() == 1
+    assert fc_exec_limits_ok(16, 1, 0, 0) == 1
+    assert fc_exec_limits_ok(15, 1, 0, 0) == 0
+    assert fc_output_ceiling(1, 0, 4, 5) == 0
+    assert fc_human_wait_allowed(1, 0) == 1
+    assert fc_use_normalized(0, 1, 1, 1) == 1
+    assert fc_actor_name_decision(1, 1) == 1
+    assert fc_model_output_budget(25000, 0) == 20000
+    assert fc_output_format_budget(300, 0) == 44
+}
+
+test "ABI buffer and body wrappers" {
+    let src = std.bytes.of_str("AB-c")
+    let dst: Vec<u8> = Vec.filled(4, 0)
+    assert fc_entropy_normalize_form(src, mut dst) == 3
+    assert fc_entropy_safe_key(src) == 1
+    assert fc_recall_tokenize_ascii(src, mut dst) == 4
+    let docs: Vec<u8> = b"AB-c\x01d"
+    let batch_dst: Vec<u8> = Vec.filled(16, 0)
+    assert fc_recall_tokenize_batch_ascii(docs, mut batch_dst) == 6
+    assert batch_dst[0] == 'a' && batch_dst[2] == 0 && batch_dst[3] == 'c' && batch_dst[4] == 1 && batch_dst[5] == 'd'
+    let h: u64 = 0
+    let t: u64 = 0
+    let o: u64 = 0
+    assert fc_fit_body_plan(100, 60, mut h, mut t, mut o) == 1
+    assert h == 7 && t == 93 && o == 86
+    let units: Vec<u16> = [65, 55357, 56832, 66]
+    assert fc_fit_body_utf16(units, 5, mut h, mut t, mut o) == 1
+    assert fc_safe_slice_end_utf16(units, 2) == 1
+    assert fc_safe_slice_start_utf16(units, 2) == 3
+    assert fc_recall_bm25_term_score(1, 1, 1.0, 1, 1) > 0.28
+}

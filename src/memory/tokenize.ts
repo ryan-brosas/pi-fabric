@@ -7,6 +7,58 @@ export const tokenizeLexical = (text: string): string[] =>
     match[0].toLowerCase(),
   );
 
+type BatchTokenizer = { tokenizeBatchAscii(texts: readonly string[]): string[][] | undefined };
+let bloodTokenizer: BatchTokenizer | undefined;
+let bloodWarm: Promise<boolean> | undefined;
+const bloodDisabled = (): boolean => process.env.PI_FABRIC_BLOOD_WASM === "0" || process.env.PI_FABRIC_BLOOD_WASM === "false";
+
+/** Load the optional tokenizer only when memory is actually used. */
+export function warmBloodLexicalTokenizer(): Promise<boolean> {
+  if (bloodDisabled()) return Promise.resolve(false);
+  return bloodWarm ??= import("../core/blood-core-wasm.js")
+    .then(({ loadBloodCoreWasm }) => loadBloodCoreWasm())
+    .then((core) => { bloodTokenizer = core; return true; })
+    .catch(() => false);
+}
+
+/** Batch eligible ASCII documents without letting one Unicode document disable its neighbors. */
+export function tokenizeLexicalBatch(texts: readonly string[]): string[][] {
+  const results: string[][] = new Array(texts.length);
+  if (!bloodTokenizer || bloodDisabled()) return texts.map(tokenizeLexical);
+  let pending: string[] = [];
+  let indices: number[] = [];
+  let bytes = 0;
+  const flush = (): void => {
+    if (!pending.length) return;
+    try {
+      const tokenized = bloodTokenizer?.tokenizeBatchAscii(pending);
+      if (!tokenized || tokenized.length !== pending.length) throw new Error("Invalid Blood batch");
+      for (let i = 0; i < indices.length; i++) results[indices[i]!] = tokenized[i]!;
+    } catch {
+      bloodTokenizer = undefined;
+      bloodWarm = Promise.resolve(false);
+      for (let i = 0; i < indices.length; i++) results[indices[i]!] = tokenizeLexical(pending[i]!);
+    }
+    pending = [];
+    indices = [];
+    bytes = 0;
+  };
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i]!;
+    if (!bloodTokenizer || /[^\x00-\x7f]|\x01/.test(text) || text.length > 512 * 1024) {
+      results[i] = tokenizeLexical(text);
+      continue;
+    }
+    if (pending.length >= 512 || bytes + text.length + (pending.length ? 1 : 0) > 512 * 1024) flush();
+    if (!bloodTokenizer) { results[i] = tokenizeLexical(text); continue; }
+    bytes += text.length + (pending.length ? 1 : 0);
+    pending.push(text);
+    indices.push(i);
+  }
+  flush();
+  return results;
+}
+
 export const normalizeMemoryPhrase = (text: string): string =>
   text.normalize("NFKC").toLowerCase();
 

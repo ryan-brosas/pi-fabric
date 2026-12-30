@@ -1,0 +1,9 @@
+Package {
+    name: "native_proxy"
+    entry: "native_proxy.main"
+    ffi: Ffi {
+        symbols: ["pf_posix_*"]
+        linux: Link { c_sources: ["posix_bridge.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-D_GNU_SOURCE"] }
+        macos: Link { c_sources: ["posix_bridge.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
+}

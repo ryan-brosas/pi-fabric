@@ -1,0 +1,269 @@
+namespace native_proxy.tty_proto
+
+pub const VERSION: u16 = 2
+pub const MAX_FRAME: u64 = 33554432
+pub const CHUNK_CAP: u64 = 16384
+pub const ATTACH_CAP: u64 = 131072
+pub const C_AUTH: u8 = 1
+pub const C_ATTACH: u8 = 2
+pub const C_INPUT: u8 = 3
+pub const C_RESIZE: u8 = 4
+pub const C_SIGNAL: u8 = 5
+pub const C_RESUMED: u8 = 6
+pub const C_EDITOR_RESULT: u8 = 7
+pub const H_AUTH_OK: u8 = 129
+pub const H_READY: u8 = 130
+pub const H_OUTPUT: u8 = 131
+pub const H_RAW_MODE: u8 = 132
+pub const H_SUSPEND: u8 = 133
+pub const H_OPEN_EDITOR: u8 = 134
+pub const H_DETACHED: u8 = 135
+pub const H_EXIT: u8 = 136
+pub const H_ERROR: u8 = 137
+pub const H_REDIRECT: u8 = 138
+pub const H_REEXEC: u8 = 139
+
+@derive(Copy)
+pub struct Header {
+    pub tag: u8
+    pub len: u32
+}
+
+/// Header parsing is independent of transport fragmentation: the caller
+/// obtains exactly five bytes first and then bounds the body allocation.
+pub fn parse_header(data: [u8]) -> Option<Header> {
+    if data.len() != 5 { return .None }
+    let n = (data[1].to_u32() << 24) | (data[2].to_u32() << 16) |
+        (data[3].to_u32() << 8) | data[4].to_u32()
+    if n.to_u64() > MAX_FRAME { return .None }
+    .Some(Header { tag: data[0], len: n })
+}
+
+pub fn header(tag: u8, len: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    out.push_u32_be(len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn auth_payload(token: str) -> Option<Vec<u8>> {
+    if token.len() > 256 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(VERSION)
+    out.push_str(token)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn append_u16_str(mut out: std.bytes.Bytes, s: str) {
+    let bytes = std.bytes.of_str(s)
+    let size = std.num.min(bytes.len(), 65535)
+    out.push_u16_be(size.to_u16())
+    out.push_bytes(bytes[0..size])
+}
+
+priv fn append_u32_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub struct Attach {
+    pub columns: u16
+    pub rows: u16
+    pub cwd: str
+    // Arguments omit argv[0], which Blood's std.os.args already does.
+    pub args: Vec<str>
+    pub window_id: str
+    pub resume_token: str
+    pub env_flags: u8
+    pub escape_timeout_ms: u32
+    pub term: str
+    pub term_program: str
+    pub color_term: str
+    pub program_status: str
+    pub window_env_spec: str
+    pub env_pairs: Vec<native_proxy.window_env.EnvPair>
+}
+
+pub fn attach_payload(a: Attach) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_u16_be(a.columns)
+    out.push_u16_be(a.rows)
+    append_u32_str(mut out, a.cwd)
+    let count = std.num.min(a.args.len(), 65535)
+    out.push_u16_be(count.to_u16())
+    for i in 0..count { append_u32_str(mut out, a.args[i]) }
+    append_u16_str(mut out, a.window_id)
+    append_u16_str(mut out, a.resume_token)
+    out.push_byte(a.env_flags)
+    out.push_u32_be(a.escape_timeout_ms)
+    append_u16_str(mut out, a.term)
+    append_u16_str(mut out, a.term_program)
+    append_u16_str(mut out, a.color_term)
+    append_u16_str(mut out, a.program_status)
+    native_proxy.window_env.append_identity(mut out, ATTACH_CAP, a.window_env_spec, a.env_pairs)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct Reexec {
+    pub cwd: str
+    pub args: Vec<str>
+}
+
+priv fn be16(data: [u8], mut off: u64) -> Option<u16> {
+    if off > data.len() || data.len() - off < 2 { return .None }
+    let n = (data[off].to_u16() << 8) | data[off + 1].to_u16()
+    off += 2
+    .Some(n)
+}
+
+priv fn be32(data: [u8], mut off: u64) -> Option<u32> {
+    if off > data.len() || data.len() - off < 4 { return .None }
+    let n = (data[off].to_u32() << 24) | (data[off + 1].to_u32() << 16) |
+        (data[off + 2].to_u32() << 8) | data[off + 3].to_u32()
+    off += 4
+    .Some(n)
+}
+
+priv fn read_str(data: [u8], mut off: u64) -> Option<str> {
+    let .Some(n) = be32(data, mut off) else { return .None }
+    let len = n.to_u64()
+    if off > data.len() || len > data.len() - off { return .None }
+    let bytes = data[off..off + len]
+    for c in bytes { if c == 0 { return .None } }
+    let .Ok(s) = try std.text.from_utf8_slice(bytes) else { return .None }
+    off += len
+    .Some(move s)
+}
+
+/// REEXEC never accepts malformed lengths, NULs, invalid UTF-8, or trailing
+/// bytes; the payload is bounded before any parsing or allocation.
+pub fn decode_reexec(data: [u8]) -> Option<Reexec> {
+    if data.len() > ATTACH_CAP { return .None }
+    let off: u64 = 0
+    let .Some(cwd) = read_str(data, mut off) else { return .None }
+    let .Some(argc) = be16(data, mut off) else { return .None }
+    let args: Vec<str> = []
+    for _ in 0..argc.to_u64() {
+        let .Some(arg) = read_str(data, mut off) else { return .None }
+        args.push(move arg)
+    }
+    if off != data.len() { return .None }
+    .Some(Reexec { cwd: move cwd, args: move args })
+}
+
+/// Quoting is for a diagnostic command only, never for execution.
+pub fn shell_quote(s: str) -> str {
+    let out = "'"
+    let first = true
+    for part in s.split("'") {
+        if !first { out.push("'\\''") }
+        first = false
+        out.push(part)
+    }
+    out.push("'")
+    out
+}
+
+test "PFU2 header bounds and endian order" {
+    let .Some(h) = parse_header(b"\x83\x02\x00\x00\x00") else { assert false; return }
+    assert h.tag == H_OUTPUT && h.len == 33554432
+    assert parse_header(b"\x83\x02\x00\x00\x01").is_none()
+    assert parse_header(b"\x83\x00").is_none()
+    let bytes = header(C_INPUT, 0x01020304)
+    assert bytes.len() == 5 && bytes[0] == 3 && bytes[1] == 1 && bytes[4] == 4
+    let .Some(auth) = auth_payload("token") else { assert false; return }
+    assert auth.len() == 7 && auth[0] == 0 && auth[1] == 2 && auth[2] == 't'
+}
+
+test "REEXEC validates lengths UTF-8 NUL and trailing bytes" {
+    let wire: Vec<u8> = b"\x00\x00\x00\x01/\x00\x01\x00\x00\x00\x03abc"
+    let .Some(req) = decode_reexec(wire) else { assert false; return }
+    assert req.cwd == "/" && req.args.len() == 1 && req.args[0] == "abc"
+    assert decode_reexec(b"\x00\x00\xff\xff\x00\x00").is_none()
+    assert decode_reexec(b"\x00\x00\x00\x01\x00\x00\x00").is_none()
+    assert decode_reexec(b"\x00\x00\x00\x01\xff\x00\x00").is_none()
+    assert decode_reexec(b"\x00\x00\x00\x00\x00\x00x").is_none()
+    assert shell_quote("--session") == "'--session'"
+    assert shell_quote("it's here") == "'it'\\''s here'"
+    assert shell_quote("'a'") == "''\\''a'\\'''"
+    assert shell_quote("") == "''"
+}
+
+test "ATTACH follows Binary v2 field order" {
+    let a = Attach {
+        columns: 80, rows: 24, cwd: "/", args: ["hi"], window_id: "", resume_token: "",
+        env_flags: 0, escape_timeout_ms: 0, term: "", term_program: "", color_term: "",
+        program_status: "", window_env_spec: "", env_pairs: [],
+    }
+    let actual = attach_payload(a)
+    let expected: Vec<u8> = b"\x00\x50\x00\x18\x00\x00\x00\x01/\x00\x01\x00\x00\x00\x02hi\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert actual[i] == expected[i] }
+}
+
+priv fn passthrough_first(arg: str) -> bool {
+    arg == "-v" || arg == "--version" || arg == "-h" || arg == "--help" || arg == "help" ||
+    arg == "mesh" || arg == "decisions" || arg == "daemon" || arg == "attach" || arg == "auth" ||
+    arg == "config" || arg == "install" || arg == "remove" || arg == "update" || arg == "list" || arg == "mcp"
+}
+
+priv fn flag(arg: str, name: str) -> bool {
+    arg == name || (arg.starts_with(name) && arg.len() > name.len() && arg.byte(name.len()) == '=')
+}
+
+priv fn false_ascii(s: str) -> bool {
+    if s.len() != 5 { return false }
+    let lower = "false"
+    for i in 0..5 {
+        let c = s.byte(i)
+        let folded = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if folded != lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Pure routing decision. `args` begins with the first user argument, not the
+/// program path. `shared` and `allow_non_tty` are the raw environment values.
+pub fn node_fallback(args: [str], shared: str, allow_non_tty: str, stdio_tty: bool) -> bool {
+    if shared == "0" || false_ascii(shared) { return true }
+    if allow_non_tty != "1" && !stdio_tty { return true }
+    if !args.is_empty() && passthrough_first(args[0]) { return true }
+    for arg in args {
+        if arg == "--" { break }
+        if flag(arg, "--isolated") || flag(arg, "--thin-tui") || flag(arg, "--compat-pi") ||
+            flag(arg, "--list-models") || flag(arg, "--export") || flag(arg, "-p") ||
+            flag(arg, "--print") || flag(arg, "--mode") { return true }
+    }
+    false
+}
+
+pub fn valid_build_hash(s: str) -> bool { s.trim().len() >= 8 }
+
+test "Node routing applies first argument flags and end-of-options" {
+    assert node_fallback([], "FALSE", "1", true)
+    assert node_fallback([], "", "", false)
+    assert !node_fallback([], "", "1", false)
+    assert node_fallback(["--version"], "", "1", false)
+    assert node_fallback(["--offline", "--isolated=yes"], "", "1", false)
+    assert node_fallback(["--mode=json"], "", "1", false)
+    assert node_fallback(["-p=x"], "", "1", false)
+    assert !node_fallback(["--", "--isolated"], "", "1", false)
+    assert !node_fallback(["--offline", "daemon"], "", "1", false)
+    assert !node_fallback(["--printable"], "", "1", false)
+    assert !valid_build_hash("1234567\n")
+    assert valid_build_hash(" 12345678\n")
+}
+
+test "fuzz frame inputs" (seed: u64, mut t: std.Tape) {
+    let b = std.bytes.Bytes.new()
+    let n = t.pick(128)
+    for _ in 0..n { b.push_byte(t.pick(256).to_u8()) }
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    let _frame = parse_header(bytes)
+    let _reexec = decode_reexec(bytes)
+    let tag = t.pick(256).to_u8()
+    let len = if t.pick(2) == 0 { (MAX_FRAME - t.pick(3)).to_u32() } else { t.pick(MAX_FRAME + 1).to_u32() }
+    let wire = header(tag, len)
+    let .Some(h) = parse_header(wire) else { assert false; return }
+    assert h.tag == tag && h.len == len
+}

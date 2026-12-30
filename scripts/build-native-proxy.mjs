@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -36,6 +37,7 @@ const { values: options } = parseArgs({
     "require-all-targets": { type: "boolean", default: false },
     "host-only": { type: "boolean", default: false },
     audit: { type: "boolean", default: false },
+    "include-blood": { type: "boolean", default: false },
   },
 });
 
@@ -168,6 +170,10 @@ case "$ARCH" in
 esac
 
 if [ -n "$OS_TAG" ] && [ -n "$ARCH_TAG" ]; then
+  BLOOD_BIN="$DIST_DIR/bin/pi-fabric-native-blood-$OS_TAG-$ARCH_TAG"
+  if [ "\${PI_FABRIC_NATIVE_BACKEND:-}" = "blood" ] && [ -x "$BLOOD_BIN" ]; then
+    PI_FABRIC_DIST_DIR="$DIST_DIR" exec "$BLOOD_BIN" "$@"
+  fi
   NATIVE_BIN="$DIST_DIR/bin/pi-fabric-native-$OS_TAG-$ARCH_TAG"
   if [ -x "$NATIVE_BIN" ]; then
     PI_FABRIC_DIST_DIR="$DIST_DIR" exec "$NATIVE_BIN" "$@"
@@ -309,4 +315,35 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
       `native binary skipped (no cargo toolchain on ${process.platform}/${process.arch}; using Node fallback, hash ${buildHash})`,
     );
   }
+}
+
+
+if ((options["include-blood"] || process.env.PI_FABRIC_INCLUDE_BLOOD_NATIVE === "1") && process.platform === "linux" && process.arch === "x64") {
+  const hash = createHash("sha256");
+  const sourceDir = join(root, "blood", "native_proxy");
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === "target" || entry.name === ".git") continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) hash.update(full.slice(sourceDir.length)).update("\0").update(readFileSync(full)).update("\0");
+    }
+  };
+  walk(sourceDir);
+  const builder = join(root, "scripts", "build-blood-native-proxy.mjs");
+  hash.update(readFileSync(builder));
+  const bloodBinDir = resolve(homedir(), ".blood/bin");
+  const bloodEnv = { ...process.env, PATH: [bloodBinDir, process.env.PATH || ""].filter(Boolean).join(delimiter) };
+  const bloodVersion = commandVersion(resolveExecutable("blood", [bloodBinDir, ...(process.env.PATH || "").split(delimiter)]));
+  if (!bloodVersion) throw new Error("Blood compiler is required for --include-blood");
+  hash.update(bloodVersion);
+  const cacheDir = join(root, ".native-cache", "pi-fabric-native-blood", hash.digest("hex").slice(0, 16));
+  mkdirSync(cacheDir, { recursive: true });
+  const name = "pi-fabric-native-blood-linux-x64";
+  const cached = join(cacheDir, name);
+  if (!existsSync(cached)) {
+    const result = spawnSync(process.execPath, [builder, "--out", cached], { stdio: "inherit", env: bloodEnv });
+    if (result.error || result.status !== 0) throw new Error(`Blood native build failed: ${result.error?.message ?? result.status}`);
+  }
+  copyWithExecBit(cached, join(binOutDir, name), false);
 }

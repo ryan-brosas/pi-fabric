@@ -213,3 +213,44 @@ jobs:
         run: bun run test:smoke
       - name: Test Linux and Omarchy integration
         run: bunx vitest run tests/linux-omarchy.test.ts
+
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/pi-recall/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install Blood 0.0.26 toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          curl --fail --silent --show-error --location https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.26
+          rm /tmp/blood-install.sh
+          "$HOME/.blood/bin/blood" --version
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test, sanitize, and fuzz Blood workspace
+        run: |
+          (cd blood && blood check && blood lint && blood test)
+          (cd blood/native_proxy && blood test --asan && blood test --ubsan && blood test --fuzz 3000)
+      - name: Build with Blood core WASM and opt-in native proxy
+        run: |
+          bun run build
+          node scripts/build-native-proxy.mjs --host-only --include-blood
+          node scripts/build-blood-native-proxy.mjs --out /tmp/pf-blood-native-test-bin
+      - name: Run Blood integration and parity suites
+        env:
+          PI_FABRIC_REQUIRE_BLOOD_TESTS: "1"
+          BLOOD_NATIVE_TEST_BIN: /tmp/pf-blood-native-test-bin
+        run: |
+          bunx vitest run tests/blood-fabric-core.test.ts tests/blood-native-proxy.test.ts tests/blood-fabric-store.test.ts
+          PI_FABRIC_NATIVE_BACKEND=blood bunx vitest run tests/native-tty-proxy.test.ts

@@ -1,0 +1,502 @@
+namespace native_proxy.exec_worker
+
+pub const MSG_EXEC: u8 = 1
+pub const MSG_CANCEL: u8 = 2
+pub const FLAG_SHELL_SUBSET: u8 = 1
+pub const TAG_PID: u8 = 1
+pub const TAG_DATA: u8 = 2
+pub const TAG_EXIT: u8 = 3
+pub const OUTCOME_NORMAL: u8 = 0
+pub const OUTCOME_TIMED_OUT: u8 = 1
+pub const OUTCOME_CANCELLED: u8 = 2
+pub const OUTCOME_FALLBACK: u8 = 3
+pub const STREAM_CHUNK: u64 = 32768
+
+pub struct EnvSet {
+    pub name: str
+    pub value: str
+}
+
+pub struct ExecRequest {
+    pub job_id: u32
+    pub flags: u8
+    pub timeout_ms: u32
+    pub max_output_bytes: u32
+    pub cwd: str
+    pub argv: Vec<str>
+    pub env_set: Vec<EnvSet>
+    pub env_unset: Vec<str>
+}
+
+priv fn read_u16(data: [u8], mut off: u64) -> Option<u16> {
+    if off > data.len() || data.len() - off < 2 { return .None }
+    let value = data[off].to_u16() | (data[off + 1].to_u16() << 8)
+    off += 2
+    .Some(value)
+}
+
+priv fn read_u32(data: [u8], mut off: u64) -> Option<u32> {
+    if off > data.len() || data.len() - off < 4 { return .None }
+    let value = data[off].to_u32() | (data[off + 1].to_u32() << 8) |
+        (data[off + 2].to_u32() << 16) | (data[off + 3].to_u32() << 24)
+    off += 4
+    .Some(value)
+}
+
+priv fn read_len_str(data: [u8], mut off: u64) -> Option<str> {
+    let .Some(n) = read_u16(data, mut off) else { return .None }
+    let len = n.to_u64()
+    if off > data.len() || len > data.len() - off { return .None }
+    let part = data[off..off + len]
+    for c in part { if c == 0 { return .None } }
+    let .Ok(value) = try std.text.from_utf8_slice(part) else { return .None }
+    off += len
+    .Some(move value)
+}
+
+/// Decode an EXEC body. The outer frame must be checked before allocation.
+pub fn parse_request(data: [u8]) -> Option<ExecRequest> {
+    if !native_proxy.exec_limits.payload(data.len()) { return .None }
+    let off: u64 = 0
+    let .Some(job_id) = read_u32(data, mut off) else { return .None }
+    if off >= data.len() { return .None }
+    let flags = data[off]
+    off += 1
+    let .Some(timeout_ms) = read_u32(data, mut off) else { return .None }
+    let .Some(max_output_bytes) = read_u32(data, mut off) else { return .None }
+    let .Some(cwd) = read_len_str(data, mut off) else { return .None }
+    if cwd.is_empty() { return .None }
+    let .Some(arg_count) = read_u16(data, mut off) else { return .None }
+    if !native_proxy.exec_limits.argv(arg_count.to_u64()) { return .None }
+    let argv: Vec<str> = []
+    for i in 0..arg_count.to_u64() {
+        let .Some(arg) = read_len_str(data, mut off) else { return .None }
+        if i == 0 && arg.is_empty() { return .None }
+        argv.push(move arg)
+    }
+    let .Some(set_count) = read_u16(data, mut off) else { return .None }
+    if !native_proxy.exec_limits.env(set_count.to_u64()) { return .None }
+    let env_set: Vec<EnvSet> = []
+    for _ in 0..set_count.to_u64() {
+        let .Some(entry) = read_len_str(data, mut off) else { return .None }
+        let eq = entry.find("=") ?? entry.len()
+        if eq == 0 || eq == entry.len() { return .None }
+        let name = entry[0..eq].clone()
+        let value = entry[eq + 1..].clone()
+        env_set.push(EnvSet { name: move name, value: move value })
+    }
+    let .Some(unset_count) = read_u16(data, mut off) else { return .None }
+    if !native_proxy.exec_limits.env(unset_count.to_u64()) { return .None }
+    let env_unset: Vec<str> = []
+    for _ in 0..unset_count.to_u64() {
+        let .Some(key) = read_len_str(data, mut off) else { return .None }
+        if key.is_empty() { return .None }
+        env_unset.push(move key)
+    }
+    if off != data.len() { return .None }
+    .Some(ExecRequest { job_id, flags, timeout_ms, max_output_bytes, cwd: move cwd, argv: move argv, env_set: move env_set, env_unset: move env_unset })
+}
+
+/// Complete atomic reply frame, to be serialized with the worker's output lock.
+pub fn pid_frame(job_id: u32, pid: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TAG_PID)
+    out.push_u32_le(job_id)
+    out.push_u32_le(pid)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn data_frame(job_id: u32, data: [u8]) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() > STREAM_CHUNK { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TAG_DATA)
+    out.push_u32_le(job_id)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn exit_frame(job_id: u32, exit_code: i32, outcome: u8, dropped: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(TAG_EXIT)
+    out.push_u32_le(job_id)
+    out.push_u32_le(exit_code.to_u32())
+    out.push_byte(outcome)
+    out.push_u32_le(dropped)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Output accounting is per job; zero max means unlimited.
+@derive(Copy)
+pub struct OutputBudget {
+    pub max_bytes: u64
+    pub sent: u64
+    pub dropped: u32
+}
+
+pub fn OutputBudget.take(mut b: OutputBudget, size: u64) -> u64 {
+    if b.max_bytes == 0 { return size }
+    let remaining = if b.sent < b.max_bytes { b.max_bytes - b.sent } else { 0 }
+    let allowed = std.num.min(size, remaining)
+    b.sent += allowed
+    let dropped = size - allowed
+    let space = (std.u32.MAX - b.dropped).to_u64()
+    b.dropped += std.num.min(space, dropped).to_u32()
+    allowed
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn fixture(argc: u16, sets: u16, unsets: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(42)
+    out.push_byte(0)
+    out.push_u32_le(500)
+    out.push_u32_le(1024)
+    put_string(mut out, "/")
+    out.push_u16_le(argc)
+    for _ in 0..argc.to_u64() { put_string(mut out, "echo") }
+    out.push_u16_le(sets)
+    for _ in 0..sets.to_u64() { put_string(mut out, "KEY=") }
+    out.push_u16_le(unsets)
+    for _ in 0..unsets.to_u64() { put_string(mut out, "OLD") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "request counts match PFX2 limits independently" {
+    let .Some(request) = parse_request(fixture(1, 0, 0)) else { assert false; return }
+    assert request.job_id == 42 && request.timeout_ms == 500 && request.max_output_bytes == 1024
+    assert request.cwd == "/" && request.argv[0] == "echo"
+    assert parse_request(fixture(256, 64, 64)).is_some()
+    assert parse_request(fixture(0, 0, 0)).is_none()
+    assert parse_request(fixture(257, 0, 0)).is_none()
+    assert parse_request(fixture(1, 65, 0)).is_none()
+    assert parse_request(fixture(1, 0, 65)).is_none()
+}
+
+test "request parser rejects trailing and malformed data" {
+    let data = fixture(1, 0, 0)
+    data.push(0)
+    assert parse_request(data).is_none()
+    assert parse_request(b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\xff\x00").is_none()
+}
+
+test "reply frames and output cap are exact" {
+    let pid = pid_frame(0x01020304, 0x11223344)
+    let expected_pid: Vec<u8> = b"\x01\x04\x03\x02\x01\x44\x33\x22\x11"
+    assert pid.len() == expected_pid.len()
+    for i in 0..pid.len() { assert pid[i] == expected_pid[i] }
+    let exit = exit_frame(1, -1, OUTCOME_FALLBACK, 0)
+    assert exit.len() == 14 && exit[0] == 3 && exit[5] == 255 && exit[8] == 255 && exit[9] == 3
+    assert data_frame(1, b"").is_none()
+    let .Some(frame) = data_frame(1, b"xy") else { assert false; return }
+    assert frame.len() == 11 && frame[5] == 2 && frame[9] == 'x'
+    let budget = OutputBudget { max_bytes: 4, sent: 0, dropped: 0 }
+    assert budget.take(3) == 3
+    assert budget.take(5) == 1 && budget.dropped == 4
+    assert budget.take(std.u32.MAX.to_u64()) == 0 && budget.dropped == std.u32.MAX
+    let unlimited = OutputBudget { max_bytes: 0, sent: 0, dropped: 0 }
+    assert unlimited.take(500) == 500 && unlimited.dropped == 0
+}
+
+priv struct Job {
+    priv cwd: str
+    priv budget: OutputBudget
+    priv started: bool = false
+    priv deadline: u64 = 0
+    priv outcome: u8 = OUTCOME_NORMAL
+}
+
+@derive(Copy)
+priv struct Active {
+    priv id: u32
+    priv pid: i32
+}
+
+priv fn stopped(mut job: Job) -> bool needs { native_proxy.Posix } {
+    if native_proxy.Posix.cancelled() != 0 { job.outcome = OUTCOME_CANCELLED }
+    else if job.outcome == OUTCOME_NORMAL && job.deadline != 0 && native_proxy.Posix.now_ms() >= job.deadline {
+        job.outcome = OUTCOME_TIMED_OUT
+    }
+    job.outcome != OUTCOME_NORMAL
+}
+
+priv fn emit(mut job: Job, id: u32, bytes: [u8]) -> bool needs { native_proxy.Posix } {
+    let n = job.budget.take(bytes.len())
+    if n == 0 { return true }
+    let .Some(data) = data_frame(id, bytes[0..n]) else { return false }
+    native_proxy.Posix.frame(data) == 0
+}
+
+priv fn path_for(req: ExecRequest, stage: native_proxy.shell_subset.Command) -> str needs { std.sys.Env } {
+    let path = std.os.env("PATH") ?? ""
+    for name in req.env_unset { if name == "PATH" { path = "" } }
+    for pair in req.env_set { if pair.name == "PATH" { path = pair.value.clone() } }
+    for pair in stage.assignments { if pair.name == "PATH" { path = pair.value.clone() } }
+    path
+}
+
+priv fn real_dir(path: str) -> Option<str> needs { native_proxy.Posix } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = native_proxy.Posix.real_dir(std.bytes.of_str(path), mut buf.items.slice_mut(0, buf.len()))
+    if n < 0 { return .None }
+    let .Ok(value) = try std.text.from_utf8_slice(buf[0..n.to_u64()]) else { return .None }
+    .Some(move value)
+}
+
+priv fn resolve(program: str, cwd: str, path: str) -> Option<str> needs { native_proxy.Posix } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = native_proxy.Posix.resolve(std.bytes.of_str(program), std.bytes.of_str(cwd), std.bytes.of_str(path), mut buf.items.slice_mut(0, buf.len()))
+    if n < 0 { return .None }
+    let .Ok(value) = try std.text.from_utf8_slice(buf[0..n.to_u64()]) else { return .None }
+    .Some(move value)
+}
+
+priv fn kill_all(pids: [i32]) needs { native_proxy.Posix } {
+    for pid in pids { if pid > 0 { native_proxy.Posix.kill_tree(pid) } }
+}
+
+priv fn kill_and_reap(pids: [i32]) needs { native_proxy.Posix } {
+    kill_all(pids)
+    for pid in pids {
+        if pid <= 0 { continue }
+        loop {
+            let status = native_proxy.Posix.wait_child(pid)
+            if status != -1 { break }
+            let _ = native_proxy.Posix.job_poll(-1, 10)
+        }
+    }
+}
+
+// Returns -1 for safe fallback, -2 for a broken output stream, else exit code.
+priv fn execute_pipeline(req: ExecRequest, pipeline: native_proxy.shell_subset.Pipeline, mut job: Job) -> i32 needs { native_proxy.Posix, std.sys.Env } {
+    if stopped(mut job) { return 1 }
+    if pipeline.stages.len() == 1 {
+        let stage = pipeline.stages[0]
+        let bin = stage.argv[0]
+        if bin == "true" { return 0 }
+        if bin == "false" { return 1 }
+        if bin == "pwd" && stage.argv.len() == 1 && !stage.stdout_null {
+            let line = "${job.cwd}\n"
+            job.started = true
+            if !emit(mut job, req.job_id, std.bytes.of_str(line)) { return -2 }
+            return 0
+        }
+        if bin == "cd" {
+            if stage.argv.len() != 2 { return -1 }
+            let target = if stage.argv[1].starts_with("/") { stage.argv[1].clone() } else { std.path.join(job.cwd, stage.argv[1]) }
+            let .Some(path) = real_dir(target) else {
+                if !job.started { return -1 }
+                let message = "cd: ${stage.argv[1]}: No such file or directory\n"
+                if !emit(mut job, req.job_id, std.bytes.of_str(message)) { return -2 }
+                return 1
+            }
+            job.cwd = move path
+            return 0
+        }
+    }
+    let paths: Vec<str> = []
+    for stage in pipeline.stages {
+        let .Some(path) = resolve(stage.argv[0], job.cwd, path_for(req, stage)) else {
+            if !job.started { return -1 }
+            let message = "${stage.argv[0]}: command not found\n"
+            if !emit(mut job, req.job_id, std.bytes.of_str(message)) { return -2 }
+            return 127
+        }
+        paths.push(move path)
+    }
+    let capture_read: i32 = -1
+    let capture_write: i32 = -1
+    if native_proxy.Posix.pipe(mut capture_read, mut capture_write) != 0 {
+        return if job.started { 1 } else { -1 }
+    }
+    let pids: Vec<i32> = []
+    let previous: i32 = -1
+    for i in 0..pipeline.stages.len() {
+        if stopped(mut job) {
+            if previous >= 0 { let _ = native_proxy.Posix.close(previous) }
+            let _ = native_proxy.Posix.close(capture_read)
+            let _ = native_proxy.Posix.close(capture_write)
+            kill_and_reap(pids)
+            return 137
+        }
+        let stage = pipeline.stages[i]
+        let last = i + 1 == pipeline.stages.len()
+        let next_read: i32 = -1
+        let next_write: i32 = -1
+        if !last && native_proxy.Posix.pipe(mut next_read, mut next_write) != 0 {
+            if previous >= 0 { let _ = native_proxy.Posix.close(previous) }
+            let _ = native_proxy.Posix.close(capture_read)
+            let _ = native_proxy.Posix.close(capture_write)
+            kill_and_reap(pids)
+            return if job.started { 1 } else { -1 }
+        }
+        let argv = std.bytes.Bytes.new()
+        argv.push_str(paths[i])
+        argv.push_byte(0)
+        for j in 1..stage.argv.len() { argv.push_str(stage.argv[j]); argv.push_byte(0) }
+        let sets = std.bytes.Bytes.new()
+        let unsets = std.bytes.Bytes.new()
+        for pair in req.env_unset { unsets.push_str(pair); unsets.push_byte(0) }
+        for pair in req.env_set {
+            sets.push_str(pair.name); sets.push_byte('='); sets.push_str(pair.value); sets.push_byte(0)
+        }
+        for pair in stage.assignments {
+            sets.push_str(pair.name); sets.push_byte('='); sets.push_str(pair.value); sets.push_byte(0)
+        }
+        let out_fd = if last { if stage.stdout_null { -1 } else { capture_write } } else { next_write }
+        let err_fd = if stage.stderr_null { -1 } else { capture_write }
+        let pid = native_proxy.Posix.spawn(argv, std.bytes.of_str(job.cwd), sets, unsets, previous, out_fd, err_fd)
+        if previous >= 0 { let _ = native_proxy.Posix.close(previous) }
+        if next_write >= 0 { let _ = native_proxy.Posix.close(next_write) }
+        previous = next_read
+        if pid < 0 {
+            if previous >= 0 { let _ = native_proxy.Posix.close(previous) }
+            let _ = native_proxy.Posix.close(capture_read)
+            let _ = native_proxy.Posix.close(capture_write)
+            kill_and_reap(pids)
+            return if job.started { 127 } else { -1 }
+        }
+        job.started = true
+        pids.push(pid)
+        if last && native_proxy.Posix.frame(pid_frame(req.job_id, pid.to_u32())) != 0 {
+            let _ = native_proxy.Posix.close(capture_read)
+            let _ = native_proxy.Posix.close(capture_write)
+            kill_and_reap(pids)
+            return -2
+        }
+    }
+    let _ = native_proxy.Posix.close(capture_write)
+    let running = pids.len()
+    let eof = false
+    let last_exit: i32 = 1
+    let failed = false
+    let buffer = Vec.filled<u8>(STREAM_CHUNK, 0)
+    while running > 0 || !eof {
+        if stopped(mut job) { kill_all(pids) }
+        // Keep leaders unreaped until capture EOF so their group IDs remain reserved.
+        for i in 0..pids.len() {
+            if !eof { continue }
+            let pid = pids[i]
+            if pid <= 0 { continue }
+            let status = native_proxy.Posix.wait_child(pid)
+            if status == -1 { continue }
+            let _ = pids.set(i, 0) ?? ()
+            running -= 1
+            if i + 1 == pids.len() { last_exit = if status < 0 { 1 } else { status } }
+        }
+        if running == 0 && eof { break }
+        let ready = native_proxy.Posix.job_poll(if eof { -1 } else { capture_read }, 20)
+        if ready < 0 { eof = true; failed = true; kill_all(pids) }
+        else if ready > 0 {
+            let n = native_proxy.Posix.read(capture_read, mut buffer.items.slice_mut(0, buffer.len()))
+            if n <= 0 { eof = true }
+            else if !emit(mut job, req.job_id, buffer[0..n.to_u64()]) {
+                failed = true
+                eof = true
+                kill_all(pids)
+            }
+        }
+    }
+    let _ = native_proxy.Posix.close(capture_read)
+    if failed { -2 } else { last_exit }
+}
+
+priv fn run_job(req: ExecRequest) needs { native_proxy.Posix, std.sys.Env } {
+    if native_proxy.Posix.is_dir(std.bytes.of_str(req.cwd)) == 0 {
+        let _ = native_proxy.Posix.frame(exit_frame(req.job_id, -1, OUTCOME_FALLBACK, 0))
+        return
+    }
+    let plan = if (req.flags & FLAG_SHELL_SUBSET) != 0 {
+        let .Some(parsed) = native_proxy.shell_subset.parse(req.argv[0]) else {
+            let _ = native_proxy.Posix.frame(exit_frame(req.job_id, -1, OUTCOME_FALLBACK, 0))
+            return
+        }
+        move parsed
+    } else {
+        let argv: Vec<str> = []
+        for arg in req.argv { argv.push(arg.clone()) }
+        let cmd = native_proxy.shell_subset.Command { assignments: [], argv: move argv, stdout_null: false, stderr_null: false }
+        native_proxy.shell_subset.Plan { pipelines: [native_proxy.shell_subset.Pipeline { stages: [move cmd] }], ops: [] }
+    }
+    let job = Job { cwd: req.cwd.clone(), budget: OutputBudget { max_bytes: req.max_output_bytes.to_u64(), sent: 0, dropped: 0 } }
+    if req.timeout_ms > 0 { job.deadline = native_proxy.Posix.now_ms() + req.timeout_ms.to_u64() }
+    let code: i32 = 0
+    for i in 0..plan.pipelines.len() {
+        if i > 0 {
+            let op = plan.ops[i - 1]
+            if (op == native_proxy.shell_subset.AND && code != 0) || (op == native_proxy.shell_subset.OR && code == 0) { continue }
+        }
+        if stopped(mut job) { break }
+        code = execute_pipeline(req, plan.pipelines[i], mut job)
+        if code < 0 || stopped(mut job) { break }
+    }
+    if code == -2 { return }
+    if code == -1 {
+        let _ = native_proxy.Posix.frame(exit_frame(req.job_id, -1, OUTCOME_FALLBACK, job.budget.dropped))
+    } else {
+        let _ = stopped(mut job)
+        let _ = native_proxy.Posix.frame(exit_frame(req.job_id, code, job.outcome, job.budget.dropped))
+    }
+}
+
+pub fn run() -> u8 needs { native_proxy.Posix, std.sys.Env } {
+    if native_proxy.Posix.worker_init() != 0 { return 1 }
+    if native_proxy.Posix.write(1, b"PFX2") != 0 { return 1 }
+    let active: Vec<Active> = []
+    let result: u8 = 0
+    let tag = Vec.filled<u8>(1, 0)
+    loop {
+        let ready = native_proxy.Posix.worker_wait_readable()
+        if ready < 0 { result = 1; break }
+        let waiting: Vec<Active> = []
+        for job in active { if native_proxy.Posix.worker_reap(job.pid, 0) == 0 { waiting.push(job) } }
+        active = move waiting
+        if ready == 0 { continue }
+        let n = native_proxy.Posix.read_full(0, mut tag.items.slice_mut(0, 1))
+        if n == 0 { break }
+        if n != 1 { result = 1; break }
+        if tag[0] != MSG_CANCEL && tag[0] != MSG_EXEC { result = 1; break }
+        let word = Vec.filled<u8>(4, 0)
+        if native_proxy.Posix.read_full(0, mut word.items.slice_mut(0, 4)) != 4 { result = 1; break }
+        let value = word[0].to_u32() | (word[1].to_u32() << 8) | (word[2].to_u32() << 16) | (word[3].to_u32() << 24)
+        let live: Vec<Active> = []
+        for job in active { if native_proxy.Posix.worker_reap(job.pid, 0) == 0 { live.push(job) } }
+        active = move live
+        if tag[0] == MSG_CANCEL {
+            for job in active { if job.id == value { native_proxy.Posix.worker_cancel(job.pid) } }
+            continue
+        }
+        if !native_proxy.exec_limits.payload(value.to_u64()) { result = 1; break }
+        let body = Vec.filled<u8>(value.to_u64(), 0)
+        if native_proxy.Posix.read_full(0, mut body.items.slice_mut(0, body.len())) != value.to_i64() { result = 1; break }
+        let id = body[0].to_u32() | (body[1].to_u32() << 8) | (body[2].to_u32() << 16) | (body[3].to_u32() << 24)
+        let .Some(req) = parse_request(body) else {
+            if native_proxy.Posix.frame(exit_frame(id, -1, OUTCOME_FALLBACK, 0)) != 0 { result = 1; break }
+            continue
+        }
+        let pid = native_proxy.Posix.worker_fork()
+        if pid == 0 {
+            run_job(req)
+            native_proxy.Posix.child_exit(0)
+            return 0
+        }
+        if pid < 0 {
+            let _ = native_proxy.Posix.frame(exit_frame(id, -1, OUTCOME_FALLBACK, 0))
+        } else { active.push(Active { id, pid }) }
+    }
+    for job in active { native_proxy.Posix.worker_cancel(job.pid) }
+    let deadline = native_proxy.Posix.now_ms() + 250
+    while !active.is_empty() && native_proxy.Posix.now_ms() < deadline {
+        let live: Vec<Active> = []
+        for job in active { if native_proxy.Posix.worker_reap(job.pid, 0) == 0 { live.push(job) } }
+        active = move live
+        if !active.is_empty() { let _ = native_proxy.Posix.job_poll(-1, 10) }
+    }
+    for job in active { native_proxy.Posix.worker_force(job.pid) }
+    for job in active { let _ = native_proxy.Posix.worker_reap(job.pid, 1) }
+    result
+}

@@ -1,0 +1,219 @@
+namespace fabric_store
+
+priv const STDIN_CAP: u64 = 67108864u64
+
+priv fn parse_flag(s: str) -> bool {
+    s == "true" || s == "1"
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = s.clone()
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn outcome_json(o: CasOutcome) -> str {
+    let out: str = "{\"ok\":"
+    out.push(if o.ok { "true" } else { "false" })
+    out.push(",\"plan\":")
+    out.push(json_string(o.plan))
+    out.push(",\"version\":")
+    std.text.push_u64(mut out, o.version)
+    out.push(",\"highWater\":")
+    std.text.push_u64(mut out, o.high_water)
+    out.push("}")
+    out
+}
+
+priv fn entry_json(e: MeshEntry) -> str {
+    let out: str = "{\"key\":"
+    out.push(json_string(e.key))
+    out.push(",\"value\":")
+    out.push(e.value)
+    out.push(",\"version\":")
+    std.text.push_u64(mut out, e.version)
+    out.push(",\"updatedAt\":")
+    std.text.push_u64(mut out, e.updated_at)
+    out.push(",\"updatedBy\":{\"id\":")
+    out.push(json_string(e.updated_by_id))
+    out.push(",\"name\":")
+    out.push(json_string(e.updated_by_name))
+    out.push(",\"kind\":")
+    out.push(json_string(e.updated_by_kind))
+    if e.updated_by_session_id is .Some(sid) {
+        out.push(",\"sessionId\":")
+        out.push(json_string(sid))
+    }
+    out.push("}}")
+    out
+}
+
+priv fn cmd_transition() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let raw = std.sys.Stdio.read_all_bytes(STDIN_CAP)?.to_str()?
+    let out: str = ""
+    let lines = raw.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split("\t")
+        if parts.len() < 9u64 { continue }
+        let key = std.num.parse_u64(parts[0])?
+        let any = parse_flag(parts[1])
+        let expected = std.num.parse_u64(parts[2])?
+        let put_flag = parse_flag(parts[3])
+        let value = std.num.parse_u64(parts[4])?
+        let identity = std.num.parse_u64(parts[5])?
+        let present = parse_flag(parts[6])
+        let version = std.num.parse_u64(parts[7])?
+        let high_water = std.num.parse_u64(parts[8])?
+        let input = Input {
+            key: key,
+            any: any,
+            expected: expected,
+            put: put_flag,
+            value: value,
+            identity: identity,
+            present: present,
+            version: version,
+            high_water: high_water,
+        }
+        let output = storage_transition(input)
+        out.push(plan_name(output.plan))
+        out.push("\t")
+        std.text.push_u64(mut out, output.key)
+        out.push("\t")
+        std.text.push_u64(mut out, output.value)
+        out.push("\t")
+        std.text.push_u64(mut out, output.identity)
+        out.push("\t")
+        std.text.push_u64(mut out, output.version)
+        out.push("\t")
+        std.text.push_u64(mut out, output.high_water)
+        out.push("\n")
+    }
+    if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+}
+
+priv fn run_mesh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    if args.len() < 4u64 {
+        std.sys.Stdio.eprintln("fabric_store: mesh needs a state path and subcommand")
+        return 1u8
+    }
+    let state_path = args[1].clone()
+    let offset: u64 = 0u64
+    let max_state_bytes = MESH_DEFAULT_MAX_STATE_BYTES
+    if args[2] == "--max-state-bytes" {
+        if args.len() < 6u64 {
+            std.sys.Stdio.eprintln("fabric_store: --max-state-bytes needs a positive u64 and subcommand arguments")
+            return 1u8
+        }
+        max_state_bytes = try { std.num.parse_u64(args[3])? } catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("fabric_store: invalid --max-state-bytes"); return 1u8 },
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("fabric_store: invalid --max-state-bytes"); return 1u8 },
+        }
+        if max_state_bytes == 0u64 {
+            std.sys.Stdio.eprintln("fabric_store: --max-state-bytes must be positive")
+            return 1u8
+        }
+        offset = 2u64
+    }
+    let sub = args[2u64 + offset].clone()
+    if sub == "put" {
+        if args.len() < 8u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> put <key> <expected|any> <value_json> <actor_id> <now_ms>"); return 1u8 }
+        let key = args[3u64 + offset].clone()
+        let expected_text = args[4u64 + offset].clone()
+        let value_json = args[5u64 + offset].clone()
+        let actor_id = args[6u64 + offset].clone()
+        let now = std.num.parse_u64(args[7u64 + offset])?
+        let any = expected_text == "any"
+        let expected = if any { 0u64 } else { std.num.parse_u64(expected_text)? }
+        let outcome = if offset == 0u64 { put(state_path, key, any, expected, value_json, actor_id, actor_id, now, MESH_DEFAULT_MAX_TOMBSTONES)? } else { put_with_max_state_bytes(state_path, key, any, expected, value_json, actor_id, actor_id, now, MESH_DEFAULT_MAX_TOMBSTONES, max_state_bytes)? }
+        emit(outcome_json(outcome))?
+        return 0u8
+    }
+    if sub == "delete" {
+        if args.len() < 5u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> delete <key> <expected|any>"); return 1u8 }
+        let key = args[3u64 + offset].clone()
+        let expected_text = args[4u64 + offset].clone()
+        let any = expected_text == "any"
+        let expected = if any { 0u64 } else { std.num.parse_u64(expected_text)? }
+        let outcome = if offset == 0u64 { delete(state_path, key, any, expected, MESH_DEFAULT_MAX_TOMBSTONES)? } else { delete_with_max_state_bytes(state_path, key, any, expected, MESH_DEFAULT_MAX_TOMBSTONES, max_state_bytes)? }
+        emit(outcome_json(outcome))?
+        return 0u8
+    }
+    if sub == "get" {
+        let key = args[3u64 + offset].clone()
+        let entry = if offset == 0u64 { get(state_path, key)? } else { get_with_max_state_bytes(state_path, key, max_state_bytes)? }
+        match entry {
+            .Some(e) => emit(entry_json(e))?,
+            .None => emit("null")?,
+        }
+        return 0u8
+    }
+    if sub == "decision-raise" {
+        if args.len() < 8u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-raise <id> <title> <holder> <now_ms> <deadline_ms>"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let title = args[4u64 + offset].clone()
+        let holder = args[5u64 + offset].clone()
+        let now = std.num.parse_u64(args[6u64 + offset])?
+        let deadline = std.num.parse_u64(args[7u64 + offset])?
+        let outcome = raise_decision(RaiseDecisionInput { state_path: state_path, id: id, title: title, holder: holder, now_ms: now, deadline_ms: deadline, max_state_bytes: max_state_bytes })?
+        emit(outcome_json(outcome))?
+        return 0u8
+    }
+    if sub == "decision-answer" {
+        if args.len() < 7u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-answer <id> <answered_by> <text> <now_ms> [option_id]"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let answered_by = args[4u64 + offset].clone()
+        let text = args[5u64 + offset].clone()
+        let now = std.num.parse_u64(args[6u64 + offset])?
+        let outcome = answer_decision(AnswerDecisionInput { state_path: state_path, id: id, answered_by: answered_by, text: .Some(text), now_ms: now, max_state_bytes: max_state_bytes, option_id: if args.len() > 7u64 + offset { .Some(args[7u64 + offset].clone()) } else { .None } })?
+        emit(outcome_json(outcome))?
+        return 0u8
+    }
+    if sub == "decision-cancel" {
+        if args.len() < 5u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-cancel <id> <now_ms>"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let now = std.num.parse_u64(args[4u64 + offset])?
+        let outcome = if offset == 0u64 { cancel_decision(state_path, id, now)? } else { cancel_decision_with_max_state_bytes(state_path, id, now, max_state_bytes)? }
+        emit(outcome_json(outcome))?
+        return 0u8
+    }
+    if sub == "decision-get" {
+        if args.len() < 5u64 + offset { std.sys.Stdio.eprintln("fabric_store: usage: mesh <state> decision-get <id> <now_ms>"); return 1u8 }
+        let id = args[3u64 + offset].clone()
+        let now = std.num.parse_u64(args[4u64 + offset])?
+        let decision = if offset == 0u64 { get_decision_json(state_path, id, now)? } else { get_decision_json_with_max_state_bytes(state_path, id, now, max_state_bytes)? }
+        match decision {
+            .Some(d) => emit(d)?,
+            .None => emit("null")?,
+        }
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("fabric_store: unknown mesh subcommand")
+    1u8
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, bsqlite.Error } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("fabric_store: expected transition or mesh")
+        return 1u8
+    }
+    if args[0] == "index-db" { return run_index_db_cli(args)? }
+    if args[0] == "transition" {
+        cmd_transition()?
+        return 0u8
+    }
+    if args[0] == "mesh" {
+        return run_mesh(args)?
+    }
+    std.sys.Stdio.eprintln("fabric_store: unknown command")
+    1u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow, bsqlite.Error } {
+    provide { std.sys.Host } {
+        run_cli()?
+    }
+}

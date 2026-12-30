@@ -1,0 +1,31 @@
+namespace native_proxy.exec_limits
+
+// The reference's generated ExecLimits machine accepts only SAFE_MAX inputs.
+pub const SAFE_MAX: u64 = 9007199254740991
+
+pub fn payload(count: u64) -> bool { count >= 16 && count <= 65536 }
+pub fn argv(count: u64) -> bool { count >= 1 && count <= 256 }
+pub fn env(count: u64) -> bool { count <= 64 }
+
+test "PFX2 limit boundaries" {
+    assert !payload(0)
+    assert !payload(15)
+    assert payload(16)
+    assert payload(65536)
+    assert !payload(65537)
+    assert !payload(SAFE_MAX + 1)
+    assert !argv(0)
+    assert argv(1)
+    assert argv(256)
+    assert !argv(257)
+    assert env(0)
+    assert env(64)
+    assert !env(65)
+}
+
+test "fuzz limit predicates" (seed: u64, mut t: std.Tape) {
+    let n = if t.pick(2) == 0 { t.pick(65540) } else { t.pick(std.u64.MAX) }
+    assert payload(n) == (n >= 16 && n <= 65536)
+    assert argv(n) == (n >= 1 && n <= 256)
+    assert env(n) == (n <= 64)
+}

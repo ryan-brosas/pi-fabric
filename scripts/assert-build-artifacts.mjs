@@ -46,6 +46,7 @@ const stable = [
   "cli/host/bootstrap.js",
 ];
 const lazy = [
+  "core/blood-core-wasm.js",
   "extension.js",
   "extension-copy.js",
   "durable/worker-host.js",
@@ -354,7 +355,7 @@ if ([...startupFiles].some(file => /class ProviderOperations|Fabric provider ope
 const initialSource = [...startupFiles]
   .map((file) => readFileSync(file, "utf8"))
   .join("\n");
-for (const forbidden of ["src/extension-copy.ts", "src/native-discovery.ts", "src/memory/extractive-history.ts", "src/memory/extractive-index.ts", "src/entropy/compiler.ts", "src/entropy/trial.ts", "src/fabric-runtime-state.ts", "src/core/model-resolution.ts", "src/core/host-sdk-runtime.ts", "src/prewalk/handoff.ts", "src/jev/client.ts", "src/ui/languages/bend.ts", "src/ui/settings.ts", "src/ui/conversation.ts", "src/ui/conversation-chrome.ts", "src/ui/image-overlays.ts", "src/ui/word-diff/line-emphasis.ts", "src/compaction/projections.ts", "src/commands/fabric-handler.ts", "src/core/system-guidance.ts", "src/audit/trace.ts", "src/ui/kitty-viewport.ts", "src/agents/agent-files.ts", "src/agents/runner-modules.ts", "mcporter", "src/durable-host.ts", "src/durable/session.ts", "src/daemon.ts", "src/daemon/server.ts", "src/daemon/shard.ts", "src/linux/omarchy.ts"]) {
+for (const forbidden of ["src/core/blood-core-wasm.ts", "src/extension-copy.ts", "src/native-discovery.ts", "src/memory/extractive-history.ts", "src/memory/extractive-index.ts", "src/entropy/compiler.ts", "src/entropy/trial.ts", "src/fabric-runtime-state.ts", "src/core/model-resolution.ts", "src/core/host-sdk-runtime.ts", "src/prewalk/handoff.ts", "src/jev/client.ts", "src/ui/languages/bend.ts", "src/ui/settings.ts", "src/ui/conversation.ts", "src/ui/conversation-chrome.ts", "src/ui/image-overlays.ts", "src/ui/word-diff/line-emphasis.ts", "src/compaction/projections.ts", "src/commands/fabric-handler.ts", "src/core/system-guidance.ts", "src/audit/trace.ts", "src/ui/kitty-viewport.ts", "src/agents/agent-files.ts", "src/agents/runner-modules.ts", "mcporter", "src/durable-host.ts", "src/durable/session.ts", "src/daemon.ts", "src/daemon/server.ts", "src/daemon/shard.ts", "src/linux/omarchy.ts"]) {
   if (initialSource.includes(forbidden)) {
     throw new Error(`Startup static graph contains lazy module marker: ${forbidden}`);
   }

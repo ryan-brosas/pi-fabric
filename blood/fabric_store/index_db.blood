@@ -1,0 +1,425 @@
+namespace fabric_store
+
+pub struct ConversationRow {
+    pub id: str,
+    pub shard_id: i64,
+    pub durable_id: str,
+    pub kind: str,
+    pub name: str,
+    pub cwd: str,
+    pub project_root: Option<str>,
+    pub mesh_root: Option<str>,
+    pub parent_id: Option<str>,
+    pub root_id: Option<str>,
+    pub status: str,
+    pub model: Option<str>,
+    pub thinking: Option<str>,
+    pub full_code_mode: bool,
+    pub turns: i64,
+    pub tool_calls: i64,
+    pub usage_json: str,
+    pub last_error: Option<str>,
+    pub worktree_json: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub linear struct IndexDb {
+    db: bsqlite.Database,
+}
+
+pub fn IndexDb.open(path: str) -> IndexDb needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    let _ = db.exec("PRAGMA busy_timeout = 5000")?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            shard_id INTEGER NOT NULL,
+            durable_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            project_root TEXT,
+            mesh_root TEXT,
+            parent_id TEXT,
+            root_id TEXT,
+            status TEXT NOT NULL,
+            model TEXT,
+            thinking TEXT,
+            full_code_mode INTEGER NOT NULL DEFAULT 1,
+            turns INTEGER NOT NULL DEFAULT 0,
+            tool_calls INTEGER NOT NULL DEFAULT 0,
+            usage_json TEXT NOT NULL DEFAULT '{}',
+            last_error TEXT,
+            worktree_json TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_conversations_cwd ON conversations(cwd, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_conversations_kind ON conversations(kind, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_conversations_shard ON conversations(shard_id);
+        CREATE INDEX IF NOT EXISTS idx_conversations_shard_status ON conversations(shard_id, status);
+        CREATE INDEX IF NOT EXISTS idx_conversations_parent ON conversations(parent_id);
+        CREATE INDEX IF NOT EXISTS idx_conversations_root ON conversations(root_id, updated_at DESC);
+    """)?
+    let cols = db.query("PRAGMA table_info(conversations)")?
+    let has_worktree = false
+    for i in 0..cols.len() {
+        if cols.cell(i, 1u64) is .Some(v) {
+            if v.as_str() == .Some("worktree_json") {
+                has_worktree = true
+            }
+        }
+    }
+    if !has_worktree {
+        let _ = db.exec("ALTER TABLE conversations ADD COLUMN worktree_json TEXT")?
+    }
+    IndexDb { db: db }
+}
+
+priv fn opt_value(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+pub fn IndexDb.upsert(mut s: IndexDb, row: ConversationRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(row.id),
+        bsqlite.OwnedVal.Int(row.shard_id),
+        bsqlite.OwnedVal.text(row.durable_id),
+        bsqlite.OwnedVal.text(row.kind),
+        bsqlite.OwnedVal.text(row.name),
+        bsqlite.OwnedVal.text(row.cwd),
+        opt_value(row.project_root),
+        opt_value(row.mesh_root),
+        opt_value(row.parent_id),
+        opt_value(row.root_id),
+        bsqlite.OwnedVal.text(row.status),
+        opt_value(row.model),
+        opt_value(row.thinking),
+        bsqlite.OwnedVal.bool(row.full_code_mode),
+        bsqlite.OwnedVal.Int(row.turns),
+        bsqlite.OwnedVal.Int(row.tool_calls),
+        bsqlite.OwnedVal.text(row.usage_json),
+        opt_value(row.last_error),
+        opt_value(row.worktree_json),
+        bsqlite.OwnedVal.Int(row.created_at),
+        bsqlite.OwnedVal.Int(row.updated_at),
+    ]
+    let _ = s.db.exec_params("""
+        INSERT INTO conversations (
+            id, shard_id, durable_id, kind, name, cwd, project_root, mesh_root,
+            parent_id, root_id, status, model, thinking, full_code_mode,
+            turns, tool_calls, usage_json, last_error, worktree_json, created_at, updated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+        ON CONFLICT(id) DO UPDATE SET
+            shard_id = excluded.shard_id,
+            durable_id = excluded.durable_id,
+            kind = excluded.kind,
+            name = excluded.name,
+            cwd = excluded.cwd,
+            project_root = excluded.project_root,
+            mesh_root = excluded.mesh_root,
+            parent_id = excluded.parent_id,
+            root_id = excluded.root_id,
+            status = excluded.status,
+            model = excluded.model,
+            thinking = excluded.thinking,
+            full_code_mode = excluded.full_code_mode,
+            turns = excluded.turns,
+            tool_calls = excluded.tool_calls,
+            usage_json = excluded.usage_json,
+            last_error = excluded.last_error,
+            worktree_json = COALESCE(excluded.worktree_json, conversations.worktree_json),
+            updated_at = excluded.updated_at
+    """, params.view_of())?
+}
+
+priv fn text_at(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error } {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail bsqlite.Error.Corrupt
+}
+
+priv fn opt_text_at(rs: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    if rs.cell(row, col) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn i64_at(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    fail bsqlite.Error.Corrupt
+}
+
+priv fn bool_at(rs: bsqlite.RowSet, row: u64, col: u64) -> bool fails { bsqlite.Error } {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fail bsqlite.Error.Corrupt
+}
+
+priv fn row_at(rs: bsqlite.RowSet, row: u64) -> ConversationRow fails { bsqlite.Error } {
+    ConversationRow {
+        id: text_at(rs, row, 0u64)?,
+        shard_id: i64_at(rs, row, 1u64)?,
+        durable_id: text_at(rs, row, 2u64)?,
+        kind: text_at(rs, row, 3u64)?,
+        name: text_at(rs, row, 4u64)?,
+        cwd: text_at(rs, row, 5u64)?,
+        project_root: opt_text_at(rs, row, 6u64),
+        mesh_root: opt_text_at(rs, row, 7u64),
+        parent_id: opt_text_at(rs, row, 8u64),
+        root_id: opt_text_at(rs, row, 9u64),
+        status: text_at(rs, row, 10u64)?,
+        model: opt_text_at(rs, row, 11u64),
+        thinking: opt_text_at(rs, row, 12u64),
+        full_code_mode: bool_at(rs, row, 13u64)?,
+        turns: i64_at(rs, row, 14u64)?,
+        tool_calls: i64_at(rs, row, 15u64)?,
+        usage_json: text_at(rs, row, 16u64)?,
+        last_error: opt_text_at(rs, row, 17u64),
+        worktree_json: opt_text_at(rs, row, 18u64),
+        created_at: i64_at(rs, row, 19u64)?,
+        updated_at: i64_at(rs, row, 20u64)?,
+    }
+}
+
+pub fn IndexDb.get(mut s: IndexDb, id: str) -> Option<ConversationRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    let rs = s.db.query_params("""
+        SELECT id, shard_id, durable_id, kind, name, cwd, project_root, mesh_root,
+            parent_id, root_id, status, model, thinking, full_code_mode,
+            turns, tool_calls, usage_json, last_error, worktree_json, created_at, updated_at
+        FROM conversations WHERE id = ?
+    """, params.view_of())?
+    if rs.len() == 0u64 {
+        return .None
+    }
+    .Some(row_at(rs, 0u64)?)
+}
+
+pub fn IndexDb.list_recent(mut s: IndexDb, limit: i64) -> Vec<ConversationRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+    let rs = s.db.query_params("""
+        SELECT id, shard_id, durable_id, kind, name, cwd, project_root, mesh_root,
+            parent_id, root_id, status, model, thinking, full_code_mode,
+            turns, tool_calls, usage_json, last_error, worktree_json, created_at, updated_at
+        FROM conversations ORDER BY updated_at DESC LIMIT ?
+    """, params.view_of())?
+    let rows: Vec<ConversationRow> = []
+    for i in 0..rs.len() {
+        rows.push(row_at(rs, i)?)
+    }
+    rows
+}
+
+pub fn IndexDb.delete(mut s: IndexDb, id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    s.db.exec_params("DELETE FROM conversations WHERE id = ?", params.view_of())?
+}
+
+pub fn IndexDb.checkpoint_truncate(mut s: IndexDb) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = s.db.query("PRAGMA wal_checkpoint(TRUNCATE)")?
+    rs.cell(0u64, 0u64) is .Some(v) && v.as_i64() == .Some(0i64)
+}
+
+pub fn IndexDb.close(move s: IndexDb) needs { std.sys.Fs } {
+    let IndexDb { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = s.clone()
+    line.push("\n")
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn render_row(row: ConversationRow) -> str {
+    let out: str = ""
+    out.push(row.id)
+    out.push("\t")
+    std.text.push_i64(mut out, row.shard_id)
+    out.push("\t")
+    out.push(row.durable_id)
+    out.push("\t")
+    out.push(row.kind)
+    out.push("\t")
+    out.push(row.name)
+    out.push("\t")
+    out.push(row.cwd)
+    out.push("\t")
+    out.push(row.status)
+    out.push("\t")
+    std.text.push_i64(mut out, row.turns)
+    out.push("\t")
+    std.text.push_i64(mut out, row.tool_calls)
+    out.push("\t")
+    std.text.push_i64(mut out, row.created_at)
+    out.push("\t")
+    std.text.push_i64(mut out, row.updated_at)
+    out.push("\t")
+    if row.worktree_json is .Some(w) {
+        out.push(w)
+    }
+    out.push("\n")
+    out
+}
+
+priv fn parse_i64_arg(s: str) -> Option<i64> fails { std.Overflow } {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        _ => ?,
+    }
+}
+
+@derive(Copy)
+priv struct UpsertNumbers {
+    shard_id: i64,
+    turns: i64,
+    tool_calls: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+priv fn parse_upsert_numbers(args: Vec<str>) -> Option<UpsertNumbers> fails { std.Overflow } {
+    let .Some(shard_id) = parse_i64_arg(args[4])? else { return .None }
+    let .Some(turns) = parse_i64_arg(args[10])? else { return .None }
+    let .Some(tool_calls) = parse_i64_arg(args[11])? else { return .None }
+    let .Some(created_at) = parse_i64_arg(args[12])? else { return .None }
+    let .Some(updated_at) = parse_i64_arg(args[13])? else { return .None }
+    .Some(UpsertNumbers {
+        shard_id: shard_id,
+        turns: turns,
+        tool_calls: tool_calls,
+        created_at: created_at,
+        updated_at: updated_at,
+    })
+}
+
+pub fn run_index_db_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError, std.Overflow } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("fabric_store: usage: index-db <db-path> <subcommand>")
+        return 1u8
+    }
+    let db_path = args[1].clone()
+    let sub = args[2].clone()
+    let db = IndexDb.open(db_path)?
+    defer IndexDb.close(move db)
+    if sub == "init" {
+        let _ = db.checkpoint_truncate()?
+        write_line("ok")?
+        return 0u8
+    }
+    if sub == "upsert" {
+        if args.len() < 14u64 {
+            std.sys.Stdio.eprintln("fabric_store: usage: index-db <db-path> upsert <id> <shard_id> <durable_id> <kind> <name> <cwd> <status> <turns> <tool_calls> <created_at> <updated_at> [worktree_json]")
+            return 1u8
+        }
+        let nums = parse_upsert_numbers(args)?
+        let .Some(n) = nums else {
+            std.sys.Stdio.eprintln("fabric_store: invalid index-db number")
+            return 1u8
+        }
+        let worktree: Option<str> = if args.len() >= 15u64 {
+            .Some(args[14].clone())
+        } else {
+            .None
+        }
+        let row = ConversationRow {
+            id: args[3].clone(),
+            shard_id: n.shard_id,
+            durable_id: args[5].clone(),
+            kind: args[6].clone(),
+            name: args[7].clone(),
+            cwd: args[8].clone(),
+            project_root: .None,
+            mesh_root: .None,
+            parent_id: .None,
+            root_id: .None,
+            status: args[9].clone(),
+            model: .None,
+            thinking: .None,
+            full_code_mode: true,
+            turns: n.turns,
+            tool_calls: n.tool_calls,
+            usage_json: "{}",
+            last_error: .None,
+            worktree_json: worktree,
+            created_at: n.created_at,
+            updated_at: n.updated_at,
+        }
+        db.upsert(row)?
+        write_line("ok")?
+        return 0u8
+    }
+    if sub == "get" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("fabric_store: usage: index-db <db-path> get <id>")
+            return 1u8
+        }
+        let id = args[3].clone()
+        match db.get(id)? {
+            .Some(row) => std.sys.Stdio.write_out(render_row(row))?,
+            .None => write_line("NOT_FOUND")?,
+        }
+        return 0u8
+    }
+    if sub == "list" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("fabric_store: usage: index-db <db-path> list <limit>")
+            return 1u8
+        }
+        let limit_arg = parse_i64_arg(args[3])?
+        let .Some(limit) = limit_arg else {
+            std.sys.Stdio.eprintln("fabric_store: invalid index-db limit")
+            return 1u8
+        }
+        let rows = db.list_recent(limit)?
+        for r in rows {
+            std.sys.Stdio.write_out(render_row(r))?
+        }
+        return 0u8
+    }
+    if sub == "delete" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("fabric_store: usage: index-db <db-path> delete <id>")
+            return 1u8
+        }
+        let id = args[3].clone()
+        let deleted = db.delete(id)?
+        let out: str = ""
+        std.text.push_i64(mut out, deleted)
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+        return 0u8
+    }
+    if sub == "checkpoint" {
+        let ok = db.checkpoint_truncate()?
+        write_line(if ok { "ok" } else { "busy" })?
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("fabric_store: unknown index-db subcommand")
+    1u8
+}

@@ -1,3 +1,4 @@
+import { warmBloodLexicalTokenizer } from "../memory/tokenize.js";
 import type {
   FabricActionDescriptor,
   FabricInvocationContext,
@@ -768,6 +769,7 @@ export class MemoryProvider implements FabricProvider {
     try {
       switch (actionName) {
         case "recall": {
+          await warmBloodLexicalTokenizer();
           const result = await processMemoryRecall(args, invocationContext, context, this.cache);
           const query = typeof args.query === "string" ? args.query.trim() : "";
           const hasSource = typeof args.source === "string" && args.source.length > 0;

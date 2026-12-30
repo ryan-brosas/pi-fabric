@@ -30,6 +30,7 @@
     "src/**/*.ts"
   ],
   "ignoreBinaries": [
+    "blood",
     "omarchy",
     "omarchy-shell"
   ]
