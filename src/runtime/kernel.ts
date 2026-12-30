@@ -110,6 +110,9 @@ export interface FabricSandboxOptions {
   /** Receives the running program deadline (epoch ms) each time it is set,
    * raised or resumed, and undefined while a human wait pauses it. */
   onDeadline?(deadlineAt: number | undefined): void;
+  /** Registers a host callback that can raise this runtime's active deadline
+   * (e.g. when a nested saved program extends its deadline for a long wait). */
+  onDeadlineRaise?(raise: (floorMs: number) => void): void;
   /** Declared core override fields must not be consumed as built-in aliases. */
   piToolCanonicalFields?: Record<string, string[]>;
   /**

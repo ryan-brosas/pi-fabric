@@ -447,6 +447,18 @@ export class CPythonRuntime implements FabricKernelRuntime {
           scheduleDeadline();
         },
       });
+      const raiseDeadline = (floorMs: number): void => {
+        if (settled || finishing || !Number.isFinite(floorMs)) return;
+        if (humanWait.paused) {
+          humanWait.raise(floorMs);
+          return;
+        }
+        const nextDeadlineAt = Date.now() + Math.max(1, Math.floor(floorMs));
+        if (nextDeadlineAt <= deadlineAt) return;
+        deadlineAt = nextDeadlineAt;
+        scheduleDeadline();
+      };
+      options.onDeadlineRaise?.(raiseDeadline);
       const send = (message: unknown): void => {
         // A terminal guest result closes its reply channel while issued host
         // work may still be settling. Its late replies are no longer consumed.
@@ -500,13 +512,7 @@ export class CPythonRuntime implements FabricKernelRuntime {
         let waitsForHuman = false;
         try {
           const floor = options.minimumTimeoutMsForHostCall?.(ref, args);
-          if (typeof floor === "number" && Number.isFinite(floor)) {
-            if (humanWait.paused) humanWait.raise(floor);
-            else if (Date.now() + floor > deadlineAt) {
-              deadlineAt = Date.now() + Math.max(1, Math.floor(floor));
-              scheduleDeadline();
-            }
-          }
+          if (typeof floor === "number") raiseDeadline(floor);
           waitsForHuman = options.isHumanWaitHostCall?.(ref, args) === true;
         } catch (error) { fail(`CPython deadline policy failed: ${errorText(error)}`); return; }
         if (waitsForHuman) humanWait.enter();
