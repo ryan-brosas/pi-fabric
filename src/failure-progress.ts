@@ -9,14 +9,26 @@ const compactPath = (value: string): string => {
   return `…${singleLine.slice(-(MAX_PATH_CHARS - 1))}`;
 };
 
+const SETUP_PREFIX = ["fabric.discovery.compatibility", "native.load"];
+
 export const formatFailureProgress = (
   trace: FabricExecutionTraceV1,
+  nativeStoreBootstrap = false,
 ): string | undefined => {
   if (trace.outcome === "succeeded") return undefined;
+  const hasLeadingSetupPair = nativeStoreBootstrap && SETUP_PREFIX.every((ref, index) => {
+    const op = trace.operations[index];
+    return op?.sequence === index && op.ref === ref && op.outcome === "succeeded" && Object.keys(op.args).length === 0;
+  });
+  const start = hasLeadingSetupPair ? SETUP_PREFIX.length : 0;
   const completed = trace.operations.filter(
-    (operation) => operation.outcome === "succeeded",
+    (operation, index) => index >= start && operation.outcome === "succeeded",
   );
-  if (completed.length === 0) return undefined;
+  if (completed.length === 0) {
+    return hasLeadingSetupPair
+      ? "Check for partial changes before retrying mutations."
+      : undefined;
+  }
   const summaries = completed.slice(0, MAX_COMPLETED_CALLS).map((operation) => {
     const path = operation.args.path;
     return typeof path === "string"
